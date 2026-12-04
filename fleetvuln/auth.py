@@ -60,11 +60,13 @@ def authenticate(db: Database, tok: Optional[str]) -> Optional[Actor]:
     granted: set = set()
     for s in r["scopes"].split(","):
         granted |= IMPLIES.get(s, set())
-    try:
-        with db.tx() as c:
-            c.execute("UPDATE tokens SET last_used=? WHERE id=?", (now(), r["id"]))
-    except Exception:
-        pass
+    ts = now()
+    if not r["last_used"] or r["last_used"][:15] != ts[:15]:  # at most one write per token per ~10 minutes
+        try:
+            with db.tx() as c:
+                c.execute("UPDATE tokens SET last_used=? WHERE id=?", (ts, r["id"]))
+        except Exception:  # bookkeeping only: never fail a request (e.g. read-only API) because of it
+            pass
     return Actor(r["name"], r["actor_kind"], granted, r["id"], r["bound_host"])
 
 

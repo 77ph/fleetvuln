@@ -178,6 +178,25 @@ class ServerSecurityTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertTrue(app.start_bg("cycle", lambda: None))
 
+    def test_idempotency_in_progress_and_abandoned(self):
+        from fleetvuln.db import now
+        tid = self.db.one("SELECT id FROM tokens WHERE name='agent'")["id"]
+        body = {"wait": True, "feeds": False}
+        import hashlib
+        rh = hashlib.sha256(b"POST/api/v1/cycles\0" + json.dumps(body).encode()).hexdigest()
+        with self.db.tx() as c:
+            c.execute("INSERT INTO idempotency(key, token_id, request_hash, status, response, created_at)"
+                      " VALUES ('k-running', ?, ?, 0, 'null', ?)", (tid, rh, now()))
+            c.execute("INSERT INTO idempotency(key, token_id, request_hash, status, response, created_at)"
+                      " VALUES ('k-stale', ?, ?, 0, 'null', '2000-01-01T00:00:00Z')", (tid, rh))
+        st, res = self.call("POST", "/api/v1/cycles", body, self.agent, {"Idempotency-Key": "k-running"})
+        self.assertEqual((st, res["error"]["code"]), (409, "idempotency_in_progress"))
+        st, res = self.call("POST", "/api/v1/cycles", body, self.agent, {"Idempotency-Key": "k-stale"})
+        self.assertNotEqual(st, 409, res)  # an abandoned reservation does not block the key forever
+        row = self.db.one("SELECT status FROM idempotency WHERE key='k-stale'")
+        self.assertIsNotNone(row)
+        self.assertNotEqual(row["status"], 0)
+
     # --- HTTP layer
     def test_body_not_read_before_auth(self):
         out = self.raw(b"POST /api/v1/inventory HTTP/1.1\r\nHost: x\r\nContent-Length: 50000000\r\n\r\n")
