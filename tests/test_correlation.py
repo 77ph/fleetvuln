@@ -412,3 +412,32 @@ class TestUnboundedMatchNoise(Base):
         hit = find(self.db, "tls", "CVE-2099-0104")
         self.assertEqual(len(hit), 1)
         self.assertEqual(hit[0]["verdict"], "possibly-affected")
+
+
+class TestWithdrawnVsRemediated(Base):
+    def test_rule_or_data_change_is_withdrawn_not_remediated(self):
+        """A finding that disappears while the component is unchanged was a correction, not a fix:
+        it closes as not-applicable and counts as 'withdrawn'; an upgrade counts as 'remediated'."""
+        from fleetvuln.feeds.base import Fetcher
+        from fleetvuln.feeds.osv import OSVSource
+        from helpers import aff, osv
+        self.host("w", "debian", "12", [deb("zlib1g", "1:1.2.13.dfsg-1", "zlib"),
+                                        deb("libssl3", "3.0.7-1+deb12u2", "openssl")])
+        correlate(self.db)
+        z = find(self.db, "w", "CVE-2099-0006")[0]
+        o = find(self.db, "w", "CVE-2099-0001", "package")[0]
+        # the distribution revises its data: zlib in Debian 12 was never affected
+        rec = osv("DEBIAN-CVE-2099-0006", ["CVE-2099-0006"], [aff("Debian:12", "zlib", "1:1.2.13.dfsg-1")],
+                  modified="2099-02-01T00:00:00Z")
+        OSVSource(self.db, {"store_all_releases": True}, Fetcher(offline=True), self.tmp).import_record(rec)
+        st = correlate(self.db)
+        self.assertEqual(st.get("withdrawn"), 1)
+        self.assertEqual(st.get("remediated", 0), 0)
+        zf = self.db.one("SELECT * FROM findings WHERE id=?", (z["id"],))
+        self.assertEqual((zf["state"], zf["applicability"]), ("closed", "not-applicable"))
+        # a real upgrade is a remediation
+        self.host("w", "debian", "12", [deb("zlib1g", "1:1.2.13.dfsg-1", "zlib"),
+                                        deb("libssl3", "3.0.7-1+deb12u5", "openssl")])
+        st = correlate(self.db)
+        self.assertEqual(st.get("remediated"), 1)
+        self.assertEqual(self.db.one("SELECT state FROM findings WHERE id=?", (o["id"],))["state"], "closed")

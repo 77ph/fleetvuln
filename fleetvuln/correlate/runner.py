@@ -19,7 +19,7 @@ def correlate_host(db: Database, host, findings: Findings, correlator: Correlato
     ctx = correlator.host_context(host)
     comps = _host_components(db, host["id"])
     has_kernel_pkg = any(c["class"] == "kernel" and c["pkg_type"] for c in comps)
-    stats = {"evaluated": 0, "created": 0, "updated": 0, "remediated": 0, "reopened": 0, "verdict-changed": 0}
+    stats = {"evaluated": 0, "created": 0, "updated": 0, "remediated": 0, "withdrawn": 0, "reopened": 0, "verdict-changed": 0}
     seen: set = set()
     kw = correlator.keyword_candidates(comps, vuln_ids)
     for comp in comps:
