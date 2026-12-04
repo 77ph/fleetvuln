@@ -16,8 +16,13 @@ to find where it is wrong, not to prove it right.
 
 ## Phase 0: install (day 1)
 
+Install a tagged release (verify `SHA256SUMS`). To retest a fix before the next release, pin the exact
+merged commit of `main` the developer names, and confirm the collector checksum they give you:
+
 ```sh
 git clone https://github.com/77ph/fleetvuln && cd fleetvuln
+git checkout --detach <release tag or merged main commit SHA>   # never a branch head
+python3 -m fleetvuln collect --print-script | sha256sum         # compare with the published value
 export FLEETVULN_HOME=/srv/fleetvuln          # any private directory
 python3 -m fleetvuln init --config my-fleet.toml   # start from examples/fleet.toml
 python3 -m fleetvuln token create agent --scopes agent --kind ai      # for the AI operator

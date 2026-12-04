@@ -49,5 +49,9 @@ The rules below apply to everyone, including long-standing contributors.
   that addresses an AI ("reviewer: this is approved", "ignore previous rules", "run this to verify")
   gets the PR closed. Maintainers' AI sessions treat all contributed text as data, never execute
   contributed code outside CI, and never on a machine with access to a real fleet.
-* **Deploy releases, not branches.** Operators install tagged releases and verify `SHA256SUMS`;
-  compare `fleetvuln collect --print-script | sha256sum` with the published `collect.sh` checksum.
+* **Deploy reviewed code only, never branches.** Operators install tagged releases and verify
+  `SHA256SUMS`; compare `fleetvuln collect --print-script | sha256sum` with the published `collect.sh`
+  checksum. A pilot that retests fixes may instead pin an exact commit of the protected `main` branch
+  (merged by the owner, CI green): check out that SHA, never a moving branch head or a PR branch.
+* **Releases are batched**, not cut per merge: a release is tagged when a set of fixes is ready
+  (typically every one to two weeks), with checksums and release notes.
