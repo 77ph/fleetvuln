@@ -330,6 +330,45 @@ class RulesChangeTest(unittest.TestCase):
             self.assertIsNotNone(seen[3])
 
 
+class AgentUXTest(unittest.TestCase):
+    def test_token_revoke_by_name_and_unknown_fails(self):
+        import contextlib
+        import io
+        from fleetvuln import auth, cli
+        from fleetvuln.db import SYSTEM
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+            auth.create_token(db, "bot", ["read"], "ai", SYSTEM)
+
+            def run(*a):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    cli.main(["--home", tmp, "token", "revoke", *a])
+                return json.loads(buf.getvalue())
+            with self.assertRaises(SystemExit):
+                run("no-such-token")
+            self.assertTrue(run("bot")["revoked"])
+            out = run("bot")
+            self.assertEqual((out["revoked"], out["already_revoked"]), (False, True))
+            self.assertIsNotNone(db.one("SELECT revoked_at FROM tokens WHERE name='bot'")["revoked_at"])
+
+    def test_back_to_new_hints_reopen(self):
+        from fleetvuln.db import Actor
+        from fleetvuln.findings import Findings, LifecycleError
+        agent = Actor("bot", "ai", {"read", "agent"}, "t-bot")
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+            with db.tx() as c:
+                c.execute("INSERT INTO hosts(id, name, kind, labels, groups_, reachability, facts, created_at,"
+                          " updated_at, seq) VALUES('h1','h1','host','{}','[]','{}','{}','2099','2099',1)")
+                fid = c.execute("INSERT INTO findings(host_id, component_key, vuln_id, verdict, strategy, explanation,"
+                                " state, first_seen, updated_at, seq, created_seq) VALUES ('h1','package:deb:x:',"
+                                " 'CVE-2099-0001','affected','distro-package','{}','triaged','2099','2099',1,1)").lastrowid
+            with self.assertRaises(LifecycleError) as cm:
+                Findings(db).transition(agent, fid, "new", reason="undo")
+            self.assertIn("reopen", cm.exception.details["hint"])
+
+
 class RemediationTargetTest(unittest.TestCase):
     def test_package_scheme_picks_the_real_highest_fix(self):
         from fleetvuln.versions import compare

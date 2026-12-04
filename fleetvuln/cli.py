@@ -317,7 +317,16 @@ def cmd_token(args):
     elif args.token_cmd == "list":
         _out(args, [dict(r) for r in db.q("SELECT id, name, scopes, actor_kind, bound_host, created_at, last_used, revoked_at FROM tokens")])
     elif args.token_cmd == "revoke":
-        _out(args, {"revoked": auth.revoke_token(db, args.id, actor)})
+        rows = db.q("SELECT id, revoked_at FROM tokens WHERE id=?", (args.id,)) or \
+            db.q("SELECT id, revoked_at FROM tokens WHERE name=? ORDER BY revoked_at IS NOT NULL", (args.id,))
+        if not rows:
+            raise SystemExit(f"fleetvuln: no token with id or name {args.id!r} (see: fleetvuln token list)")
+        active = [r for r in rows if r["revoked_at"] is None]
+        if len(active) > 1:
+            raise SystemExit(f"fleetvuln: {len(active)} active tokens are named {args.id!r}; revoke by id")
+        r = rows[0]
+        _out(args, {"id": r["id"], "revoked": auth.revoke_token(db, r["id"], actor),
+                    "already_revoked": r["revoked_at"] is not None})
 
 
 def cmd_config(args):
@@ -445,7 +454,7 @@ def main(argv=None):
     x.add_argument("--host", default=None, help="inventory tokens: the only host this token may submit for")
     ts.add_parser("list")
     x = ts.add_parser("revoke")
-    x.add_argument("id")
+    x.add_argument("id", help="token id or name")
     s.set_defaults(fn=cmd_token)
 
     s = sub.add_parser("config", help="configuration as data")

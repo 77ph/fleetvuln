@@ -338,7 +338,9 @@ class Findings:
         if to not in allowed and not (force and "admin" in actor.scopes):
             raise LifecycleError("invalid_transition", f"{f['state']} -> {to} is not allowed",
                                  {"from": f["state"], "allowed": sorted(allowed),
-                                  "hint": "humans with admin scope may pass force=true (audited)"})
+                                  "hint": ("to undo a decision use reopen (back to new; miss=true if it was wrong); "
+                                           if to == "new" else "")
+                                  + "humans with admin scope may pass force=true (audited)"})
         if to == "closed" and f["state"] == "triaged" and f["applicability"] != "not-applicable" and not force:
             raise LifecycleError("invalid_transition", "only not-applicable or remediated findings can be closed",
                                  {"applicability": f["applicability"]})
