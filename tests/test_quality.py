@@ -335,16 +335,16 @@ class AgentUXTest(unittest.TestCase):
         import contextlib
         import io
         from fleetvuln import auth, cli
-        from fleetvuln.db import SYSTEM
         with tempfile.TemporaryDirectory() as tmp:
             db = make_db(tmp)
-            auth.create_token(db, "bot", ["read"], "ai", SYSTEM)
-
-            def run(*a):
+            def run(*a, cmd="revoke"):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    cli.main(["--home", tmp, "token", "revoke", *a])
+                    cli.main(["--home", tmp, "token", cmd, *a])
                 return json.loads(buf.getvalue())
+            made = run("bot", "--scopes", "read", cmd="create")
+            self.assertEqual(db.one("SELECT name FROM tokens WHERE id=?", (made["id"],))["name"], "bot")
+            self.assertEqual(auth.authenticate(db, made["token"]).token_id, made["id"])
             with self.assertRaises(SystemExit):
                 run("no-such-token")
             self.assertTrue(run("bot")["revoked"])
