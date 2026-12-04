@@ -27,6 +27,10 @@ from ..db import Database, loads, parse_ts
 from ..inventory import _load as _load_data, KERNEL_BINARY_RE, KNOWN, host_is_stale, match_ecosystems, upstream_identity
 from ..versions import compare, in_range
 
+# Bump when matching/evaluation logic changes in a way that can change existing findings: the next cycle then
+# re-evaluates every host once (data-table changes are detected automatically, see cycle.rules_fingerprint).
+RULES_VERSION = 1
+
 KERNEL_SUBSYSTEMS = _load_data("kernel_subsystems.json")["subsystems"]
 for _s in KERNEL_SUBSYSTEMS:
     _s["_re"] = [re.compile(p, re.I) for p in _s["patterns"]]

@@ -44,17 +44,26 @@ def backoff_delay(attempt: int, base: float = 2.0, cap: float = 60.0, retry_afte
 class Fetcher:
     RETRY_HTTP = (408, 425, 429, 500, 502, 503, 504)
 
-    def __init__(self, timeout: int = 120, retries: int = 5, offline: bool = False, sleep=time.sleep):
+    def __init__(self, timeout: int = 60, retries: int = 5, offline: bool = False, sleep=time.sleep,
+                 deadline: float = 300.0, clock=time.monotonic):
         self.timeout = timeout
         self.retries = retries
         self.offline = offline
         self.sleep = sleep  # injectable for tests
+        self.deadline = deadline  # total seconds per request including retries: a dead endpoint costs at most this
+        self.clock = clock
+
+    def _out_of_time(self, t0: float) -> bool:
+        return self.clock() - t0 > self.deadline
 
     def open(self, url: str, headers: Optional[dict] = None):
         if self.offline and not url.startswith("file:"):
             raise FeedError(f"offline mode: refusing to fetch {url}")
         last: Exception | None = None
+        t0 = self.clock()
         for attempt in range(self.retries):
+            if attempt and self._out_of_time(t0):
+                break
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
                 return urllib.request.urlopen(req, timeout=self.timeout)
@@ -72,12 +81,13 @@ class Fetcher:
 
     def _read_retrying(self, url: str, consume, headers: Optional[dict] = None):
         """open() retries connecting; a timeout or reset while reading the body is retried here."""
+        t0 = self.clock()
         for attempt in range(self.retries):
             try:
                 with self.open(url, headers) as r:
                     return consume(r)
             except OSError as e:  # TimeoutError, ConnectionResetError, ... while reading
-                if attempt == self.retries - 1:
+                if attempt == self.retries - 1 or self._out_of_time(t0):
                     raise FeedError(f"{url}: {type(e).__name__} while reading ({self.retries} attempts)") from e
                 self.sleep(backoff_delay(attempt))
 
