@@ -14,7 +14,18 @@ Hardened defaults:
 * the database file is created `0600`, the data directory `0700`;
 * the UI uses HttpOnly + SameSite=Strict session cookies, CSRF tokens, CSP and `X-Frame-Options: DENY`;
 * secrets in config can be indirect (`env:VAR`, `file:/path`) and are redacted from the audit trail and exports;
-* the collector is read-only and only runs `--version`-style probes on binaries no package owns;
+* the collector is read-only. It runs `--version`-style probes (a fixed table of names and arguments) on
+  matching binaries in `$PATH`, `/opt`, `/usr/local` and `FV_EXTRA_DIRS`, package-owned ones included, with
+  the privileges of the collecting user. Whoever can place an executable with a probed name in one of
+  those directories gets it run at the next collection, so keep them writable by root only, and prefer
+  collecting without sudo;
+* host metadata, including `reachability` (ssh target, jump host, port), is readable by any `read`
+  token and appears in exports. A `machine_id` is an identifier, not a secret, and never authorises
+  anything. Secrets are redacted by key name only: keep them in `env:`/`file:` references rather than
+  inline values (for example inside a notifier command line);
+* `inventory` tokens should be bound to their host (`token create ... --host ID`). An unbound one binds
+  itself to the first new or never-reported declared host it reports and cannot take over a host that
+  has already reported;
 * no telemetry; feed plugins only GET public data from configured URLs (`feeds.offline = true` forbids even that).
 
 Not built in (use the reverse proxy): rate limiting and login throttling.

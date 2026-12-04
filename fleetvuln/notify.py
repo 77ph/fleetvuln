@@ -27,7 +27,8 @@ def webhook(ch: dict, event: dict) -> None:
 
 def email(ch: dict, event: dict) -> None:
     msg = EmailMessage()
-    msg["Subject"] = f"[fleetvuln] {event.get('title', event.get('type'))}"
+    subject = f"[fleetvuln] {event.get('title', event.get('type'))}"
+    msg["Subject"] = " ".join(subject.split())[:200]  # no CR/LF or other control whitespace in a header
     msg["From"] = ch["from"]
     msg["To"] = ", ".join(ch["to"] if isinstance(ch["to"], list) else [ch["to"]])
     msg.set_content(event.get("text") or json.dumps(event, indent=2))

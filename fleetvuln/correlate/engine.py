@@ -272,7 +272,7 @@ class Correlator:
 
     def _eval_distro(self, ctx: HostContext, comp, vid: str, rows: dict[str, list]) -> Evaluation:
         scheme = ctx.scheme
-        version = comp["version"] if comp["pkg_type"] != "deb" or comp["class"] == "kernel" else comp["version"]
+        version = comp["version"]
         ev = Evaluation(vid, NOT_AFFECTED, "distro-package")
         if comp["pkg_type"] in ("deb", "apk") and comp["source_version"] and comp["class"] == "package":
             version = comp["source_version"]
