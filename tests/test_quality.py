@@ -247,6 +247,89 @@ class AbortedRowsTest(unittest.TestCase):
             self.assertEqual(db.one("SELECT status FROM cycles ORDER BY id LIMIT 1")["status"], "aborted")
 
 
+class FeedBreakerTest(unittest.TestCase):
+    def test_failing_feed_is_skipped_until_backoff_expires(self):
+        import fleetvuln.cycle as cycle
+        import fleetvuln.plugins as plugins
+        calls = []
+
+        class Dead:
+            default_enabled = True
+
+            def __init__(self, *a):
+                pass
+
+            def sync(self, full=False, log=print):
+                calls.append(1)
+                raise RuntimeError("read timeout")
+        orig = plugins.sources
+        plugins.sources = lambda cfg: {"dead": Dead}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db = make_db(tmp)
+                q = lambda m: None  # noqa: E731
+                self.assertIn("error", cycle.sync_feeds(db, {"feeds": {}}, tmp, log=q)["dead"])
+                self.assertIn("skipped", cycle.sync_feeds(db, {"feeds": {}}, tmp, log=q)["dead"])
+                self.assertEqual(len(calls), 1)
+                cycle.sync_feeds(db, {"feeds": {}}, tmp, only=["dead"], log=q)  # explicit sync always tries
+                self.assertEqual(len(calls), 2)
+                brk = json.loads(db.one("SELECT value FROM meta WHERE key='feed_breaker:dead'")["value"])
+                self.assertEqual(brk["fails"], 2)
+                Dead.sync = lambda self, full=False, log=print: {"ok": 1}
+                with db.tx() as c:
+                    c.execute("UPDATE meta SET value='{\"fails\": 2, \"next\": \"2000-01-01T00:00:00Z\"}'"
+                              " WHERE key='feed_breaker:dead'")
+                self.assertEqual(cycle.sync_feeds(db, {"feeds": {}}, tmp, log=q)["dead"], {"ok": 1})
+                self.assertIsNone(db.one("SELECT value FROM meta WHERE key='feed_breaker:dead'"))
+        finally:
+            plugins.sources = orig
+
+    def test_fetch_deadline_bounds_retries(self):
+        from fleetvuln.feeds.base import FeedError, Fetcher
+        t = [0.0]
+        f = Fetcher(retries=10, sleep=lambda s: None, deadline=300, clock=lambda: t[0])
+        calls = []
+
+        class R:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                t[0] += 120  # every attempt burns a full read timeout
+                raise TimeoutError("timed out")
+        f.open = lambda url, headers=None: (calls.append(1), R())[1]
+        with self.assertRaises(FeedError):
+            f.get_bytes("https://feed.example/x.csv.gz")
+        self.assertEqual(len(calls), 3)  # 120, 240, 360 > 300: stop, not 10 attempts
+
+
+class RulesChangeTest(unittest.TestCase):
+    def test_rules_change_forces_one_full_pass(self):
+        import fleetvuln.cycle as cycle
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+            seen = []
+            orig = cycle.correlate
+            cycle.correlate = lambda db, since_seq=None, **kw: (seen.append(since_seq), {"hosts": 0})[1]
+            try:
+                q = lambda m: None  # noqa: E731
+                cycle.run_cycle(db, tmp, feeds=False, log=q)   # first cycle: full anyway
+                cycle.run_cycle(db, tmp, feeds=False, log=q)   # same rules: delta
+                with db.tx() as c:
+                    c.execute("UPDATE meta SET value='old-rules' WHERE key='rules_fingerprint'")
+                cycle.run_cycle(db, tmp, feeds=False, log=q)   # rules changed: full
+                cycle.run_cycle(db, tmp, feeds=False, log=q)   # back to delta
+            finally:
+                cycle.correlate = orig
+            self.assertIsNone(seen[0])
+            self.assertIsNotNone(seen[1])
+            self.assertIsNone(seen[2])
+            self.assertIsNotNone(seen[3])
+
+
 class RemediationTargetTest(unittest.TestCase):
     def test_package_scheme_picks_the_real_highest_fix(self):
         from fleetvuln.versions import compare

@@ -56,12 +56,48 @@ def _sync_feeds_locked(db: Database, cfg: dict, workdir: str, only: Optional[lis
             continue
         if not enabled and not only:
             continue
+        brk = loads((db.one("SELECT value FROM meta WHERE key=?", (f"feed_breaker:{name}",)) or {"value": "{}"})["value"]) or {}
+        if not only and brk.get("next") and brk["next"] > now():
+            # circuit breaker: a feed that keeps failing (e.g. unreachable from this segment) is not retried
+            # every cycle; an explicit sync (CLI/API --only) always tries
+            results[name] = {"skipped": f"failed {brk['fails']}x in a row; next attempt after {brk['next']}"}
+            log(f"feed {name}: skipped until {brk['next']} after {brk['fails']} consecutive failures")
+            continue
         try:
             results[name] = cls(db, scfg, fetcher, workdir).sync(full=full, log=log)
+            brk = {}
         except Exception as e:  # a failing source degrades, never aborts
             results[name] = {"error": str(e)[:300]}
             log(f"feed {name}: {e}")
+            fails = int(brk.get("fails", 0)) + 1
+            brk = {"fails": fails, "next": _after_hours(min(24, 2 ** (fails - 1)))}  # 1 h, 2, 4, ... 24 h
+        with db.tx() as c:
+            if brk:
+                c.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                          (f"feed_breaker:{name}", dumps(brk)))
+            else:
+                c.execute("DELETE FROM meta WHERE key=?", (f"feed_breaker:{name}",))
     return results
+
+
+def _after_hours(h: float) -> str:
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def rules_fingerprint() -> str:
+    """Identity of the correlation rules: engine RULES_VERSION plus the shipped data tables.  When it changes
+    (an upgrade with new matching logic or data), every host needs one full pass -- an unchanged inventory alone
+    would never re-evaluate existing findings under the new rules."""
+    import hashlib
+    from .correlate.engine import RULES_VERSION
+    data = os.path.join(os.path.dirname(__file__), "data")
+    h = hashlib.sha256(str(RULES_VERSION).encode())
+    for fn in sorted(os.listdir(data)):
+        if fn.endswith(".json"):
+            with open(os.path.join(data, fn), "rb") as f:
+                h.update(fn.encode() + b"\0" + f.read())
+    return h.hexdigest()
 
 
 def reprioritize_if_inputs_changed(db: Database, log=print) -> Optional[int]:
@@ -118,7 +154,16 @@ def run_cycle(db: Database, workdir: str, feeds: bool = True, collect: bool = Fa
             # snapshot first: inventory or feed changes committed while correlating (API push, API feed sync)
             # have seq > corr_upto and are picked up by the next cycle instead of being skipped for good
             corr_upto = db.current_seq()
+            rules = rules_fingerprint()
+            prev_rules = db.one("SELECT value FROM meta WHERE key='rules_fingerprint'")
+            if corr_since is not None and (prev_rules is None or prev_rules["value"] != rules):
+                log("correlation rules changed since the last cycle: full pass over all hosts")
+                corr_since = None
             stats["correlation"] = correlate(db, since_seq=corr_since, until_seq=corr_upto, log=log)
+            if not stats["correlation"].get("errors"):
+                with db.tx() as c:
+                    c.execute("INSERT INTO meta(key, value) VALUES('rules_fingerprint', ?)"
+                              " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (rules,))
             stats["reprioritized"] = reprioritize_if_inputs_changed(db, log)
             errors += [f"host {e['host']}: {e['error']}" for e in stats["correlation"].get("errors", [])]
         except Exception as e:
