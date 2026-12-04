@@ -201,6 +201,45 @@ class TestLegacy(Base):
         kinds = sorted(d["kind"] for d in coverage(self.db)["package_binary_drift"])
         self.assertEqual(kinds, ["rebuilt-in-place", "vendored-static-library"])
 
+    def test_binary_reporting_older_version_is_packaging_not_rebuild(self):
+        """Pilot finding (synthetic): a stock packaged binary whose --version string is older than its
+        package's (pre-release snapshot packaging, distro security patches).  Not a rebuild: the package
+        verdict and its backports must stay authoritative; the mismatch is only informational."""
+        from fleetvuln.briefing import coverage
+        from fleetvuln.inventory import probe_components
+        pk = [{"class": "package", "pkg_type": "deb", "name": "xz-utils", "source_name": "xz-utils",
+               "version": "4.9.1beta+20990101-2+esm2"}]
+        got = probe_components({"probe": "xz", "path": "/usr/bin/xz", "owner": "xz-utils",
+                                "output": "xz (XZ Utils) 4.9.0beta || liblzma 4.9.0beta"}, pk)
+        self.assertEqual(got, [], "an older self-report is packaging, not a rebuild")
+        self.assertNotIn("superseded_by_binary", pk[0]["extra"])
+        self.assertEqual(pk[0]["extra"]["binary_version_mismatch"]["binary_version"], "4.9.0beta",
+                         "pre-release tag must be kept")
+        out = "\n".join(["#fleetvuln-inventory 1", "M\tmachine_id\tmid-snap", "M\tos.id\tdebian",
+                          "M\tos.version_id\t12", "P\tdeb\txz-utils\t4.9.1beta+20990101-2+esm2\t\tamd64",
+                          "B\txz\t/usr/bin/xz\txz-utils\txz (XZ Utils) 4.9.0beta || liblzma 4.9.0beta"]) + "\n"
+        inventory.ingest_text(self.db, out, AI, host_id="snap")
+        self.assertEqual(self.db.one("SELECT COUNT(*) n FROM components WHERE host_id='snap' AND class='source-build'")["n"], 0)
+        kinds = [d["kind"] for d in coverage(self.db)["package_binary_drift"] if d["host"] == "snap"]
+        self.assertEqual(kinds, ["binary-reports-older-version"])
+
+    def test_rebuild_detected_later_closes_stale_package_findings(self):
+        """The package version produced findings; a later collection reveals the binary was rebuilt
+        with a fixed release: the package's stale findings must close."""
+        base = ["#fleetvuln-inventory 1", "M\tmachine_id\tmid-later", "M\tos.id\tdebian", "M\tos.version_id\t12",
+                "P\tdeb\tnginx\t1.22.1-9\t\tamd64"]
+        inventory.ingest_text(self.db, "\n".join(base) + "\n", AI, host_id="later")
+        correlate(self.db)
+        before = [f for f in find(self.db, "later", "CVE-2099-0003") if f["component_key"].startswith("package:")]
+        self.assertEqual(len(before), 1, "package version 1.22.1 is in the vulnerable range")
+        self.assertIn(before[0]["state"], ("new", "triaged"))
+        probe = "B\tnginx\t/usr/sbin/nginx\tnginx\tnginx version: nginx/1.29.9 || configure arguments: --prefix=/usr"
+        inventory.ingest_text(self.db, "\n".join(base + [probe]) + "\n", AI, host_id="later")
+        correlate(self.db)
+        after = self.db.one("SELECT * FROM findings WHERE id=?", (before[0]["id"],))
+        self.assertIn(after["state"], ("remediated", "closed"), "stale package finding must close")
+        self.assertEqual(find(self.db, "later", "CVE-2099-0003", "source-build"), [], "1.29.9 is fixed")
+
     def test_distro_version_strings_are_not_drift(self):
         from fleetvuln.inventory import probe_components
         pk = [{"class": "package", "pkg_type": "deb", "name": "bash", "version": "5.1-6ubuntu1.1"},

@@ -39,6 +39,14 @@ def coverage(db: Database) -> dict:
                         "bundled-in-other-package" if ex.get("bundled_in_package") else "vendored-static-library",
                 "package": ex.get("drift_from_package") or ex.get("bundled_in_package"), "package_version": ex.get("package_version"),
                 "hint": "the package database does not describe what runs here; distro updates will not fix it"})
+    for r in db.q("SELECT host_id, name, version, extra FROM components WHERE class='package' AND extra LIKE ?",
+                  ('%binary_version_mismatch%',)):
+        mm = loads(r["extra"], {}).get("binary_version_mismatch") or {}
+        out["package_binary_drift"].append({
+            "host": r["host_id"], "component": r["name"], "version": mm.get("binary_version"), "path": mm.get("path"),
+            "kind": "binary-reports-older-version", "package": r["name"], "package_version": r["version"],
+            "hint": "informational: usually packaging (snapshots, patched builds); the package verdict is kept. "
+                    "Investigate only if the binary may have been replaced by an older build"})
     feeds_cfg = cfgmod.get(db, "feeds")
     for name in ("nvd", "kev"):
         if (feeds_cfg.get(name) or {}).get("enabled", True):

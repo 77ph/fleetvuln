@@ -107,9 +107,10 @@ with the owning package:
 | Situation | Result |
 |---|---|
 | versions agree (incl. distro forms like `5.1` vs `5.1.16`, `+really` reverts) | nothing extra: the package is authoritative |
-| same product, versions differ | **rebuilt in place**: a source-build component with the binary's version; the package component is marked superseded and no longer produces findings |
+| same product, binary reports an *older* or incomparable version | **packaging, not a rebuild** (pre-release snapshots, patched builds keeping the original string): the package verdict and its backports stay authoritative; listed as informational `binary-reports-older-version` |
+| same product, binary *confidently newer* | **rebuilt in place**: a source-build component with the binary's version; the package component is marked superseded and no longer produces findings |
 | owned by a different product's package (an app shipping its own interpreter) | **bundled copy**: an extra source-build component; the package is still evaluated |
 | build string shows a statically vendored TLS library | **vendored library**: its own source-build component |
 
-All three appear under `coverage.package_binary_drift` in the briefing, with a hint that distribution
+All of these appear under `coverage.package_binary_drift` in the briefing, with a hint that distribution
 updates will not fix them.
