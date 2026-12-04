@@ -57,8 +57,10 @@ def run_cycle(db: Database, workdir: str, feeds: bool = True, collect: bool = Fa
     try:
         cfgmod.install_aliases(db)
         cfg = full_config(db)
-        prev = db.one("SELECT to_seq FROM cycles WHERE status='ok' AND to_seq IS NOT NULL ORDER BY id DESC LIMIT 1")
-        since = prev["to_seq"] if prev else None
+        prev = db.one("SELECT to_seq, corr_seq FROM cycles WHERE status='ok' AND to_seq IS NOT NULL ORDER BY id DESC LIMIT 1")
+        since = prev["to_seq"] if prev else None  # briefing: what is new since the last cycle
+        corr_since = (prev["corr_seq"] if prev["corr_seq"] is not None else prev["to_seq"]) if prev else None
+        corr_upto = None
         with db.tx() as c:
             cid = c.execute("INSERT INTO cycles(started_at, status, from_seq) VALUES (?,?,?)",
                             (now(), "running", since)).lastrowid
@@ -72,7 +74,10 @@ def run_cycle(db: Database, workdir: str, feeds: bool = True, collect: bool = Fa
             if feeds:
                 stats["feeds"] = sync_feeds(db, cfg, workdir, log=log)
                 errors += [f"feed {k}: {v['error']}" for k, v in stats["feeds"].items() if isinstance(v, dict) and "error" in v]
-            stats["correlation"] = correlate(db, since_seq=since, log=log)
+            # snapshot first: inventory or feed changes committed while correlating (API push, API feed sync)
+            # have seq > corr_upto and are picked up by the next cycle instead of being skipped for good
+            corr_upto = db.current_seq()
+            stats["correlation"] = correlate(db, since_seq=corr_since, until_seq=corr_upto, log=log)
             errors += [f"host {e['host']}: {e['error']}" for e in stats["correlation"].get("errors", [])]
         except Exception as e:
             status = "failed"
@@ -80,8 +85,9 @@ def run_cycle(db: Database, workdir: str, feeds: bool = True, collect: bool = Fa
             log(f"cycle failed: {e}")
         to_seq = db.current_seq()
         with db.tx() as c:
-            c.execute("UPDATE cycles SET finished_at=?, status=?, to_seq=?, stats=?, errors=? WHERE id=?",
-                      (now(), status, to_seq if status == "ok" else None, dumps(stats), dumps(errors), cid))
+            c.execute("UPDATE cycles SET finished_at=?, status=?, to_seq=?, corr_seq=?, stats=?, errors=? WHERE id=?",
+                      (now(), status, to_seq if status == "ok" else None, corr_upto if status == "ok" else None,
+                       dumps(stats), dumps(errors), cid))
         db.audit(SYSTEM, "cycle.run", "cycle", cid, None, {"status": status, "from_seq": since, "to_seq": to_seq})
         brief = briefing.build(db, since=since or 0)
         events = [{"type": "escalation", "dedupe_key": f"escalation:{e['id']}", "title": e["subject"],
