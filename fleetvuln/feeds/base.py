@@ -53,9 +53,19 @@ class Fetcher:
                 time.sleep(3 * (attempt + 1))
         raise FeedError(f"{url}: {last}")
 
+    def _read_retrying(self, url: str, consume, headers: Optional[dict] = None):
+        """open() retries connecting; a timeout or reset while reading the body is retried here."""
+        for attempt in range(self.retries):
+            try:
+                with self.open(url, headers) as r:
+                    return consume(r)
+            except OSError as e:  # TimeoutError, ConnectionResetError, ... while reading
+                if attempt == self.retries - 1:
+                    raise FeedError(f"{url}: {type(e).__name__} while reading ({self.retries} attempts)") from e
+                time.sleep(5 * (attempt + 1))
+
     def get_bytes(self, url: str, headers: Optional[dict] = None) -> bytes:
-        with self.open(url, headers) as r:
-            data = r.read()
+        data = self._read_retrying(url, lambda r: r.read(), headers)
         if url.endswith(".gz") and data[:2] == b"\x1f\x8b":
             with gzip.GzipFile(fileobj=io.BytesIO(data)) as g:  # bounded: a hostile mirror cannot gzip-bomb us
                 data = g.read(MAX_DECOMPRESSED + 1)
@@ -65,8 +75,11 @@ class Fetcher:
 
     def download(self, url: str, dest: str) -> str:
         tmp = dest + ".part"
-        with self.open(url) as r, open(tmp, "wb") as f:
-            shutil.copyfileobj(r, f, 1 << 20)
+
+        def consume(r):
+            with open(tmp, "wb") as f:  # rewritten from the start on every attempt
+                shutil.copyfileobj(r, f, 1 << 20)
+        self._read_retrying(url, consume)
         os.replace(tmp, dest)
         return dest
 

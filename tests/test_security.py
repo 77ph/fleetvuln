@@ -286,6 +286,40 @@ class NotifyTest(unittest.TestCase):
         self.assertNotIn("\r", sent["subject"])
 
 
+class FetchRetryTest(unittest.TestCase):
+    def test_read_timeout_is_retried(self):
+        import fleetvuln.feeds.base as base
+
+        class Resp:
+            def __init__(self, fail):
+                self.fail = fail
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, *a):
+                if self.fail:
+                    raise TimeoutError("The read operation timed out")
+                return b"ok"
+        calls = []
+        f = base.Fetcher(retries=3)
+        f.open = lambda url, headers=None: (calls.append(1), Resp(len(calls) < 2))[1]
+        orig = base.time.sleep
+        base.time.sleep = lambda s: None
+        try:
+            self.assertEqual(f.get_bytes("https://feed.example/x.json"), b"ok")
+            calls.clear()
+            f.open = lambda url, headers=None: (calls.append(1), Resp(True))[1]
+            with self.assertRaises(base.FeedError):
+                f.get_bytes("https://feed.example/x.json")
+            self.assertEqual(len(calls), 3)
+        finally:
+            base.time.sleep = orig
+
+
 class RedactionTest(unittest.TestCase):
     def test_webhook_url_redacted(self):
         r = redact({"notify": {"chat": {"type": "webhook", "url": "https://hooks.example/T0/B0/secretpart"}}})
