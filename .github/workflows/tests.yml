@@ -3,6 +3,13 @@ on:
   push:
   pull_request:
 jobs:
+  public-safety:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: tools/check-public-safety.sh
   test:
     runs-on: ubuntu-latest
     strategy:

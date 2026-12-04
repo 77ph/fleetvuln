@@ -19,7 +19,7 @@ FAKE_DEBIAN_OUTPUT = "\n".join([
     "#fleetvuln-inventory 1",
     "M\tmachine_id\tabc123",
     "M\thostname\tlegacy-app",
-    "M\taddresses\t10.0.0.5 10.0.0.6",
+    "M\taddresses\t192.0.2.5 192.0.2.6",
     "M\tos.id\tdebian", "M\tos.version_id\t12", "M\tos.pretty\tDebian GNU/Linux 12 (bookworm)",
     "M\tkernel.release\t6.1.0-28-amd64", "M\tkernel.version\t#1 SMP PREEMPT_DYNAMIC Debian 6.1.119-1",
     "P\tdeb\tlibssl3\t3.0.7-1+deb12u9\topenssl\tamd64",
@@ -122,7 +122,7 @@ class APITest(unittest.TestCase):
         self.assertIn("finding.triage", actions)
         self.assertEqual({h["actor_kind"] for h in f["history"]}, {"system", "ai"})
         # explain also covers 'not affected'
-        st, ex = self.call("GET", "/api/v1/explain?host=10.0.0.5&vuln=CVE-2099-0001", token=self.ro)
+        st, ex = self.call("GET", "/api/v1/explain?host=192.0.2.5&vuln=CVE-2099-0001", token=self.ro)
         verdicts = {e["component"]["key"]: e["explanation"]["verdict"] for e in ex["evaluations"]}
         self.assertEqual(verdicts["package:deb:libssl3:amd64"], "not-affected")
         # agent declares a hand-built binary it found; it survives the next collector run

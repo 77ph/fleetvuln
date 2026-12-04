@@ -2,6 +2,14 @@
 
 [![tests](https://github.com/77ph/fleetvuln/actions/workflows/tests.yml/badge.svg)](https://github.com/77ph/fleetvuln/actions/workflows/tests.yml) · status: 0.1 alpha
 
+> **Status and scope — read first**
+> * **Early development (0.1 alpha).** Interfaces and the database schema may change without migration.
+> * **No third-party security audit** has been performed.
+> * **Self-hosted software, not a service.** There is no SaaS: this repository develops general-purpose
+>   software and holds no one's fleet data. Run it inside your own infrastructure.
+> * **Not designed to run as a public web platform.** Keep the API/UI on localhost or an internal network
+>   behind a TLS reverse proxy; do not expose it to the internet or offer it to untrusted users.
+
 **Self-hosted CVE monitoring and triage for heterogeneous, legacy-laden Linux fleets.**
 
 fleetvuln turns the daily firehose of published CVEs into a small, explainable, per-fleet queue of

@@ -8,3 +8,11 @@ fleetvuln-data/
 *.db
 *.db-wal
 *.db-shm
+
+# never commit deployment data
+*.db
+*.db-wal
+*.db-shm
+fleetvuln-export*.json
+/real/
+/private/

@@ -47,7 +47,7 @@ reachability = { method = "ssh", target = "fleetvuln@web-01.example.internal" }
 id = "billing-legacy"                 # CentOS 6, hand-built OpenSSL and PHP in /opt
 labels = { role = "billing", exposure = "internal", env = "prod", owner = "finance-it" }
 groups = ["legacy"]
-reachability = { method = "ssh", target = "audit@10.20.0.17", jump = "bastion.example.internal", sudo = true }
+reachability = { method = "ssh", target = "audit@198.51.100.17", jump = "bastion.example.internal", sudo = true }
 
 [[hosts]]
 id = "pbx-01"                         # SSH-only appliance-like box
