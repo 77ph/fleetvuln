@@ -391,3 +391,24 @@ class TestUnboundedMatchNoise(Base):
         self.assertEqual(new["verdict"], "possibly-affected")
         self.assertEqual(new["effective_severity"], "critical")
         self.assertNotEqual(new["priority"], "below-threshold")
+
+    def test_keyword_fallback_needs_product_as_subject(self):
+        """Pilot finding (synthetic): an unanalysed CVE in some other product whose description merely
+        lists 'openssl' among tools it can be tricked into running must not match an OpenSSL build."""
+        from datetime import datetime, timezone
+        from fleetvuln.feeds.base import Fetcher
+        from fleetvuln.feeds.nvd import NVDSource
+        from helpers import nvd_cve
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00.000")
+        n = NVDSource(self.db, {}, Fetcher(offline=True), self.tmp)
+        n.import_page(nvd_cve("CVE-2099-0103", "ExampleAgent through commit abc123 lets prompt-injected agents run "
+                              "binaries like dd, nc, perl or openssl through an unsandboxed shell.", 8.8, published=today))
+        n.import_page(nvd_cve("CVE-2099-0104", "A flaw in OpenSSL before 9.9.9 allows a crafted handshake to crash.",
+                              7.5, published=today))
+        self.host("tls", "debian", "12", [{"class": "source-build", "name": "openssl", "version": "9.1.0",
+                                           "path": "/opt/ssl/bin/openssl", "detection": "binary probe"}])
+        correlate(self.db)
+        self.assertEqual(find(self.db, "tls", "CVE-2099-0103"), [], "incidental mention is not a match")
+        hit = find(self.db, "tls", "CVE-2099-0104")
+        self.assertEqual(len(hit), 1)
+        self.assertEqual(hit[0]["verdict"], "possibly-affected")
