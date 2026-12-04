@@ -637,7 +637,7 @@ def _lc(fn, *a, **kw):
     try:
         return fn(*a, **kw)
     except LifecycleError as e:
-        status = {"not_found": 404, "invalid_transition": 409, "human_required": 403}.get(e.code, 422)
+        status = {"not_found": 404, "invalid_transition": 409, "conflict": 409, "human_required": 403}.get(e.code, 422)
         raise APIError(status, e.code, str(e), e.details)
 
 
@@ -945,16 +945,41 @@ class Handler(BaseHTTPRequestHandler):
                 raise APIError(400, "invalid_idempotency_key", "Idempotency-Key must be printable, at most 200 chars")
             rh = hashlib.sha256(method.encode() + self.path.encode() + b"\0" + body).hexdigest()
             if idem:
-                prev = self.app.db.one("SELECT * FROM idempotency WHERE key=? AND token_id=?", (idem, actor.token_id))
-                if prev:
+                # reserve the key atomically (status 0 = in progress) so a retry that arrives while the first
+                # request still runs cannot execute the handler a second time
+                with self.app.db.tx() as c:
+                    prev = c.execute("SELECT * FROM idempotency WHERE key=? AND token_id=?",
+                                     (idem, actor.token_id)).fetchone()
+                    if prev is not None and prev["status"] == 0 and prev["created_at"] < _days_ago(0, minutes=15):
+                        # abandoned reservation (server stopped mid-request): the request never completed
+                        c.execute("DELETE FROM idempotency WHERE key=? AND token_id=?", (idem, actor.token_id))
+                        prev = None
+                    if prev is None:
+                        c.execute("DELETE FROM idempotency WHERE created_at < ?", (_days_ago(IDEMPOTENCY_DAYS),))
+                        c.execute("INSERT INTO idempotency(key, token_id, request_hash, status, response, created_at)"
+                                  " VALUES (?,?,?,0,'null',?)", (idem, actor.token_id, rh, now()))
+                if prev is not None:
                     if prev["request_hash"] != rh:
                         raise APIError(409, "idempotency_conflict", "Idempotency-Key reused with a different request")
+                    if prev["status"] == 0:
+                        raise APIError(409, "idempotency_in_progress",
+                                       "a request with this Idempotency-Key is still running; retry later",
+                                       {"retry_after_seconds": 5})
                     return self._send(prev["status"], json.loads(prev["response"]), headers={"Idempotent-Replay": "true"})
-            status, out = r["fn"](self.app, req)
-            if idem and status < 500:
+            try:
+                status, out = r["fn"](self.app, req)
+            except BaseException:
+                if idem:  # failed: release the reservation so the client can retry with the same key
+                    with self.app.db.tx() as c:
+                        c.execute("DELETE FROM idempotency WHERE key=? AND token_id=? AND status=0", (idem, actor.token_id))
+                raise
+            if idem:
                 with self.app.db.tx() as c:
-                    c.execute("INSERT OR IGNORE INTO idempotency(key, token_id, request_hash, status, response, created_at)"
-                              " VALUES (?,?,?,?,?,?)", (idem, actor.token_id, rh, status, dumps(out), now()))
+                    if status < 500:
+                        c.execute("UPDATE idempotency SET status=?, response=? WHERE key=? AND token_id=?",
+                                  (status, dumps(out), idem, actor.token_id))
+                    else:
+                        c.execute("DELETE FROM idempotency WHERE key=? AND token_id=?", (idem, actor.token_id))
             self._send(status, out)
         except APIError as e:
             self._error(e.status, e.code, e.message, e.details)
@@ -982,6 +1007,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self._dispatch("DELETE")
+
+
+IDEMPOTENCY_DAYS = 7
+
+
+def _days_ago(days: int, minutes: int = 0) -> str:
+    from datetime import timedelta
+    return (datetime.now(timezone.utc) - timedelta(days=days, minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):

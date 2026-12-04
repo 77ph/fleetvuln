@@ -176,6 +176,9 @@ class Findings:
                                     + ", ".join(f"#{m['id']} {m['title']}" for m in mits))
                 self._maybe_escalate(c, fid, host, eff, ctx)
                 return "created"
+            # re-read under the write lock: a concurrent API transition may have changed the state since the
+            # read above, and the decisions below must not be taken on a stale copy
+            old = c.execute("SELECT * FROM findings WHERE id=?", (old["id"],)).fetchone()
             event = None
             changed = (old["verdict"] != ev.verdict or _digest(loads(old["explanation"])) != _digest(expl)
                        or old["priority"] != prio or old["effective_severity"] != eff_sev
@@ -293,7 +296,10 @@ class Findings:
         if applicability is not None:
             sets.append("applicability=?")
             params.append(applicability)
-        c.execute(f"UPDATE findings SET {', '.join(sets)} WHERE id=?", (*params, fid))
+        cur = c.execute(f"UPDATE findings SET {', '.join(sets)} WHERE id=? AND state=?", (*params, fid, frm))
+        if cur.rowcount != 1:  # compare-and-set: someone else changed the state first
+            raise LifecycleError("conflict", f"finding {fid} is no longer in state '{frm}'; re-read and retry",
+                                 {"expected": frm})
         self.db.audit(actor, "finding.state", "finding", fid, {"state": frm}, {"state": to}, reason,
                       {"review_at": review_at} if review_at else None)
 
@@ -344,6 +350,10 @@ class Findings:
         host = self.db.one("SELECT * FROM hosts WHERE id=?", (f["host_id"],))
         ra = self._review_date(to, review_at, host) if to in NEEDS_REVIEW_DATE else None
         with self.db.tx() as c:
+            cur_state = c.execute("SELECT state FROM findings WHERE id=?", (fid,)).fetchone()["state"]
+            if cur_state != f["state"]:
+                raise LifecycleError("conflict", f"finding {fid} changed to '{cur_state}' meanwhile; re-read and retry",
+                                     {"expected": f["state"], "actual": cur_state})
             self._set_state(c, fid, f["state"], to, actor, reason + (" [forced]" if force and to not in allowed else ""), ra)
         return finding_dict(self.get(fid))
 

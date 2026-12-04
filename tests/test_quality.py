@@ -130,6 +130,26 @@ class IncrementalCorrelationTest(unittest.TestCase):
             self.assertIsNotNone(reprioritize_if_inputs_changed(db, log=lambda m: None))
 
 
+class StateRaceTest(unittest.TestCase):
+    def test_state_change_is_compare_and_set(self):
+        from fleetvuln.db import SYSTEM
+        from fleetvuln.findings import Findings, LifecycleError
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+            with db.tx() as c:
+                c.execute("INSERT INTO hosts(id, name, kind, labels, groups_, reachability, facts, created_at,"
+                          " updated_at, seq) VALUES('h1','h1','host','{}','[]','{}','{}','2099','2099',1)")
+                fid = c.execute("INSERT INTO findings(host_id, component_key, vuln_id, verdict, strategy, explanation,"
+                                " state, first_seen, updated_at, seq, created_seq) VALUES ('h1','package:deb:x:',"
+                                " 'CVE-2099-0001','affected','distro-package','{}','closed','2099','2099',1,1)").lastrowid
+            fs = Findings(db)
+            with self.assertRaises(LifecycleError) as cm:
+                with db.tx() as c:  # a writer that read 'new' before someone else closed the finding
+                    fs._set_state(c, fid, "new", "mitigated", SYSTEM, "stale read")
+            self.assertEqual(cm.exception.code, "conflict")
+            self.assertEqual(db.one("SELECT state FROM findings WHERE id=?", (fid,))["state"], "closed")
+
+
 class RemediationTargetTest(unittest.TestCase):
     def test_package_scheme_picks_the_real_highest_fix(self):
         from fleetvuln.versions import compare

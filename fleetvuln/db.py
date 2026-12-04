@@ -14,7 +14,6 @@ import json
 import os
 import sqlite3
 import threading
-import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
@@ -319,14 +318,9 @@ class Database:
         c = self.conn
         depth = getattr(self._local, "depth", 0)
         if depth == 0:
-            for attempt in range(50):
-                try:
-                    c.execute("BEGIN IMMEDIATE")
-                    break
-                except sqlite3.OperationalError as e:  # pragma: no cover - contention
-                    if "locked" not in str(e) or attempt == 49:
-                        raise
-                    time.sleep(0.2)
+            # the connection's busy timeout (60 s) already waits for the write lock; one bounded wait in total,
+            # not 50 retries of it (which could block a request for most of an hour)
+            c.execute("BEGIN IMMEDIATE")
         self._local.depth = depth + 1
         try:
             yield c
