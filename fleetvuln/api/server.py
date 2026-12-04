@@ -313,17 +313,26 @@ def h_hosts(app: App, req: Request):
     if req.q("q"):
         where.append("(id LIKE ? OR name LIKE ?)"); params += [f"%{req.q('q')}%"] * 2
     sd = app.stale_days()
+    # every filter runs in SQL, before LIMIT: filtering a page afterwards gave short pages and wrong cursors
+    for k, v in (x.split(":", 1) for x in req.qlist("label") if ":" in x):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", k):
+            raise APIError(400, "invalid_parameter", "label keys are letters, digits, '_', '.', '-'")
+        where.append("json_extract(labels, ?) = ?"); params += [f'$."{k}"', v]
+    if req.q("group"):
+        where.append("EXISTS (SELECT 1 FROM json_each(groups_) WHERE value=?)"); params.append(req.q("group"))
+    if req.qbool("stale") is not None:
+        from datetime import timedelta
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=sd)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cond = "(last_inventory_at IS NULL OR last_inventory_at < ?)"
+        where.append(cond if req.qbool("stale") else f"NOT {cond}"); params.append(cutoff)
     res = paginate(app.db, req, "SELECT * FROM hosts", where, params, transform=lambda r: host_dict(r, stale_days=sd))
-    labels = [x.split(":", 1) for x in req.qlist("label") if ":" in x]
-    group = req.q("group")
-    stale = req.qbool("stale")
-    res["items"] = [h for h in res["items"]
-                    if all(h["labels"].get(k) == v for k, v in labels)
-                    and (not group or group in h["groups"]) and (stale is None or h["stale"] == stale)]
     res["count"] = len(res["items"])
+    ids = [h["id"] for h in res["items"]]
+    counts = {r["host_id"]: r["n"] for r in app.db.q(
+        f"SELECT host_id, COUNT(*) n FROM findings WHERE host_id IN ({','.join('?' * len(ids))}) AND state IN "
+        f"({','.join('?' * len(OPEN_STATES))}) GROUP BY host_id", (*ids, *OPEN_STATES))} if ids else {}
     for h in res["items"]:
-        h["open_findings"] = app.db.one("SELECT COUNT(*) FROM findings WHERE host_id=? AND state IN (%s)"
-                                        % ",".join("?" * len(OPEN_STATES)), (h["id"], *OPEN_STATES))[0]
+        h["open_findings"] = counts.get(h["id"], 0)
     return 200, res
 
 
@@ -518,23 +527,10 @@ def h_explain(app: App, req: Request):
     host = _host(app, hid)
     corr = Correlator(app.db, app.policy())
     ctx = corr.host_context(host)
-    out = []
-    flt = req.q("component")
+    from ..correlate.runner import iter_evaluations
     comps = app.db.q("SELECT * FROM components WHERE host_id=?", (host["id"],))
-    has_kernel_pkg = any(c["class"] == "kernel" and c["pkg_type"] for c in comps)
-    kw = corr.keyword_candidates(comps, {vid})
-    for comp in comps:
-        if flt and flt not in (comp["key"], comp["name"], comp["source_name"]):
-            continue
-        if has_kernel_pkg and corr.is_kernel_package(comp):
-            continue
-        cands = corr.candidates(ctx, comp, {vid})
-        if (comp["id"], vid) in kw and vid not in cands:
-            cands[vid] = {"keyword": kw[(comp["id"], vid)]}
-        if vid in cands:
-            ev = corr.evaluate(ctx, comp, vid, cands[vid])
-            out.append({"component": comp_dict(comp), "explanation": ev.explanation(),
-                        "remediation": ev.remediation})
+    out = [{"component": comp_dict(comp), "explanation": ev.explanation(), "remediation": ev.remediation}
+           for comp, _, ev in iter_evaluations(corr, ctx, comps, {vid}, req.q("component"))]
     existing = [finding_dict(r) for r in app.db.q("SELECT * FROM findings WHERE host_id=? AND vuln_id=?", (host["id"], vid))]
     return 200, {"host": host["id"], "vuln": vid, "advisory_coverage": {"ecosystems": ctx.ecosystems, "eol": ctx.eol,
                                                                         "stale": ctx.stale},
@@ -985,8 +981,12 @@ class Handler(BaseHTTPRequestHandler):
             self._error(e.status, e.code, e.message, e.details)
         except (sqlite3.InterfaceError, sqlite3.ProgrammingError, TypeError, KeyError, AttributeError, OverflowError,
                 ValueError):
-            # a JSON value of the wrong type reached code that expected another one
-            self._error(400, "invalid_value", "a request field has the wrong type or is missing")
+            # a JSON value of the wrong type reached code that expected another one -- or a server bug:
+            # answer 400 but keep the traceback in the server log so bugs are not hidden
+            ref = hashlib.sha256(f"{time.time()}{id(self)}".encode()).hexdigest()[:12]
+            print(f"invalid_value ref={ref}", file=sys.stderr)
+            traceback.print_exc()
+            self._error(400, "invalid_value", "a request field has the wrong type or is missing", {"ref": ref})
         except Exception:  # pragma: no cover
             ref = hashlib.sha256(f"{time.time()}{id(self)}".encode()).hexdigest()[:12]
             print(f"internal error ref={ref}", file=sys.stderr)

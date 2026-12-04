@@ -2,6 +2,7 @@
 delta passes for vulnerabilities that changed since the last cycle."""
 from __future__ import annotations
 
+import traceback
 from typing import Optional
 
 from ..db import Database, SYSTEM, loads
@@ -13,16 +14,15 @@ def _host_components(db: Database, host_id: str) -> list:
     return db.q("SELECT * FROM components WHERE host_id=? ORDER BY id", (host_id,))
 
 
-def correlate_host(db: Database, host, findings: Findings, correlator: Correlator,
-                   vuln_ids: Optional[set] = None, log=None) -> dict:
-    """Correlate one host; ``vuln_ids`` limits the pass to changed vulnerabilities."""
-    ctx = correlator.host_context(host)
-    comps = _host_components(db, host["id"])
+def iter_evaluations(correlator: Correlator, ctx, comps: list, vuln_ids: Optional[set] = None,
+                     component: Optional[str] = None):
+    """(component, vuln_id, Evaluation) for every candidate pair: the single definition of what a host is
+    evaluated against, shared by the correlation run and the explain API."""
     has_kernel_pkg = any(c["class"] == "kernel" and c["pkg_type"] for c in comps)
-    stats = {"evaluated": 0, "created": 0, "updated": 0, "remediated": 0, "withdrawn": 0, "reopened": 0, "verdict-changed": 0}
-    seen: set = set()
     kw = correlator.keyword_candidates(comps, vuln_ids)
     for comp in comps:
+        if component and component not in (comp["key"], comp["name"], comp["source_name"]):
+            continue
         if has_kernel_pkg and correlator.is_kernel_package(comp):
             continue
         if loads(comp["extra"], {}).get("superseded_by_binary"):
@@ -32,12 +32,22 @@ def correlate_host(db: Database, host, findings: Findings, correlator: Correlato
             if cid == comp["id"] and vid not in cands:
                 cands[vid] = {"keyword": ev_rows}
         for vid, rows in sorted(cands.items()):
-            ev = correlator.evaluate(ctx, comp, vid, rows)
-            stats["evaluated"] += 1
-            seen.add((comp["key"], vid))
-            r = findings.apply_evaluation(host, comp, ev)
-            if r:
-                stats[r] = stats.get(r, 0) + 1
+            yield comp, vid, correlator.evaluate(ctx, comp, vid, rows)
+
+
+def correlate_host(db: Database, host, findings: Findings, correlator: Correlator,
+                   vuln_ids: Optional[set] = None, log=None) -> dict:
+    """Correlate one host; ``vuln_ids`` limits the pass to changed vulnerabilities."""
+    ctx = correlator.host_context(host)
+    comps = _host_components(db, host["id"])
+    stats = {"evaluated": 0, "created": 0, "updated": 0, "remediated": 0, "withdrawn": 0, "reopened": 0, "verdict-changed": 0}
+    seen: set = set()
+    for comp, vid, ev in iter_evaluations(correlator, ctx, comps, vuln_ids):
+        stats["evaluated"] += 1
+        seen.add((comp["key"], vid))
+        r = findings.apply_evaluation(host, comp, ev)
+        if r:
+            stats[r] = stats.get(r, 0) + 1
     # existing findings for vulns in scope that no longer have any candidate data
     q = "SELECT f.* FROM findings f WHERE f.host_id=? AND f.verdict<>'not-affected'"
     for f in db.q(q, (host["id"],)):
@@ -86,7 +96,7 @@ def correlate(db: Database, since_seq: Optional[int] = None, host_ids: Optional[
         try:
             st = correlate_host(db, h, findings, correlator, None if full else vset, log)
         except Exception as e:  # one broken host must not fail the fleet
-            log(f"correlate: host {h['id']}: {e}")
+            log(f"correlate: host {h['id']}: {e}\n{traceback.format_exc(limit=8)}")
             total.setdefault("errors", []).append({"host": h["id"], "error": str(e)[:300]})
             # its delta would otherwise be lost: mark the host changed so the next cycle does a full pass
             with db.tx() as c:

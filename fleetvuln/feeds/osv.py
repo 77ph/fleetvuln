@@ -169,7 +169,10 @@ class OSVSource(Source):
         return self._fdigest
 
     def import_zip(self, path_or_bytes, log=print) -> dict:
-        zf = zipfile.ZipFile(path_or_bytes if isinstance(path_or_bytes, str) else io.BytesIO(path_or_bytes))
+        with zipfile.ZipFile(path_or_bytes if isinstance(path_or_bytes, str) else io.BytesIO(path_or_bytes)) as zf:
+            return self._import_zipfile(zf, log)
+
+    def _import_zipfile(self, zf: zipfile.ZipFile, log) -> dict:
         n = changed = errors = 0
         newest: dict = {}
         names = [x for x in zf.namelist() if x.endswith(".json")]

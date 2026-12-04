@@ -236,6 +236,17 @@ class FeedLockTest(unittest.TestCase):
             self.assertIn("skipped", res)
 
 
+class AbortedRowsTest(unittest.TestCase):
+    def test_leftover_running_rows_are_marked_aborted(self):
+        from fleetvuln.cycle import run_cycle
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+            with db.tx() as c:
+                c.execute("INSERT INTO cycles(started_at, status) VALUES ('2099-01-01T00:00:00Z', 'running')")
+            run_cycle(db, tmp, feeds=False, collect=False, log=lambda m: None)
+            self.assertEqual(db.one("SELECT status FROM cycles ORDER BY id LIMIT 1")["status"], "aborted")
+
+
 class RemediationTargetTest(unittest.TestCase):
     def test_package_scheme_picks_the_real_highest_fix(self):
         from fleetvuln.versions import compare

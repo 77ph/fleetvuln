@@ -37,6 +37,8 @@ def sync_feeds(db: Database, cfg: dict, workdir: str, only: Optional[list] = Non
         log("feeds: another feed sync is running; skipped")
         return {"skipped": "another feed sync is running"}
     try:
+        with db.tx() as c:  # we hold the feeds lock: a 'running' feed state is left over from a killed sync
+            c.execute("UPDATE feed_state SET status='aborted' WHERE status='running'")
         return _sync_feeds_locked(db, cfg, workdir, only, full, log)
     finally:
         fcntl.flock(lf, fcntl.LOCK_UN)
@@ -91,6 +93,9 @@ def run_cycle(db: Database, workdir: str, feeds: bool = True, collect: bool = Fa
         lf.close()
         return {"status": "skipped", "reason": "another cycle is running"}
     try:
+        with db.tx() as c:  # we hold the cycle lock: any 'running' row is left over from a killed cycle
+            c.execute("UPDATE cycles SET status='aborted', finished_at=COALESCE(finished_at, ?) WHERE status='running'",
+                      (now(),))
         cfgmod.install_aliases(db)
         cfg = full_config(db)
         prev = db.one("SELECT to_seq, corr_seq FROM cycles WHERE status='ok' AND to_seq IS NOT NULL ORDER BY id DESC LIMIT 1")
