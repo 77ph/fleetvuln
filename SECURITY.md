@@ -26,6 +26,10 @@ Hardened defaults:
 * `inventory` tokens should be bound to their host (`token create ... --host ID`). An unbound one binds
   itself to the first new or never-reported declared host it reports and cannot take over a host that
   has already reported;
+* `fleetvuln mcp` (AI agents) works over stdio only and listens on no port. It acts with its token's scopes
+  through the same route handlers as the API. It is read-only unless started with `--allow-write`, and it
+  has no admin tools. Host identities are pseudonymised by default, because tool results reach the model
+  provider. See `docs/mcp.md` for what pseudonyms do not cover;
 * no telemetry; feed plugins only GET public data from configured URLs (`feeds.offline = true` forbids even that).
 
 Not built in (use the reverse proxy): rate limiting and login throttling.
