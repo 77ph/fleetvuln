@@ -42,6 +42,8 @@ class ConfigError(ValueError):
     pass
 
 
+DECLARED = "declared in fleet config"  # default detection of [[components]] entries
+
 def read_file(path: str) -> dict:
     with open(path, "rb") as f:
         raw = f.read()
@@ -87,7 +89,7 @@ def apply(db: Database, doc: dict, actor: Actor, source: str = "file") -> dict:
             db.set_config("aliases", doc["aliases"], actor, reason=f"config apply ({source})")
             summary["sections"].append("aliases")
         install_aliases(db)
-    if pol is not None and db.get_config("policy") != pol:
+    if pol is not None and (db.get_config("policy") or {}) != pol:  # export writes {} for a never-set policy
         db.set_config("policy", pol, actor, reason=f"config apply ({source})")
         summary["policy"] = True
     for h in doc.get("hosts", []) or []:
@@ -98,7 +100,7 @@ def apply(db: Database, doc: dict, actor: Actor, source: str = "file") -> dict:
         c = dict(c)
         hid = c.pop("host")
         c.setdefault("class", "source-build")
-        c.setdefault("detection", "declared in fleet config")
+        c.setdefault("detection", DECLARED)
         by_host.setdefault(hid, []).append(c)
     for hid, comps in by_host.items():
         inventory.ingest(db, {"host": {"id": hid}, "components": comps}, actor, host_id=hid, origin="config",
@@ -108,6 +110,18 @@ def apply(db: Database, doc: dict, actor: Actor, source: str = "file") -> dict:
     if pol is not None:
         db.set_config("applied_policy_digest", digest(pol), actor, reason="config apply")
     return summary
+
+
+def _same(stored, wanted: str) -> bool:
+    """Equal by meaning: JSON columns compare as values, and NULL equals an empty object/list."""
+    if stored == wanted:
+        return True
+    try:
+        a = loads(stored, None) if stored is not None else None
+        b = loads(wanted, None)
+    except (TypeError, ValueError):
+        return False
+    return (a or None) == (b or None) if isinstance(b, (dict, list)) or b is None else False
 
 
 def upsert_host_meta(db: Database, h: dict, actor: Actor) -> None:
@@ -136,9 +150,9 @@ def upsert_host_meta(db: Database, h: dict, actor: Actor) -> None:
             facts["owner"] = h["owner"]
         new = {"name": h.get("name", hid), "kind": h.get("kind", "host"), "labels": dumps(labels),
                "groups_": dumps(groups), "reachability": dumps(reach), "facts": dumps(facts)}
-        if old and all(old[k] == v for k, v in new.items()) and (
+        if old and all(_same(old[k], v) for k, v in new.items()) and (
                 "eol" not in h or old["eol"] == int(bool(h["eol"]))):
-            return
+            return  # compared by meaning: a host created by its own report has NULL reachability, config says {}
         seq = db.next_seq()
         if old:
             c.execute("UPDATE hosts SET name=?, kind=?, labels=?, groups_=?, reachability=?, facts=?, updated_at=?, seq=?"
@@ -181,8 +195,11 @@ def export(db: Database) -> dict:
     for c in db.q("SELECT * FROM components ORDER BY host_id, id"):
         if loads(c["extra"], {}).get("origin") == "config":
             e = {"host": c["host_id"], "class": c["class"], "name": c["name"], "version": c["version"]}
-            for k in ("path", "cpe", "ecosystem"):
-                if c[k]:
+            # every declared field, so that apply(export()) is a no-op: a field lost here comes back as a default,
+            # which counts as an inventory change and costs the host a full re-correlation
+            for k in ("path", "cpe", "ecosystem", "pkg_type", "source_name", "source_version", "arch",
+                      "detection"):
+                if c[k] and not (k == "detection" and c[k] == DECLARED):
                     e[k] = c[k]
             comps.append(e)
     if comps:

@@ -9,7 +9,7 @@ import urllib.parse
 
 from helpers import HUMAN, ROOT, TempDir, build_osv_mirror, load_fixtures, make_db
 
-from fleetvuln import auth, config
+from fleetvuln import auth, config, inventory
 from fleetvuln.api.server import make_server
 from fleetvuln.db import SYSTEM
 
@@ -335,7 +335,26 @@ class ConfigTest(unittest.TestCase):
             exp = config.export(db)
             self.assertEqual(exp["policy"], doc["policy"])
             self.assertEqual({h["id"] for h in exp["hosts"]}, {h["id"] for h in doc["hosts"]})
+            # apply(export()) changes nothing: no host looks changed, so no host is re-correlated in full
+            seqs = {r["id"]: r["seq"] for r in db.q("SELECT id, seq FROM hosts")}
+            comps = [dict(r) for r in db.q("SELECT host_id, key, detection, version, cpe FROM components ORDER BY id")]
+            config.apply(db, json.loads(json.dumps(exp)), HUMAN)
+            self.assertEqual({r["id"]: r["seq"] for r in db.q("SELECT id, seq FROM hosts")}, seqs)
+            self.assertEqual([dict(r) for r in db.q("SELECT host_id, key, detection, version, cpe FROM components"
+                                                    " ORDER BY id")], comps)
+            self.assertEqual(config.export(db), exp)
             self.assertIsNone(config.policy_drift(db))
+            # a host that registered itself by reporting (no reachability, no labels) and was never declared:
+            # export -> edit an unrelated section -> apply must not mark it changed either
+            inventory.ingest(db, inventory.parse_inventory_text(FAKE_DEBIAN_OUTPUT.replace("legacy-app", "self-reg")),
+                             HUMAN, host_id="self-reg")
+            before = db.one("SELECT seq FROM hosts WHERE id='self-reg'")["seq"]
+            exp = config.export(db)
+            exp.setdefault("feeds", {}).setdefault("epss", {})["url"] = "file:///srv/epss_scores-current.csv.gz"
+            res = config.apply(db, json.loads(json.dumps(exp)), HUMAN)
+            self.assertEqual(res["sections"], ["feeds"])
+            self.assertFalse(res["policy"])
+            self.assertEqual(db.one("SELECT seq FROM hosts WHERE id='self-reg'")["seq"], before)
             db.set_config("policy", {"defaults": {"min_severity": "low"}}, HUMAN, "test")
             self.assertIsNotNone(config.policy_drift(db))
             # secrets never reach the audit trail
