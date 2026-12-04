@@ -44,9 +44,9 @@ def coverage(db: Database) -> dict:
         mm = loads(r["extra"], {}).get("binary_version_mismatch") or {}
         out["package_binary_drift"].append({
             "host": r["host_id"], "component": r["name"], "version": mm.get("binary_version"), "path": mm.get("path"),
-            "kind": "binary-reports-older-version", "package": r["name"], "package_version": r["version"],
-            "hint": "informational: usually packaging (snapshots, patched builds); the package verdict is kept. "
-                    "Investigate only if the binary may have been replaced by an older build"})
+            "kind": "binary-version-differs-within-packaging", "package": r["name"], "package_version": r["version"],
+            "hint": "informational: usually packaging (snapshots, patched builds, distro patch levels); the package "
+                    "verdict is kept. Investigate only if the binary may have been replaced by a different build"})
     feeds_cfg = cfgmod.get(db, "feeds")
     for name in ("nvd", "kev"):
         if (feeds_cfg.get(name) or {}).get("enabled", True):

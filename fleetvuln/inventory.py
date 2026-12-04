@@ -272,6 +272,12 @@ def _owning_package(owner: str, packages: list[dict]) -> Optional[dict]:
     return None
 
 
+def _release_line(v: str) -> tuple:
+    """major.minor of an upstream version (numeric tokens only)."""
+    nums = [t for t in _version_tokens(v) if t.isdigit()]
+    return tuple(int(t) for t in nums[:2])
+
+
 def _versions_compatible(a: str, b: str) -> bool:
     """Same upstream version, allowing one to be a more precise form of the other (bash 5.1 vs 5.1.16)."""
     if a and b and (a in b or b in a):
@@ -306,10 +312,12 @@ def probe_components(p: dict, packages: Optional[list] = None) -> list[dict]:
             same_product = upstream_identity(pkg.get("source_name") or pkg["name"])["upstream"] == ident["upstream"]
             probe = entry.get("probe", p["probe"])
             newer, confident = compare("generic", version, pv)
-            if same_product and not (newer > 0 and confident):
-                # Binary reports an older or incomparable version than its package (pre-release snapshots,
-                # distro-patched builds keeping the original string): packaging, not a rebuild.  The package
-                # verdict, including distro backports, stays authoritative; the mismatch is only reported.
+            if same_product and not (newer > 0 and confident and _release_line(version) != _release_line(pv)):
+                # Binary reports an older, incomparable, or only patch-level-newer version than its package
+                # (pre-release snapshots; distro-patched builds keeping the original string; distributions that
+                # ship upstream patch levels on top of the base version, e.g. a bash X.Y.N package reporting X.Y.N+2):
+                # packaging, not a rebuild.  A rebuild is assumed only when the major.minor release line moves
+                # up.  The package verdict, including backports, stays authoritative; the mismatch is reported.
                 pkg.setdefault("extra", {})["binary_version_mismatch"] = {
                     "path": p["path"], "binary_version": version, "package_upstream": pv}
             elif same_product:
