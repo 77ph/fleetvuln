@@ -75,6 +75,18 @@ class Findings:
         self.db = db
         self.policy = load_policy(db)
         self._mitigations = None
+        self._eff: dict = {}
+
+    def effective(self, host) -> dict:
+        """Effective policy of a host, cached per (host, labels, groups): it was recomputed per evaluation.
+        Callers must treat the result as read-only."""
+        key = (host["id"], host["labels"], host["groups_"], host["kind"], host["os_id"], host["eol"])
+        eff = self._eff.get(key)
+        if eff is None:
+            if len(self._eff) > 10000:
+                self._eff.clear()
+            eff = self._eff[key] = effective_for_host(self.policy, host)
+        return eff
 
     # ------------------------------------------------------------------ mitigations
     def active_mitigations(self) -> list[dict]:
@@ -114,18 +126,18 @@ class Findings:
     # ------------------------------------------------------------------ correlation results -> findings
     def apply_evaluation(self, host, comp, ev, actor: Actor = SYSTEM) -> Optional[str]:
         """Create/update a finding from an Evaluation.  Returns an event name or None."""
+        old = self.db.one("SELECT * FROM findings WHERE host_id=? AND component_key=? AND vuln_id=?",
+                          (host["id"], comp["key"], ev.vuln_id))
+        if old is None and ev.verdict == "not-affected":
+            return None  # the common case: no row, nothing to look up
         vuln = self.db.one("SELECT * FROM vulns WHERE id=?", (ev.vuln_id,))
         expl = ev.explanation()
         expl["component"] = {"key": comp["key"], "class": comp["class"], "name": comp["name"],
                              "version": comp["version"], "path": comp["path"]}
-        old = self.db.one("SELECT * FROM findings WHERE host_id=? AND component_key=? AND vuln_id=?",
-                          (host["id"], comp["key"], ev.vuln_id))
-        if old is None and ev.verdict == "not-affected":
-            return None
         severity = (vuln["severity"] if vuln is not None else None) or "unknown"
         mits = self.mitigations_for(host, comp["key"], comp["name"], ev.vuln_id)
         eff_sev = self.effective_severity(severity, mits)
-        eff = effective_for_host(self.policy, host)
+        eff = self.effective(host)
         cap = eff.get("distro_negligible_cap")
         if cap and (ev.distro_rating or "") in ("unimportant", "negligible") and sev_rank(eff_sev) > sev_rank(cap):
             eff_sev = cap
@@ -208,7 +220,7 @@ class Findings:
         n = 0
         rows = self.db.q("SELECT * FROM findings WHERE host_id=? AND component_key=? AND state IN (%s)"
                          % ",".join("?" * len(OPEN_STATES)), (host["id"], comp_key, *OPEN_STATES))
-        eff = effective_for_host(self.policy, host)
+        eff = self.effective(host)
         with self.db.tx() as c:
             for f in rows:
                 seq = self.db.next_seq()
@@ -297,7 +309,7 @@ class Findings:
     def _review_date(self, state: str, review_at: Optional[str], host) -> str:
         if review_at:
             return review_at
-        eff = effective_for_host(self.policy, host)
+        eff = self.effective(host)
         days = int((eff.get("review_days") or {}).get(state, 30))
         return (datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%d")
 
@@ -426,10 +438,11 @@ class Findings:
         n = 0
         rows = self.db.q("SELECT f.*, c.id AS cid FROM findings f LEFT JOIN components c ON c.host_id=f.host_id"
                          " AND c.key=f.component_key WHERE f.state IN (%s)" % ",".join("?" * len(OPEN_STATES)), OPEN_STATES)
+        hosts = {h["id"]: h for h in self.db.q("SELECT * FROM hosts")}
         for f in rows:
             if f["cid"] is None:
                 continue
-            host = self.db.one("SELECT * FROM hosts WHERE id=?", (f["host_id"],))
+            host = hosts.get(f["host_id"])
             comp = self.db.one("SELECT * FROM components WHERE id=?", (f["cid"],))
             expl = loads(f["explanation"], {})
             notes = [n for n in expl.get("notes", []) if "distro_negligible_cap" not in n and "unbounded_match_cap" not in n]

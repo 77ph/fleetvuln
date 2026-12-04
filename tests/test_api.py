@@ -86,6 +86,8 @@ class APITest(unittest.TestCase):
         st, b = self.call("GET", "/api/v1/briefing?since=0", token=self.agent)
         self.assertEqual(st, 200)
         units = b["needs_decision"]
+        self.assertEqual(b["summary"]["needs_decision"], len(units))  # decisions, not finding rows
+        self.assertGreaterEqual(b["summary"]["needs_decision_findings"], len(units))
         targets = {(u["action"], u["target"]) for u in units}
         self.assertIn(("rebuild-or-upgrade-upstream", "openssl"), targets, units)
         self.assertIn(("upgrade-package", "openssh"), targets)

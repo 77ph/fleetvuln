@@ -112,27 +112,34 @@ def feed_health(db: Database) -> list[dict]:
     return out
 
 
-def _unit_key(f) -> tuple:
-    rem = loads(f["remediation"], {}) or {}
-    comp = (loads(f["explanation"], {}) or {}).get("component", {})
+def _component_of(f) -> dict:
+    keys = f.keys() if hasattr(f, "keys") else f
+    if "comp" in keys:  # selected with json_extract: the full explanation is not loaded
+        return loads(f["comp"], {}) or {}
+    return (loads(f["explanation"], {}) or {}).get("component", {})
+
+
+def _unit_key(f, rem: Optional[dict] = None, comp: Optional[dict] = None) -> tuple:
+    rem = rem if rem is not None else (loads(f["remediation"], {}) or {})
+    comp = comp if comp is not None else _component_of(f)
     return (rem.get("action") or "investigate", rem.get("package") or rem.get("component") or comp.get("name"),
             f["verdict"] if f["verdict"] == "unknown" else "",
             f["component_key"].split(":")[1] if f["component_key"].startswith("package:") else "")  # deb/rpm/apk
 
 
-def remediation_units(rows: list, limit: int = 40) -> list[dict]:
+def remediation_units(rows: list, limit: Optional[int] = 40, totals: Optional[dict] = None) -> list[dict]:
     units: dict[tuple, dict] = {}
     for f in rows:
-        k = _unit_key(f)
+        rem = loads(f["remediation"], {}) or {}  # parsed once per row
+        comp = _component_of(f)
+        k = _unit_key(f, rem, comp)
         u = units.get(k)
-        comp = (loads(f["explanation"], {}) or {}).get("component", {})
         if u is None:
-            rem = loads(f["remediation"], {}) or {}
             u = units[k] = {"action": k[0], "target": k[1], "to": None, "pkg_type": k[3] or None, "note": rem.get("note"),
                             "via": rem.get("via"), "priority": f["priority"], "kev": False, "max_severity": "unknown",
                             "verdicts": set(), "hosts": set(), "vulns": set(), "finding_ids": [],
                             "component_class": comp.get("class"), "paths": set()}
-        to = (loads(f["remediation"], {}) or {}).get("to")
+        to = rem.get("to")
         scheme = {"deb": "dpkg", "rpm": "rpm", "apk": "apk"}.get(u["pkg_type"] or "", "generic")
         if to and (u["to"] is None or compare(scheme, to, u["to"])[0] > 0):
             u["to"] = to  # one action per package: upgrade to the highest required fixed version
@@ -154,7 +161,13 @@ def remediation_units(rows: list, limit: int = 40) -> list[dict]:
                     "verdicts": sorted(u["verdicts"]), "paths": sorted(u["paths"])[:10],
                     "finding_ids": u["finding_ids"][:200], "finding_count": len(u["finding_ids"])})
     out.sort(key=lambda u: (PRIO_ORDER.get(u["priority"], 9), not u["kev"], -sev_rank(u["max_severity"]), -u["vuln_count"]))
-    return out[:limit]
+    if totals is not None:
+        totals["units"] = len(out)
+        by_prio: dict = {}
+        for u in out:
+            by_prio[u["priority"]] = by_prio.get(u["priority"], 0) + 1
+        totals["units_by_priority"] = by_prio
+    return out if limit is None else out[:limit]
 
 
 def build(db: Database, since: Optional[int] = None, limit: int = 40) -> dict:
@@ -163,8 +176,13 @@ def build(db: Database, since: Optional[int] = None, limit: int = 40) -> dict:
         r = db.one("SELECT to_seq FROM cycles WHERE status='ok' AND to_seq IS NOT NULL ORDER BY id DESC LIMIT 1 OFFSET 1")
         since = r["to_seq"] if r else 0
     open_ph = ",".join("?" * len(OPEN_STATES))
-    base = ("SELECT f.*, v.kev, v.summary FROM findings f LEFT JOIN vulns v ON v.id=f.vuln_id ")
-    needs = db.q(base + "WHERE f.state='new' AND f.priority<>'below-threshold' ORDER BY f.id")
+    # only the columns units need: the explanation JSON of every open finding is not loaded (fleet scale)
+    needs = db.q("SELECT f.id, f.host_id, f.vuln_id, f.verdict, f.priority, f.severity, f.remediation,"
+                 " f.component_key, json_extract(f.explanation, '$.component') AS comp, v.kev"
+                 " FROM findings f LEFT JOIN vulns v ON v.id=f.vuln_id"
+                 " WHERE f.state='new' AND f.priority<>'below-threshold' ORDER BY f.id")
+    unit_totals: dict = {}
+    units = remediation_units(needs, None, unit_totals)
     counts = {}
     for r in db.q(f"SELECT priority, verdict, COUNT(*) n FROM findings WHERE state IN ({open_ph}) GROUP BY priority, verdict",
                   OPEN_STATES):
@@ -201,9 +219,11 @@ def build(db: Database, since: Optional[int] = None, limit: int = 40) -> dict:
         "cursor": {"since": since, "until": until, "next": until},
         "last_cycle": dict(last_cycle) if last_cycle else None,
         "summary": {"open_by_priority": counts, "by_state": states, "new_findings_since_cursor": new_since,
-                    "needs_decision": len(needs), "open_escalations": len(esc), "review_due": len(review_due),
+                    # decisions, not rows: one kernel upgrade with thousands of CVEs is one decision
+                    "needs_decision": unit_totals["units"], "needs_decision_by_priority": unit_totals["units_by_priority"],
+                    "needs_decision_findings": len(needs), "open_escalations": len(esc), "review_due": len(review_due),
                     "misses_recorded": misses, "hosts": db.one("SELECT COUNT(*) FROM hosts")[0]},
-        "needs_decision": remediation_units(needs, limit),
+        "needs_decision": units[:limit],
         "state_changes": changes,
         "review_due": review_due,
         "mitigations_review_due": mit_due,
