@@ -45,6 +45,25 @@ def sync_feeds(db: Database, cfg: dict, workdir: str, only: Optional[list] = Non
     return results
 
 
+def reprioritize_if_inputs_changed(db: Database, log=print) -> Optional[int]:
+    """Priority depends on inputs that do not bump change cursors (the policy, EPSS scores).  Unchanged
+    hosts are no longer fully re-correlated each cycle, so recompute open findings when those inputs moved."""
+    import hashlib
+    from .findings import Findings
+    from .policy import load_policy
+    epss = db.one("SELECT last_success FROM feed_state WHERE source='epss'")
+    fp = hashlib.sha256((dumps(load_policy(db)) + "|" + str(epss["last_success"] if epss else "")).encode()).hexdigest()
+    prev = db.one("SELECT value FROM meta WHERE key='reprioritize_fingerprint'")
+    if prev and prev["value"] == fp:
+        return None
+    n = Findings(db).reapply_mitigations()
+    with db.tx() as c:
+        c.execute("INSERT INTO meta(key, value) VALUES('reprioritize_fingerprint', ?)"
+                  " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (fp,))
+    log(f"reprioritized open findings after policy/EPSS change: {n} updated")
+    return n
+
+
 def run_cycle(db: Database, workdir: str, feeds: bool = True, collect: bool = False, log=print) -> dict:
     os.makedirs(workdir, exist_ok=True)
     lock_path = os.path.join(workdir, "cycle.lock")
@@ -78,6 +97,7 @@ def run_cycle(db: Database, workdir: str, feeds: bool = True, collect: bool = Fa
             # have seq > corr_upto and are picked up by the next cycle instead of being skipped for good
             corr_upto = db.current_seq()
             stats["correlation"] = correlate(db, since_seq=corr_since, until_seq=corr_upto, log=log)
+            stats["reprioritized"] = reprioritize_if_inputs_changed(db, log)
             errors += [f"host {e['host']}: {e['error']}" for e in stats["correlation"].get("errors", [])]
         except Exception as e:
             status = "failed"
@@ -95,7 +115,8 @@ def run_cycle(db: Database, workdir: str, feeds: bool = True, collect: bool = Fa
                   for e in brief["escalations"]]
         if brief["summary"]["needs_decision"] and status == "ok":
             events.append({"type": "cycle", "dedupe_key": f"cycle:{cid}", "title": f"cycle {cid}: "
-                           f"{brief['summary']['needs_decision']} findings need a decision",
+                           f"{brief['summary']['needs_decision']} decisions needed "
+                           f"({brief['summary']['needs_decision_findings']} findings)",
                            "text": "\n".join(f"{u['priority']} {u['action']} {u['target']} -> {u['to'] or '?'}"
                                              f" ({u['vuln_count']} vulns, {len(u['hosts'])} hosts)"
                                              for u in brief["needs_decision"][:15]),

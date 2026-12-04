@@ -498,6 +498,26 @@ def restrict_push_manifest(manifest: dict) -> dict:
     return m
 
 
+_COMP_COLS = ("class", "name", "version", "pkg_type", "source_name", "source_version", "ecosystem", "upstream", "cpe",
+              "path", "detection", "arch", "extra")
+_HOST_MATERIAL = ("os_id", "os_version", "os_codename", "os_family", "eol", "distro_ecosystems", "arch",
+                  "kernel_release", "kernel_version")
+
+
+def _was_stale(db: Database, old) -> bool:
+    """A host returning from staleness needs a full pass (its verdicts on later deltas were 'unknown')."""
+    if not old["last_inventory_at"]:
+        return True
+    from .policy import load_policy
+    return host_is_stale(old, int(load_policy(db)["defaults"].get("stale_inventory_days", 7)))
+
+
+def _facts_core(facts_json: Optional[str]) -> dict:
+    """Facts that can change a verdict (collector diagnostics excluded)."""
+    f = loads(facts_json, {}) or {}
+    return {k: v for k, v in f.items() if k not in ("collector_warnings", "collector")}
+
+
 def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = None,
            origin: str = "collector", mode: str = "replace") -> dict:
     """Store one host's inventory.  ``mode=replace`` replaces only components
@@ -549,7 +569,9 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
         eol = distro["eol"]
         if facts.get("eol_override") is not None:
             eol = bool(facts["eol_override"])
-        seq = db.next_seq()
+        # a new seq only when something correlation depends on changed (decided below): an unchanged daily
+        # inventory must not force a full re-correlation of the host
+        seq = old["seq"] if old else db.next_seq()
         keep_mid = old["machine_id"] if old and not in_container else None
         row = dict(name=h.get("hostname") or (old["name"] if old else hid), machine_id=machine_id or keep_mid,
                    os_id=osi.get("id") or None, os_version=osi.get("version_id") or None,
@@ -576,6 +598,8 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
             if a:
                 c.execute("INSERT OR IGNORE INTO host_aliases(host_id, alias, kind) VALUES(?,?,?)",
                           (hid, a, "address" if re.match(r"^[0-9a-fA-F.:]+$", a) and any(ch.isdigit() for ch in a) else "name"))
+        material = old is None or any(old[k] != row[k] for k in _HOST_MATERIAL) or \
+            _facts_core(old["facts"]) != _facts_core(row["facts"]) or _was_stale(db, old)
         existing = {r["key"]: r for r in c.execute("SELECT * FROM components WHERE host_id=?", (hid,))}
         seen = set()
         added = changed = 0
@@ -592,6 +616,8 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
             if k in existing:
                 if existing[k]["version"] != comp.get("version", ""):
                     changed += 1
+                if tuple(existing[k][col] for col in _COMP_COLS) != vals:
+                    material = True
                 c.execute("UPDATE components SET class=?, name=?, version=?, pkg_type=?, source_name=?, source_version=?,"
                           " ecosystem=?, upstream=?, cpe=?, path=?, detection=?, arch=?, extra=? WHERE host_id=? AND key=?",
                           (*vals, hid, k))
@@ -609,6 +635,8 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
                 if r_origin == origin or (r["class"] == "kernel" and kc is not None):
                     c.execute("DELETE FROM components WHERE id=?", (r["id"],))
                     removed += 1
+        if old is not None and (material or added or removed):
+            c.execute("UPDATE hosts SET seq=? WHERE id=?", (db.next_seq(), hid))
         summary = {"host_id": hid, "components": len(seen), "added": added, "changed": changed, "removed": removed,
                    "warnings": warnings, "eol": eol, "distro": distro["family"], "ecosystems": distro["ecosystems"]}
         db.audit(actor, "inventory.submit", "host", hid, None, {k: v for k, v in summary.items() if k != "warnings"},

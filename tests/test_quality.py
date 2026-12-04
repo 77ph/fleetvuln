@@ -88,6 +88,48 @@ class FailedHostRetryTest(unittest.TestCase):
             self.assertGreater(db.one("SELECT seq FROM hosts WHERE id='h1'")["seq"], 8)
 
 
+class IncrementalCorrelationTest(unittest.TestCase):
+    MANIFEST = {"host": {"hostname": "h1", "machine_id": "mid-h1"}, "os": {"id": "debian", "version_id": "12"},
+                "components": [{"class": "package", "name": "pkg", "version": "1.0-1", "pkg_type": "deb",
+                                "source_name": "pkg", "source_version": "1.0-1"}]}
+
+    def test_identical_inventory_does_not_force_full_pass(self):
+        import copy
+        from fleetvuln import inventory
+        from fleetvuln.db import SYSTEM
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+            inventory.ingest(db, copy.deepcopy(self.MANIFEST), SYSTEM)
+            s1 = db.one("SELECT seq FROM hosts WHERE id='h1'")["seq"]
+            inventory.ingest(db, copy.deepcopy(self.MANIFEST), SYSTEM)
+            self.assertEqual(db.one("SELECT seq FROM hosts WHERE id='h1'")["seq"], s1)
+            m = copy.deepcopy(self.MANIFEST)
+            m["components"][0]["version"] = "1.0-2"
+            inventory.ingest(db, m, SYSTEM)
+            s2 = db.one("SELECT seq FROM hosts WHERE id='h1'")["seq"]
+            self.assertGreater(s2, s1)
+            m["components"].append({"class": "package", "name": "other", "version": "2", "pkg_type": "deb"})
+            inventory.ingest(db, m, SYSTEM)
+            s3 = db.one("SELECT seq FROM hosts WHERE id='h1'")["seq"]
+            self.assertGreater(s3, s2)
+            # a host coming back from staleness gets a full pass even with the same inventory
+            with db.tx() as c:
+                c.execute("UPDATE hosts SET last_inventory_at='2000-01-01T00:00:00Z' WHERE id='h1'")
+            inventory.ingest(db, m, SYSTEM)
+            self.assertGreater(db.one("SELECT seq FROM hosts WHERE id='h1'")["seq"], s3)
+
+    def test_reprioritize_runs_once_per_policy_or_epss_change(self):
+        from fleetvuln.cycle import reprioritize_if_inputs_changed
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+            self.assertIsNotNone(reprioritize_if_inputs_changed(db, log=lambda m: None))
+            self.assertIsNone(reprioritize_if_inputs_changed(db, log=lambda m: None))
+            with db.tx() as c:
+                c.execute("INSERT INTO feed_state(source, last_success) VALUES('epss', '2099-01-02T00:00:00Z')"
+                          " ON CONFLICT(source) DO UPDATE SET last_success=excluded.last_success")
+            self.assertIsNotNone(reprioritize_if_inputs_changed(db, log=lambda m: None))
+
+
 class RemediationTargetTest(unittest.TestCase):
     def test_package_scheme_picks_the_real_highest_fix(self):
         from fleetvuln.versions import compare

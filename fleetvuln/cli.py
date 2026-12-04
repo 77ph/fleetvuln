@@ -175,7 +175,7 @@ def cmd_briefing(args):
         return _out(args, b)
     s = b["summary"]
     lines = [f"fleetvuln briefing (cursor {b['cursor']['since']} -> {b['cursor']['until']})",
-             f"hosts: {s['hosts']}  needs decision: {s['needs_decision']}  open escalations: {s['open_escalations']}"
+             f"hosts: {s['hosts']}  decisions needed: {s['needs_decision']} ({s.get('needs_decision_findings', 0)} findings)  open escalations: {s['open_escalations']}"
              f"  review due: {s['review_due']}  new since cursor: {s['new_findings_since_cursor']}", ""]
     for u in b["needs_decision"]:
         lines.append(f"  {u['priority']:<4} {u['action']:<28} {str(u['target']):<24} -> {u['to'] or '?':<26} "

@@ -187,7 +187,7 @@ def dashboard(handler, actor, q, form):
     tot = lambda p: sum((open_by.get(p) or {}).values())
     cards = "".join(f"<div class='card'><div class='n'>{n}</div><div class='muted'>{e(l)}</div></div>" for l, n in [
         ("hosts monitored", s["hosts"]), ("P1 open", tot("P1")), ("P2 open", tot("P2")), ("P3 open", tot("P3")),
-        ("P4 open", tot("P4")), ("below threshold", tot("below-threshold")), ("need a decision", s["needs_decision"]),
+        ("P4 open", tot("P4")), ("below threshold", tot("below-threshold")), ("decisions needed", f"{s['needs_decision']} ({s.get('needs_decision_findings', 0)} findings)"),
         ("open escalations", s["open_escalations"]), ("review due", s["review_due"]), ("recorded misses", s["misses_recorded"])])
     gaps = b["coverage_gaps"]
     gap_line = ", ".join(f"{k.replace('_', ' ')}: {v}" for k, v in gaps.items() if v)
