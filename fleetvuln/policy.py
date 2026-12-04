@@ -34,6 +34,7 @@ DEFAULT_POLICY: dict = {
         "distro_negligible_cap": "low",      # Debian 'unimportant' / Ubuntu 'negligible' -> effective severity cap (null: off)
         "unbounded_match_cap": "low",        # matched only by a CPE without any version bounds ... (null: off)
         "unbounded_match_min_age_years": 5,  # ... on a vulnerability published more than N years ago
+        "kernel_subsystem_absent_cap": "low",  # kernel flaw in a subsystem newer than the running kernel (null: off)
         "priority_rules": [
             {"if": {"kev": True, "verdict": ["affected", "possibly-affected"]}, "priority": "P1"},
             {"if": {"min_severity": "critical", "labels": {"exposure": "internet"}}, "priority": "P1"},
