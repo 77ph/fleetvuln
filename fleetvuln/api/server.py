@@ -184,6 +184,23 @@ class App:
         self.workdir = workdir
         self.bg_lock = threading.Lock()
         self.bg: dict = {}
+        self.bg_running: set = set()
+
+    def start_bg(self, key: str, fn: Callable[[], None]) -> bool:
+        """Single-flight background job: False if a job with this key is already running."""
+        with self.bg_lock:
+            if key in self.bg_running:
+                return False
+            self.bg_running.add(key)
+
+        def wrapper():
+            try:
+                fn()
+            finally:
+                with self.bg_lock:
+                    self.bg_running.discard(key)
+        threading.Thread(target=wrapper, daemon=True).start()
+        return True
 
     def policy(self) -> dict:
         return load_policy(self.db)
@@ -246,8 +263,8 @@ def h_cycle_run(app: App, req: Request):
         res = run_cycle(app.db, app.workdir, feeds=feeds, collect=collect, log=logs.append)
         res["log"] = logs[-100:]
         return (200 if res["status"] != "skipped" else 409), res
-    t = threading.Thread(target=_run_cycle_bg, args=(app, feeds, collect), daemon=True)
-    t.start()
+    if not app.start_bg("cycle", lambda: _run_cycle_bg(app, feeds, collect)):
+        raise APIError(409, "already_running", "a background cycle is already running; poll /api/v1/cycles?limit=1")
     return 202, {"status": "started", "poll": "/api/v1/cycles?limit=1", "started_at": now()}
 
 
@@ -412,15 +429,13 @@ def h_inventory(app: App, req: Request):
                 if req.q("host_id"):
                     raise APIError(403, "forbidden", "an unbound inventory token cannot choose the host id")
                 hid = inventory.resolve_host_id(app.db, manifest, None)
-                old = app.db.one("SELECT machine_id, last_inventory_at FROM hosts WHERE id=?", (hid,))
-                mid = ((manifest.get("host") or {}).get("machine_id") or "").strip()
-                # an unbound token may claim: a new host, a host the operator declared but that never reported,
-                # or a host whose recorded machine-id it presents (the same machine, e.g. after an upgrade)
-                if old and old["last_inventory_at"] and not (old["machine_id"] and mid == old["machine_id"]):
+                old = app.db.one("SELECT last_inventory_at FROM hosts WHERE id=?", (hid,))
+                # an unbound token may claim only a new host or one the operator declared that never reported.
+                # A machine-id is an identifier, not a secret (read tokens see it), so it never authorises a claim.
+                if old and old["last_inventory_at"]:
                     raise APIError(403, "forbidden",
-                                   f"host {hid!r} already reported with another identity and this token is not bound "
-                                   f"to it; create a host-bound token: fleetvuln token create NAME --scopes inventory "
-                                   f"--host {hid}")
+                                   f"host {hid!r} has already reported and this token is not bound to it; create a "
+                                   f"host-bound token: fleetvuln token create NAME --scopes inventory --host {hid}")
             res = inventory.ingest(app.db, manifest, actor, host_id=hid, origin="collector", mode="replace")
             if not actor.bound_host:
                 auth.bind_token(app.db, actor.token_id, hid)
@@ -656,7 +671,12 @@ def h_bulk_transition(app: App, req: Request):
         raise APIError(422, "too_many", "at most 5000 ids per call")
     fs = app.findings()
     ok, failed = [], {}
+    if not isinstance(b["ids"], list):
+        raise APIError(400, "invalid_value", "'ids' must be a list of finding ids")
     for fid in b["ids"]:
+        if isinstance(fid, bool) or not (isinstance(fid, int) or (isinstance(fid, str) and fid.isdigit() and len(fid) <= 18)):
+            failed[str(fid)[:40]] = {"code": "invalid_id", "message": "finding id must be an integer"}
+            continue
         try:
             fs.transition(req.actor, int(fid), b["state"], b["reason"], b.get("review_at"), bool(b.get("force")))
             ok.append(fid)
@@ -796,7 +816,9 @@ def h_feed_sync(app: App, req: Request):
         logs: list = []
         res = sync_feeds(Database(app.db.path), full_config(app.db), app.workdir, only=[name], full=full, log=logs.append)
         app.bg[f"feed:{name}"] = {"finished_at": now(), "result": res, "log": logs[-30:]}
-    threading.Thread(target=run, daemon=True).start()
+    # one feed sync at a time (concurrent syncs of a feed would race on feed_state)
+    if not app.start_bg("feeds", run):
+        raise APIError(409, "already_running", "a feed sync is already running; poll /api/v1/feeds")
     return 202, {"status": "started", "poll": "/api/v1/feeds"}
 
 
@@ -936,7 +958,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(status, out)
         except APIError as e:
             self._error(e.status, e.code, e.message, e.details)
-        except (sqlite3.InterfaceError, sqlite3.ProgrammingError, TypeError, KeyError, AttributeError, OverflowError):
+        except (sqlite3.InterfaceError, sqlite3.ProgrammingError, TypeError, KeyError, AttributeError, OverflowError,
+                ValueError):
             # a JSON value of the wrong type reached code that expected another one
             self._error(400, "invalid_value", "a request field has the wrong type or is missing")
         except Exception:  # pragma: no cover

@@ -143,6 +143,41 @@ class ServerSecurityTest(unittest.TestCase):
                                                           "components": []}, tok)
         self.assertEqual(st, 403, res)
 
+    def test_unbound_token_cannot_claim_by_matching_machine_id(self):
+        # a machine-id is readable by any read token: presenting it must not authorise a takeover
+        tok = auth.create_token(self.db, "push-y", ["inventory"], "system", SYSTEM)
+        self.db.conn.execute("INSERT OR IGNORE INTO hosts(id, name, kind, labels, groups_, reachability, facts,"
+                             " created_at, updated_at, seq) VALUES('reported', 'reported', 'host', '{}', '[]', '{}',"
+                             " '{}', '2026-01-01', '2026-01-01', 0)")
+        self.db.conn.execute("UPDATE hosts SET last_inventory_at='2026-01-01T00:00:00Z', machine_id='mid-known'"
+                             " WHERE id='reported'")
+        self.db.conn.commit()
+        for host in ({"machine_id": "mid-known"}, {"hostname": "reported", "machine_id": "mid-known"}):
+            st, res = self.call("POST", "/api/v1/inventory", {"host": host, "components": []}, tok)
+            self.assertEqual(st, 403, (host, res))
+        self.assertIsNone(self.db.one("SELECT bound_host FROM tokens WHERE name='push-y'")["bound_host"])
+
+    def test_bulk_transition_bad_ids_are_reported_not_500(self):
+        st, res = self.call("POST", "/api/v1/findings/transition",
+                            {"ids": ["abc", True, 999999999], "state": "triaged", "reason": "x"}, self.agent)
+        self.assertEqual(st, 200, res)
+        self.assertEqual(res["failed"]["abc"]["code"], "invalid_id")
+        self.assertEqual(res["failed"]["True"]["code"], "invalid_id")
+        self.assertIn("999999999", res["failed"])
+
+    def test_background_jobs_are_single_flight(self):
+        import fleetvuln.api.server as srvmod
+        gate = threading.Event()
+        app = srvmod.App(self.db, self.tmp)
+        self.assertTrue(app.start_bg("cycle", gate.wait))
+        self.assertFalse(app.start_bg("cycle", gate.wait))
+        gate.set()
+        for _ in range(50):
+            if "cycle" not in app.bg_running:
+                break
+            time.sleep(0.05)
+        self.assertTrue(app.start_bg("cycle", lambda: None))
+
     # --- HTTP layer
     def test_body_not_read_before_auth(self):
         out = self.raw(b"POST /api/v1/inventory HTTP/1.1\r\nHost: x\r\nContent-Length: 50000000\r\n\r\n")
@@ -220,6 +255,35 @@ class ParserSecurityTest(unittest.TestCase):
         t0 = time.time()
         probe_version({"probe": "glibc", "output": "1" * 1500 + "x", "path": "/usr/bin/ldd", "owner": ""})
         self.assertLess(time.time() - t0, 0.5)
+
+
+class NotifyTest(unittest.TestCase):
+    def test_email_subject_has_no_line_breaks(self):
+        import fleetvuln.notify as notify
+        sent = {}
+
+        class FakeSMTP:
+            def __init__(self, *a, **kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def send_message(self, msg):
+                sent["subject"] = msg["Subject"]
+                msg.as_bytes()  # would raise on CR/LF in a header
+        orig = notify.smtplib.SMTP
+        notify.smtplib.SMTP = FakeSMTP
+        try:
+            notify.email({"from": "fv@example.internal", "to": "ops@example.internal"},
+                         {"type": "escalation", "title": "pkg\r\nBcc: x@example.internal"})
+        finally:
+            notify.smtplib.SMTP = orig
+        self.assertNotIn("\n", sent["subject"])
+        self.assertNotIn("\r", sent["subject"])
 
 
 class RedactionTest(unittest.TestCase):
