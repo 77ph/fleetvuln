@@ -286,6 +286,25 @@ def cmd_stats(args):
         print(f"... more groups (use --top)")
 
 
+def cmd_mcp(args):
+    from .mcp import MCPServer, Pseudonyms, read_token
+    db = _db(args)
+    if args.resolve:
+        real = Pseudonyms(db).resolve(args.resolve.strip())
+        if real is None:
+            raise SystemExit(f"fleetvuln: unknown pseudonym {args.resolve!r}")
+        print(real)
+        return
+    srv = MCPServer(db, _home(args), read_token(args.token_file), allow_write=args.allow_write,
+                    pseudonymize=not args.real_names)
+    # stdout carries the protocol only: anything else printed in this process goes to stderr
+    proto, sys.stdout = sys.stdout, sys.stderr
+    try:
+        srv.serve(sys.stdin, proto)
+    finally:
+        sys.stdout = proto
+
+
 def cmd_token(args):
     from . import auth
     db = _db(args)
@@ -407,6 +426,15 @@ def main(argv=None):
     s.add_argument("--top", type=int, default=50, help="max groups (default 50)")
     _finding_filter_args(s)
     s.set_defaults(fn=cmd_stats)
+
+    s = sub.add_parser("mcp", help="MCP server on stdio: fleetvuln as tools for an AI agent")
+    s.add_argument("--token-file", help="file holding the token (default: env FLEETVULN_TOKEN)")
+    s.add_argument("--allow-write", action="store_true",
+                   help="also offer triage/transition/mitigation/escalation/cycle/feed-sync tools (agent scope)")
+    s.add_argument("--real-names", action="store_true",
+                   help="do not replace host names/addresses with pseudonyms (only for a model that runs locally)")
+    s.add_argument("--resolve", metavar="PSEUDONYM", help="print the host/address behind a pseudonym and exit")
+    s.set_defaults(fn=cmd_mcp)
 
     s = sub.add_parser("token", help="API tokens")
     ts = s.add_subparsers(dest="token_cmd", required=True)

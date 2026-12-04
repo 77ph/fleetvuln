@@ -4,6 +4,9 @@ This guide is for the AI operations agent that installs fleetvuln, configures it
 it on a schedule and acts on its output on behalf of a human. The human owns **policy**; you own the
 **routine**. Everything you need is in the API; the web UI is the human's oversight surface.
 
+If your client speaks MCP, `fleetvuln mcp` offers the routine below as typed tools, with host identities
+pseudonymised by default. See [mcp.md](mcp.md). Everything here applies the same way.
+
 ## 1. Setup (once)
 
 1. Install: copy the repository to the server (no dependencies). `export FLEETVULN_HOME=/var/lib/fleetvuln`.
