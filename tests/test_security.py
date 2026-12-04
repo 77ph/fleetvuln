@@ -197,6 +197,20 @@ class ServerSecurityTest(unittest.TestCase):
         self.assertIsNotNone(row)
         self.assertNotEqual(row["status"], 0)
 
+    def test_host_filters_apply_before_paging(self):
+        for i in range(4):
+            self.call("PUT", f"/api/v1/hosts/lbl-{i}", {"labels": {"tier": "gold" if i % 2 else "iron"},
+                                                         "groups": ["g1"] if i >= 2 else []}, self.admin)
+        st, res = self.call("GET", "/api/v1/hosts?label=tier:gold&limit=1", token=self.admin)
+        self.assertEqual((st, [h["id"] for h in res["items"]]), (200, ["lbl-1"]))
+        st, res = self.call("GET", "/api/v1/hosts?label=tier:gold&limit=1&cursor=" + res["next_cursor"],
+                            token=self.admin)
+        self.assertEqual([h["id"] for h in res["items"]], ["lbl-3"])
+        st, res = self.call("GET", "/api/v1/hosts?group=g1&label=tier:iron", token=self.admin)
+        self.assertEqual([h["id"] for h in res["items"]], ["lbl-2"])
+        st, _ = self.call("GET", "/api/v1/hosts?label=a\"b:x", token=self.admin)
+        self.assertEqual(st, 400)
+
     # --- HTTP layer
     def test_body_not_read_before_auth(self):
         out = self.raw(b"POST /api/v1/inventory HTTP/1.1\r\nHost: x\r\nContent-Length: 50000000\r\n\r\n")

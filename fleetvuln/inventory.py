@@ -367,12 +367,6 @@ def probe_components(p: dict, packages: Optional[list] = None) -> list[dict]:
     return out
 
 
-def probe_to_component(p: dict) -> Optional[dict]:
-    """Backward-compatible helper: the source-build component of an unowned probe, if any."""
-    found = [c for c in probe_components(p) if "embedded_in" not in c.get("extra", {})]
-    return found[0] if found else None
-
-
 # --------------------------------------------------------------------------- kernel
 
 def running_kernel_component(os_info: dict, distro: dict, kernel: dict, packages: list[dict]) -> Optional[dict]:

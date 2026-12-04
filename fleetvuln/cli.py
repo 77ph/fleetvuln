@@ -78,10 +78,19 @@ def cmd_serve(args):
     print(f"fleetvuln {__version__} listening on {scheme}://{listen}  (API /api/v1, UI /ui)", file=sys.stderr)
     if not listen.startswith(("127.", "localhost", "[::1]")) and not srv_cfg.get("tls_cert"):
         print("WARNING: listening on a non-loopback address without TLS; put a TLS reverse proxy in front", file=sys.stderr)
+    import signal
+    import threading
+
+    def _stop(signum, frame):  # SIGTERM (systemd stop) -> finish in-flight requests, then exit
+        print(f"fleetvuln: signal {signum}, shutting down", file=sys.stderr)
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, _stop)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        srv.server_close()
 
 
 def cmd_cycle(args):
@@ -257,8 +266,11 @@ def cmd_export(args):
     db = _db(args)
     data = json.dumps(export_all(db, include_audit=args.audit), indent=2, default=str)
     if args.output:
-        with open(args.output, "w", encoding="utf-8") as f:
+        tmp = args.output + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # an export holds the fleet map
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(data)
+        os.replace(tmp, args.output)  # atomic: never a half-written export
     else:
         print(data)
 

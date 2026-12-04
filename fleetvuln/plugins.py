@@ -19,6 +19,7 @@ through to the built-in strategy).
 from __future__ import annotations
 
 import importlib
+import sys
 from typing import Any, Callable
 
 
@@ -39,8 +40,9 @@ def _entry_points(group: str) -> dict[str, Any]:
         for ep in sel:
             try:
                 out[ep.name] = ep.load()
-            except Exception:  # a broken plugin must not take the core down
-                pass
+            except Exception as e:  # a broken plugin must not take the core down -- but say so
+                print(f"fleetvuln: plugin {group}:{ep.name} failed to load ({type(e).__name__}: {e}); skipped",
+                      file=sys.stderr)
     except Exception:
         pass
     return out

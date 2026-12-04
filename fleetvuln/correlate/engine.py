@@ -116,7 +116,10 @@ class Correlator:
         try:
             from .. import plugins
             self.plugin_strategies = plugins.strategies({"plugins": db.get_config("plugins", {}) or {}})
-        except Exception:  # a broken plugin must not stop correlation
+        except Exception as e:  # a broken plugin must not stop correlation -- but it must not go unnoticed
+            import sys
+            print(f"fleetvuln: correlation strategy plugins failed to load ({type(e).__name__}: {e}); "
+                  f"using built-in strategies only", file=sys.stderr)
             self.plugin_strategies = {}
 
     # ------------------------------------------------------------------ context
@@ -206,12 +209,11 @@ class Correlator:
         # before the first sync that would only produce noise -- it is reported as a coverage gap instead
         if cls in ("source-build", "firmware") or (cls == "kernel" and not comp["pkg_type"]) or (
                 is_pkg and comp["upstream"] in KNOWN and not ctx.awaiting):
-            if True:
-                cpes, cna = self.upstream_keys(comp)
-                if cpes:
-                    add("upstream", self._rows(f"a.kind='upstream' AND a.package IN ({','.join('?' * len(cpes))})", cpes, vuln_ids))
-                if cna:
-                    add("cna", self._rows(f"a.kind='cna' AND a.package IN ({','.join('?' * len(cna))})", cna, vuln_ids))
+            cpes, cna = self.upstream_keys(comp)
+            if cpes:
+                add("upstream", self._rows(f"a.kind='upstream' AND a.package IN ({','.join('?' * len(cpes))})", cpes, vuln_ids))
+            if cna:
+                add("cna", self._rows(f"a.kind='cna' AND a.package IN ({','.join('?' * len(cna))})", cna, vuln_ids))
         if cls == "ecosystem" and comp["ecosystem"]:
             name = comp["name"]
             names = sorted({name, name.lower(), re.sub(r"[-_.]+", "-", name.lower())})
@@ -226,7 +228,7 @@ class Correlator:
         plug = self.plugin_strategies.get(cls)
         if plug is not None:
             ev = plug(self, ctx, comp, vid, rows)
-        if ev is not None:
+        if ev is not None:  # a plugin strategy decided
             pass
         elif cls == "ecosystem":
             ev = self._eval_ecosystem(comp, vid, rows.get("ecosystem", []))
