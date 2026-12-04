@@ -73,9 +73,13 @@ grep -o -E '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$tmp/text" \
 } > "$tmp/deny" 2>/dev/null
 if [ -s "$tmp/deny" ]; then
   # never echo the matched private term back into CI logs
-  if grep -i -E -q -f "$tmp/deny" "$tmp/text" "$tmp/files"; then
-    n=$(grep -i -E -c -f "$tmp/deny" "$tmp/text")
+  grep -i -E -q -f "$tmp/deny" "$tmp/text" "$tmp/files" 2>/dev/null; rc=$?
+  if [ $rc -eq 0 ]; then
+    n=$(cat "$tmp/text" "$tmp/files" | grep -i -E -c -f "$tmp/deny")
     report "$n line(s) match the private deny-list (terms not shown); run: grep -inEf $DENY <files>"
+  elif [ $rc -ne 1 ]; then
+    # fail closed: a broken pattern must not silently disable the check
+    report "private deny-list could not be applied (invalid regex?); check: grep -E -f $DENY /dev/null"
   fi
 fi
 [ -r "$DENY" ] || [ -n "${CI:-}" ] || echo "public-safety: note: no private deny-list at $DENY" >&2
