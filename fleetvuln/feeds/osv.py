@@ -242,18 +242,26 @@ class OSVSource(Source):
             for ts, vid in lines:
                 if ts <= cursor:
                     break
-                todo.append(vid)
+                todo.append((ts, vid))
             if len(todo) <= FULL_RESYNC_THRESHOLD:
                 changed = 0
-                for vid in todo:
+                failed_ts = []
+                for ts, vid in todo:
                     try:
                         rec = json.loads(self.fetcher.get_bytes(self.url(eco, urllib.parse.quote(vid) + ".json")))
                     except FeedError as e:
                         log(f"osv: {eco}/{vid}: {e}")
+                        failed_ts.append(ts)
                         continue
                     changed += self.import_record(rec)
-                log(f"osv: {eco}: {len(todo)} modified since {cursor}, {changed} changed")
-                return {"mode": "delta", "fetched": len(todo), "changed": changed, "cursor": newest}
+                new_cursor = newest
+                if failed_ts:
+                    # never move the cursor past a record we could not fetch: it is retried next time
+                    oldest_failed = min(failed_ts)
+                    new_cursor = max([t for t, _ in lines if t < oldest_failed and t >= cursor] or [cursor])
+                log(f"osv: {eco}: {len(todo)} modified since {cursor}, {changed} changed, {len(failed_ts)} failed")
+                return {"mode": "delta", "fetched": len(todo), "changed": changed, "failed": len(failed_ts),
+                        "cursor": new_cursor}
             log(f"osv: {eco}: {len(todo)} modified records; full re-import is cheaper")
         dest = os.path.join(self.workdir, f"osv-{eco.replace(' ', '_').replace('/', '_')}.zip")
         log(f"osv: {eco}: downloading full export")

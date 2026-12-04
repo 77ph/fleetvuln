@@ -58,11 +58,14 @@ def correlate_host(db: Database, host, findings: Findings, correlator: Correlato
     return stats
 
 
-def changed_vulns(db: Database, since_seq: int) -> set:
-    return {r["id"] for r in db.q("SELECT id FROM vulns WHERE seq>?", (since_seq,))}
+def changed_vulns(db: Database, since_seq: int, until_seq: Optional[int] = None) -> set:
+    if until_seq is None:
+        return {r["id"] for r in db.q("SELECT id FROM vulns WHERE seq>?", (since_seq,))}
+    return {r["id"] for r in db.q("SELECT id FROM vulns WHERE seq>? AND seq<=?", (since_seq, until_seq))}
 
 
-def correlate(db: Database, since_seq: Optional[int] = None, host_ids: Optional[list] = None, log=print) -> dict:
+def correlate(db: Database, since_seq: Optional[int] = None, host_ids: Optional[list] = None, log=print,
+              until_seq: Optional[int] = None) -> dict:
     """Correlate the fleet.
 
     * hosts whose inventory changed after ``since_seq`` (or all hosts when
@@ -75,7 +78,7 @@ def correlate(db: Database, since_seq: Optional[int] = None, host_ids: Optional[
     hosts = db.q("SELECT * FROM hosts ORDER BY id")
     if host_ids:
         hosts = [h for h in hosts if h["id"] in host_ids]
-    vset = changed_vulns(db, since_seq) if since_seq is not None else None
+    vset = changed_vulns(db, since_seq, until_seq) if since_seq is not None else None
     for h in hosts:
         full = since_seq is None or h["seq"] > since_seq
         if not full and not vset:
@@ -85,6 +88,9 @@ def correlate(db: Database, since_seq: Optional[int] = None, host_ids: Optional[
         except Exception as e:  # one broken host must not fail the fleet
             log(f"correlate: host {h['id']}: {e}")
             total.setdefault("errors", []).append({"host": h["id"], "error": str(e)[:300]})
+            # its delta would otherwise be lost: mark the host changed so the next cycle does a full pass
+            with db.tx() as c:
+                c.execute("UPDATE hosts SET seq=? WHERE id=?", (db.next_seq(), h["id"]))
             continue
         total["hosts"] += 1
         for k, v in st.items():

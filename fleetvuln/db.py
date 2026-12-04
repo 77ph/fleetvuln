@@ -284,6 +284,10 @@ class Database:
         d = os.path.dirname(os.path.abspath(path))
         os.makedirs(d, exist_ok=True)
         self.conn.executescript(SCHEMA)  # executescript manages its own transaction
+        if "corr_seq" not in {r[1] for r in self.conn.execute("PRAGMA table_info(cycles)")}:
+            # migration: the seq snapshot taken before correlation (changes after it go to the next cycle)
+            self.conn.execute("ALTER TABLE cycles ADD COLUMN corr_seq INTEGER")
+            self.conn.commit()
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(tokens)")}
         if "bound_host" not in cols:  # migration: inventory tokens bound to one host
             self.conn.execute("ALTER TABLE tokens ADD COLUMN bound_host TEXT")

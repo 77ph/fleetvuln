@@ -133,7 +133,8 @@ def remediation_units(rows: list, limit: int = 40) -> list[dict]:
                             "verdicts": set(), "hosts": set(), "vulns": set(), "finding_ids": [],
                             "component_class": comp.get("class"), "paths": set()}
         to = (loads(f["remediation"], {}) or {}).get("to")
-        if to and (u["to"] is None or compare("generic", to, u["to"])[0] > 0):
+        scheme = {"deb": "dpkg", "rpm": "rpm", "apk": "apk"}.get(u["pkg_type"] or "", "generic")
+        if to and (u["to"] is None or compare(scheme, to, u["to"])[0] > 0):
             u["to"] = to  # one action per package: upgrade to the highest required fixed version
         u["hosts"].add(f["host_id"])
         u["vulns"].add(f["vuln_id"])
