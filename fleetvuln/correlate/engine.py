@@ -347,7 +347,7 @@ class Correlator:
             else:
                 up.verdict, up.confidence = POSSIBLY, "low"
                 up.rule = "no distro statement; upstream version is in the vulnerable range; a vendor backport may exist"
-            up.remediation = {"action": "upgrade-or-replace", "note": "no distribution fix is tracked for this release"
+            up.remediation = {"action": "upgrade-or-replace", "package": comp["source_name"] or comp["name"], "note": "no distribution fix is tracked for this release"
                               + ("; OS is EOL: upgrade the OS or rebuild the component" if ctx.eol else "")}
         if not ctx.ecosystems:
             up.notes.append("no distribution advisory feed covers this OS release; upstream comparison only")
