@@ -71,7 +71,7 @@ POST /api/v1/findings/123/triage
 Rules enforced by the server (you get a structured `409/422/403` if you break them):
 
 * every state change needs a `reason`; `deferred` / `accepted-risk` get a review date (policy default if omitted);
-* `closed` only from `remediated`, or from `triaged` + `not-applicable`;
+* `closed` only from `remediated`, or from `triaged` + `not-applicable` (the system also closes withdrawn findings as `not-applicable`);
 * you may accept risk only for priorities the policy allows (`ai_may_accept_risk_priorities`, default `below-threshold`, `P4`); otherwise escalate;
 * `force` transitions are admin-only and audited.
 
@@ -92,6 +92,9 @@ POST /api/v1/mitigations
 Retire it (`POST /mitigations/{id}/retire`) when it is removed — findings return to work. When a
 later inventory shows the fixed version (or the running kernel after reboot), the system moves the
 finding to `remediated` (and `closed`, per policy) **with the evidence** in the audit trail.
+If a finding stops applying while the component is unchanged (advisory data revised, correlation rules
+corrected), it is **withdrawn**: closed as `not-applicable` with a `withdrawn:` reason, counted separately
+from remediations (`withdrawn` in cycle statistics). Do not report withdrawals as fixes.
 
 ## 5. Things you discover yourself
 

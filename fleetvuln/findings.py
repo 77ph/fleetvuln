@@ -179,12 +179,18 @@ class Findings:
                 old_comp = (loads(old["explanation"], {}) or {}).get("component", {})
                 if old_comp.get("version") != comp["version"]:
                     reason = f"re-correlation: {comp['name']} now {comp['version']} (was {old_comp.get('version')}): {ev.rule}"
+                    self._set_state(c, old["id"], state, "remediated", actor, reason)
+                    if eff.get("auto_close_remediated", True):
+                        self._set_state(c, old["id"], "remediated", "closed", actor,
+                                        "auto-close: remediation verified by re-correlation")
+                    event = "remediated"
                 else:
-                    reason = f"re-correlation: advisory data now says not affected: {ev.rule}"
-                self._set_state(c, old["id"], state, "remediated", actor, reason)
-                if eff.get("auto_close_remediated", True):
-                    self._set_state(c, old["id"], "remediated", "closed", actor, "auto-close: remediation verified by re-correlation")
-                event = "remediated"
+                    # nothing changed on the host: advisory data or correlation rules changed. This is not a
+                    # remediation (and must not count as one); the finding no longer applies.
+                    self._set_state(c, old["id"], state, "closed", actor,
+                                    f"withdrawn: component unchanged ({comp['name']} {comp['version']}); advisory data "
+                                    f"or correlation rules now say not affected: {ev.rule}", applicability="not-applicable")
+                    event = "withdrawn"
             elif ev.verdict in ("affected", "possibly-affected") and (
                     state in ("remediated", "closed") or (state == "triaged" and old["applicability"] == "not-applicable"
                                                           and old["verdict"] == "not-affected")):
