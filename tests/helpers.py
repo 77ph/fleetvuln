@@ -93,6 +93,10 @@ NVD_PAGES = [
     nvd_cve("CVE-2099-0005", "Test new OpenSSL flaw found after CentOS 6 EOL.", 9.1,
             cpes=[{"criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*", "versionStartIncluding": "1.0.0",
                    "versionEndExcluding": "1.0.2zz"}], published="2099-02-01T00:00:00.000"),
+    # an OpenSSL 3.3 branch flaw: only reachable through a vendored (statically linked) OpenSSL 3.3.x
+    nvd_cve("CVE-2099-0008", "Test OpenSSL 3.3 branch flaw.", 7.5,
+            cpes=[{"criteria": "cpe:2.3:a:openssl:openssl:*:*:*:*:*:*:*:*", "versionStartIncluding": "3.3.0",
+                   "versionEndExcluding": "3.3.3"}]),
     # not yet analysed at all: only a description mentions the product
     nvd_cve("CVE-2099-0007", "Test unanalysed flaw in haproxy HTTP/2 handling.", None),
     nvd_cve("CVE-2099-0006", "Test zlib flaw.", 5.3,

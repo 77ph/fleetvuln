@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 from .db import Actor, Database, dumps, loads, now, parse_ts
+from .versions import _tokens as _version_tokens
 
 DATA = os.path.join(os.path.dirname(__file__), "data")
 
@@ -191,11 +192,11 @@ def parse_collector_output(text: str) -> dict:
                 warnings.append(f[1] if len(f) > 1 else "")
         except IndexError:
             warnings.append(f"line {ln}: malformed record ({t})")
+    packages = [c for c in comps if c["class"] == "package"]
     for p in probes:
-        c = probe_to_component(p)
-        if c:
-            comps.append(c)
-        elif p["owner"] in ("", "-"):
+        found = probe_components(p, packages)
+        comps.extend(found)
+        if not found and p["owner"] in ("", "-") and probe_version(p) is None:
             warnings.append(f"unparsed probe {p['probe']} at {p['path']}: {p['output'][:120]}")
     return {
         "host": {"machine_id": meta.get("machine_id", ""), "hostname": meta.get("hostname", ""),
@@ -214,25 +215,117 @@ def parse_collector_output(text: str) -> dict:
     }
 
 
-def probe_to_component(p: dict) -> Optional[dict]:
-    """A binary found by the collector that the package manager does not own -> source-build."""
-    owner = p.get("owner", "")
-    if owner not in ("", "-"):
-        return None  # owned by a package: covered by the package strategy
-    name = p["probe"]
-    entry = KNOWN.get(name)
+def probe_version(p: dict) -> Optional[str]:
+    entry = KNOWN.get(p["probe"])
     if not entry or not entry.get("regex"):
         return None
-    version = None
     for line in p.get("output", "").split(" || "):
         m = re.search(entry["regex"], line)
         if m:
-            version = m.group(1).rstrip(".")
-            break
-    ident = upstream_identity(name)
-    return {"class": "source-build", "name": ident["upstream"], "version": version or "",
-            "path": p["path"], "detection": f"binary probe '{entry['probe']}' (not owned by any package)",
-            "extra": {"probe_output": p.get("output", "")[:300]}}
+            return m.group(1).rstrip(".")
+    return None
+
+
+# "built with OpenSSL 3.3.2 ..." + "--with-openssl=<dir>"  -> the library is compiled into the binary
+_EMBEDDED_TLS = re.compile(r"built with (OpenSSL|LibreSSL|BoringSSL)\s+([0-9][0-9A-Za-z.\-]*)")
+_VENDORED_TLS = re.compile(r"--with-(?:openssl|libressl|boringssl)=")
+
+
+def embedded_components(p: dict) -> list[dict]:
+    """Libraries statically linked into a probed binary (vendored at build time).
+
+    A dynamically linked library is the system package and already covered; only a library the build
+    explicitly vendored (``--with-openssl=<source dir>``) is invisible to the package database."""
+    out = p.get("output", "")
+    m = _EMBEDDED_TLS.search(out)
+    if not m or not _VENDORED_TLS.search(out):
+        return []
+    name = m.group(1).lower()
+    return [{"class": "source-build", "name": name, "version": m.group(2).rstrip("."), "path": p["path"],
+             "detection": f"statically linked into {p['path']} (build string: built with {m.group(1)} {m.group(2)}, "
+                          f"vendored via --with-{name}=)",
+             "extra": {"embedded_in": p["path"], "probe": p["probe"]}}]
+
+
+def _upstream_of_package_version(c: dict) -> str:
+    v = c.get("version") or ""
+    v = v.split(":", 1)[1] if re.match(r"^\d+:", v) else v
+    if "+really" in v:  # Debian/Ubuntu convention for a revert to an older upstream: 5.6.1+really5.4.5
+        v = v.split("+really", 1)[1]
+    if c.get("pkg_type") == "apk":
+        v = re.sub(r"-r\d+$", "", v)
+    elif "-" in v:
+        v = v.rsplit("-", 1)[0]
+    m = re.match(r"[0-9][0-9A-Za-z.]*", v)
+    return m.group(0) if m else v
+
+
+def _owning_package(owner: str, packages: list[dict]) -> Optional[dict]:
+    names = [o.strip() for o in owner.split(",") if o.strip()]  # dpkg -S may list several packages
+    for c in packages:
+        for o in names:
+            if o == c["name"] or o.split(":")[0] == c["name"]:
+                return c
+            if o.startswith(c["name"] + "-") and _upstream_of_package_version(c) in o:  # rpm NVR / apk name-ver
+                return c
+    return None
+
+
+def _versions_compatible(a: str, b: str) -> bool:
+    """Same upstream version, allowing one to be a more precise form of the other (bash 5.1 vs 5.1.16)."""
+    if a and b and (a in b or b in a):
+        return True
+    ta, tb = _version_tokens(a), _version_tokens(b)
+    n = min(len(ta), len(tb))
+    return n > 0 and ta[:n] == tb[:n]
+
+
+def probe_components(p: dict, packages: Optional[list] = None) -> list[dict]:
+    """Components derived from one binary probe.
+
+    * not owned by any package -> a source build;
+    * owned by a package whose version it contradicts -> rebuilt/replaced in place: the binary's own
+      version is what runs, and the package component is marked superseded (its data no longer applies);
+    * either way, libraries the build vendored statically become components of their own.
+    """
+    owner = p.get("owner", "")
+    version = probe_version(p)
+    ident = upstream_identity(p["probe"])
+    entry = KNOWN.get(p["probe"]) or {}
+    out: list[dict] = []
+    if owner in ("", "-"):
+        if entry.get("regex"):
+            out.append({"class": "source-build", "name": ident["upstream"], "version": version or "",
+                        "path": p["path"], "detection": f"binary probe '{entry['probe']}' (not owned by any package)",
+                        "extra": {"probe_output": p.get("output", "")[:300]}})
+    else:
+        pkg = _owning_package(owner, packages or [])
+        pv = _upstream_of_package_version(pkg) if pkg is not None else ""
+        if pkg is not None and version and pv and not _versions_compatible(version, pv):
+            same_product = upstream_identity(pkg.get("source_name") or pkg["name"])["upstream"] == ident["upstream"]
+            probe = entry.get("probe", p["probe"])
+            if same_product:
+                out.append({"class": "source-build", "name": ident["upstream"], "version": version, "path": p["path"],
+                            "detection": f"binary self-report '{probe}' says {version}, but owning package "
+                                         f"{pkg['name']} is {pkg['version']}: rebuilt or replaced in place",
+                            "extra": {"probe_output": p.get("output", "")[:300], "drift_from_package": pkg["name"],
+                                      "package_version": pkg["version"]}})
+                pkg.setdefault("extra", {})["superseded_by_binary"] = {"path": p["path"], "version": version}
+            else:
+                # an application package shipping its own copy (e.g. an interpreter): the distro does not
+                # track that copy; the package itself is still evaluated normally
+                out.append({"class": "source-build", "name": ident["upstream"], "version": version, "path": p["path"],
+                            "detection": f"bundled inside package {pkg['name']} {pkg['version']} "
+                                         f"(binary self-report '{probe}')",
+                            "extra": {"probe_output": p.get("output", "")[:300], "bundled_in_package": pkg["name"]}})
+    out.extend(embedded_components(p))
+    return out
+
+
+def probe_to_component(p: dict) -> Optional[dict]:
+    """Backward-compatible helper: the source-build component of an unowned probe, if any."""
+    found = [c for c in probe_components(p) if "embedded_in" not in c.get("extra", {})]
+    return found[0] if found else None
 
 
 # --------------------------------------------------------------------------- kernel

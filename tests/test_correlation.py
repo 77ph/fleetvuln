@@ -163,6 +163,71 @@ class TestLegacy(Base):
         self.assertTrue(coverage(self.db)["stale_inventory"])
 
 
+    def test_packaged_binary_rebuilt_in_place_with_vendored_openssl(self):
+        """Pilot finding (synthetic): a package-owned nginx was rebuilt in place.  The package database
+        says 1.22.1; the binary says 1.29.9 and embeds OpenSSL 3.3.1 (--with-openssl).  Expect: no
+        findings from the stale package version (FP), the vendored OpenSSL is checked (FN)."""
+        from fleetvuln.briefing import coverage
+        out = "\n".join([
+            "#fleetvuln-inventory 1",
+            "M\tmachine_id\tmid-rebuilt", "M\thostname\trebuilt.example.internal",
+            "M\tos.id\tdebian", "M\tos.version_id\t12",
+            "P\tdeb\tnginx\t1.22.1-9\t\tamd64",
+            "P\tdeb\tlibssl3\t3.0.7-1+deb12u9\topenssl\tamd64",
+            "P\tdeb\topenssh-server\t1:9.2p1-2+deb12u3\topenssh\tamd64",
+            "P\tdeb\tbash\t5.2.15-2+b7\t\tamd64",
+            "B\tnginx\t/usr/sbin/nginx\tnginx-core, nginx\tnginx version: nginx/1.29.9 || built by gcc 12.2.0 || "
+            "built with OpenSSL 3.3.1 4 Jun 2024 || TLS SNI support enabled || configure arguments: --prefix=/usr "
+            "--with-openssl=/tmp/build/openssl-3.3.1",
+            "B\tsshd\t/usr/sbin/sshd\topenssh-server\tOpenSSH_9.2p1 Debian-2+deb12u3, OpenSSL 3.0.15 3 Sep 2024",
+            "B\tbash\t/usr/bin/bash\tbash\tGNU bash, version 5.2.15(1)-release (x86_64-pc-linux-gnu)",
+        ]) + "\n"
+        inventory.ingest_text(self.db, out, AI, host_id="rebuilt")
+        comps = {(c["class"], c["name"]): c for c in self.db.q("SELECT * FROM components WHERE host_id='rebuilt'")}
+        self.assertIn(("source-build", "nginx"), comps)
+        self.assertEqual(comps[("source-build", "nginx")]["version"], "1.29.9")
+        self.assertIn(("source-build", "openssl"), comps, "vendored OpenSSL must become a component")
+        self.assertEqual(comps[("source-build", "openssl")]["version"], "3.3.1")
+        self.assertNotIn(("source-build", "openssh"), comps, "matching packaged sshd is not drift")
+        self.assertNotIn(("source-build", "bash"), comps, "5.2.15 vs package 5.2.15 is not drift")
+        correlate(self.db)
+        self.assertEqual(find(self.db, "rebuilt", "CVE-2099-0003"), [],
+                         "nginx 1.29.9 is fixed; the stale package version must not produce a finding")
+        emb = find(self.db, "rebuilt", "CVE-2099-0008")
+        self.assertEqual(len(emb), 1)
+        self.assertEqual(emb[0]["verdict"], "affected")
+        self.assertEqual(emb[0]["fix_version"], "3.3.3")
+        self.assertEqual(json.loads(emb[0]["remediation"])["action"], "rebuild-or-upgrade-upstream")
+        kinds = sorted(d["kind"] for d in coverage(self.db)["package_binary_drift"])
+        self.assertEqual(kinds, ["rebuilt-in-place", "vendored-static-library"])
+
+    def test_distro_version_strings_are_not_drift(self):
+        from fleetvuln.inventory import probe_components
+        pk = [{"class": "package", "pkg_type": "deb", "name": "bash", "version": "5.1-6ubuntu1.1"},
+              {"class": "package", "pkg_type": "rpm", "name": "openssh-server", "version": "8.7p1-38.el9_4.1"},
+              {"class": "package", "pkg_type": "apk", "name": "nginx", "version": "1.26.2-r0"}]
+        self.assertEqual(probe_components({"probe": "bash", "path": "/bin/bash", "owner": "bash",
+                                           "output": "GNU bash, version 5.1.16(1)-release"}, pk), [])
+        self.assertEqual(probe_components({"probe": "sshd", "path": "/usr/sbin/sshd",
+                                           "owner": "openssh-server-8.7p1-38.el9_4.1.x86_64",
+                                           "output": "OpenSSH_8.7p1, OpenSSL 3.0.7 1 Nov 2022"}, pk), [])
+        self.assertEqual(probe_components({"probe": "nginx", "path": "/usr/sbin/nginx", "owner": "nginx-1.26.2-r0",
+                                           "output": "nginx version: nginx/1.26.2 || built with OpenSSL 3.3.1 "
+                                                     "(running with OpenSSL 3.3.2)"}, pk), [],
+                         "a dynamically linked distro OpenSSL is not vendored")
+        xz = [{"class": "package", "pkg_type": "deb", "name": "xz-utils", "source_name": "xz-utils",
+               "version": "5.6.1+really5.4.5-1ubuntu0.2"}]
+        self.assertEqual(probe_components({"probe": "xz", "path": "/usr/bin/xz", "owner": "xz-utils",
+                                           "output": "xz (XZ Utils) 5.4.5 || liblzma 5.4.5"}, xz), [],
+                         "Debian '+really' revert version is not drift")
+        app = [{"class": "package", "pkg_type": "deb", "name": "vendor-cli", "source_name": "vendor-cli",
+                "version": "2.70.0-1"}]
+        got = probe_components({"probe": "python3", "path": "/opt/vendor/bin/python3", "owner": "vendor-cli",
+                                "output": "Python 3.13.11"}, app)
+        self.assertEqual([(c["name"], c["version"]) for c in got], [("python", "3.13.11")])
+        self.assertEqual(got[0]["extra"]["bundled_in_package"], "vendor-cli")
+        self.assertNotIn("superseded_by_binary", app[0].get("extra", {}), "the other product's package stays evaluated")
+
 class TestLifecycle(Base):
     def setUp(self):
         super().setUp()

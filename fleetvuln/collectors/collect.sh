@@ -134,12 +134,12 @@ owner_of() {
     esac
 }
 
-# ------------------------------------------------------------------ binary probes (source builds)
+# ------------------------------------------------------------------ binary probes (source builds, in-place rebuilds)
 # key|binary|arguments  -- keys match fleetvuln/data/known_components.json
 PROBES='openssl|openssl|version
 openssh|ssh|-V
 sshd|sshd|-V
-nginx|nginx|-v
+nginx|nginx|-V
 httpd|httpd|-v
 apache2|apache2|-v
 php|php|-v
@@ -201,12 +201,11 @@ if [ "${FV_PROBES:-1}" != 0 ]; then
             SEEN="$SEEN$key:$real "
             own=$(owner_of "$real")
             [ -z "$own" ] && [ "$real" != "$p" ] && own=$(owner_of "$p")
-            if [ -n "$own" ]; then
-                continue   # packaged binary: covered by the package database
-            fi
+            # packaged binaries are probed too: a binary rebuilt or replaced in place reports its real
+            # version (and statically linked libraries) while the package database still shows the old one
             # shellcheck disable=SC2086
-            out=$($TMO "$real" $args </dev/null 2>&1 | head -n 4 | awk 'BEGIN{ORS=" || "} {gsub(/\t|\r/," "); print}')
-            printf 'B\t%s\t%s\t-\t%s\n' "$key" "$real" "$out"
+            out=$($TMO "$real" $args </dev/null 2>&1 | head -n 6 | awk 'BEGIN{ORS=" || "} {gsub(/\t|\r/," "); print substr($0, 1, 1500)}')
+            printf 'B\t%s\t%s\t%s\t%s\n' "$key" "$real" "${own:--}" "$out"
         done
     done
 fi

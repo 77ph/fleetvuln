@@ -25,6 +25,8 @@ def correlate_host(db: Database, host, findings: Findings, correlator: Correlato
     for comp in comps:
         if has_kernel_pkg and correlator.is_kernel_package(comp):
             continue
+        if loads(comp["extra"], {}).get("superseded_by_binary"):
+            continue  # the binary was rebuilt/replaced in place: its own component carries the findings
         cands = correlator.candidates(ctx, comp, vuln_ids)
         for (cid, vid), ev_rows in kw.items():
             if cid == comp["id"] and vid not in cands:

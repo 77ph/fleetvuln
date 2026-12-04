@@ -92,3 +92,24 @@ provides is a custom build and is compared with upstream (NVD `linux:linux_kerne
 * NVD: save API pages (JSON) and `fleetvuln feeds import nvd /srv/mirror/nvd/`.
 * KEV: `fleetvuln feeds import kev known_exploited_vulnerabilities.json`.
 * Local advisories (OSV format, any ecosystem, `cpe` for vendor:product) from `feeds.local.paths`.
+
+## Binaries rebuilt in place and vendored libraries
+
+Long-lived hosts often carry a package whose binary was later replaced by a local build: the package
+database still says `nginx 1.x` while the binary on disk is a newer self-built release, frequently with
+its own statically linked OpenSSL (`--with-openssl=<dir>`). Trusting the package database alone gives
+both false positives (old package version) and false negatives (the vendored library is invisible).
+
+The collector therefore runs the version probe on known binaries *even when a package owns them*
+(`nginx -V` also prints build information) and the server compares the binary's self-reported version
+with the owning package:
+
+| Situation | Result |
+|---|---|
+| versions agree (incl. distro forms like `5.1` vs `5.1.16`, `+really` reverts) | nothing extra: the package is authoritative |
+| same product, versions differ | **rebuilt in place**: a source-build component with the binary's version; the package component is marked superseded and no longer produces findings |
+| owned by a different product's package (an app shipping its own interpreter) | **bundled copy**: an extra source-build component; the package is still evaluated |
+| build string shows a statically vendored TLS library | **vendored library**: its own source-build component |
+
+All three appear under `coverage.package_binary_drift` in the briefing, with a hint that distribution
+updates will not fix them.

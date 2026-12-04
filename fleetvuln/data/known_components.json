@@ -3,7 +3,7 @@
   "openssl":    {"probe": "openssl version", "regex": "OpenSSL\\s+([0-9][0-9A-Za-z.\\-]*)", "cpe": ["openssl:openssl"], "names": ["openssl", "openssl1.0", "openssl1.1", "openssl3", "openssl11", "libssl"], "cna": ["openssl"]},
   "openssh":    {"probe": "ssh -V", "regex": "OpenSSH_([0-9][0-9A-Za-z.]*)", "cpe": ["openbsd:openssh"], "names": ["openssh", "openssh-server", "openssh-client"], "cna": ["openssh"]},
   "sshd":       {"probe": "sshd -V", "regex": "OpenSSH_([0-9][0-9A-Za-z.]*)", "upstream": "openssh", "cpe": ["openbsd:openssh"], "names": [], "cna": ["openssh"]},
-  "nginx":      {"probe": "nginx -v", "regex": "nginx/([0-9][0-9.]*)", "cpe": ["f5:nginx", "nginx:nginx", "f5:nginx_open_source"], "names": ["nginx"], "cna": ["nginx", "nginx open source"]},
+  "nginx":      {"probe": "nginx -V", "regex": "nginx/([0-9][0-9.]*)", "cpe": ["f5:nginx", "nginx:nginx", "f5:nginx_open_source"], "names": ["nginx"], "cna": ["nginx", "nginx open source"]},
   "httpd":      {"probe": "httpd -v", "regex": "Apache/([0-9][0-9.]*)", "cpe": ["apache:http_server"], "names": ["apache2", "httpd"], "cna": ["apache http server"]},
   "apache2":    {"probe": "apache2 -v", "regex": "Apache/([0-9][0-9.]*)", "upstream": "httpd", "cpe": ["apache:http_server"], "names": [], "cna": ["apache http server"]},
   "php":        {"probe": "php -v", "regex": "PHP\\s+([0-9][0-9.]*)", "cpe": ["php:php"], "names": ["php", "php5", "php7.4", "php8.1", "php8.2", "php8.3"], "cna": ["php"]},

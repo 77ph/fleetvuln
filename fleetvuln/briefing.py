@@ -29,7 +29,16 @@ def coverage(db: Database) -> dict:
     out: dict = {"stale_inventory": [], "never_inventoried": [], "collect_errors": [], "no_distro_feed": [],
                  "eol_hosts": [], "unidentified_components": [], "versionless_components": [],
                  "unknown_findings": 0, "unchecked_packages_on_uncovered_hosts": {}, "collector_warnings": {},
-                 "reboot_pending": [], "duplicate_machine_ids": [], "awaiting_distro_feed": [], "feeds_never_synced": []}
+                 "reboot_pending": [], "duplicate_machine_ids": [], "awaiting_distro_feed": [], "feeds_never_synced": [], "package_binary_drift": []}
+    for r in db.q("SELECT host_id, name, version, path, extra FROM components WHERE class='source-build'"):
+        ex = loads(r["extra"], {})
+        if ex.get("drift_from_package") or ex.get("embedded_in") or ex.get("bundled_in_package"):
+            out["package_binary_drift"].append({
+                "host": r["host_id"], "component": r["name"], "version": r["version"], "path": r["path"],
+                "kind": "rebuilt-in-place" if ex.get("drift_from_package") else
+                        "bundled-in-other-package" if ex.get("bundled_in_package") else "vendored-static-library",
+                "package": ex.get("drift_from_package") or ex.get("bundled_in_package"), "package_version": ex.get("package_version"),
+                "hint": "the package database does not describe what runs here; distro updates will not fix it"})
     feeds_cfg = cfgmod.get(db, "feeds")
     for name in ("nvd", "kev"):
         if (feeds_cfg.get(name) or {}).get("enabled", True):
