@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fleetvuln"
+dynamic = ["version"]
+description = "Self-hosted CVE monitoring and triage for heterogeneous, legacy-laden Linux fleets"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+dependencies = []
+keywords = ["cve", "vulnerability", "triage", "inventory", "linux", "security", "osv", "nvd"]
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+  "Topic :: System :: Systems Administration",
+]
+
+[project.scripts]
+fleetvuln = "fleetvuln.cli:main"
+
+[tool.setuptools]
+packages = ["fleetvuln", "fleetvuln.feeds", "fleetvuln.correlate", "fleetvuln.api", "fleetvuln.ui"]
+
+[tool.setuptools.dynamic]
+version = { attr = "fleetvuln.__version__" }
+
+[tool.setuptools.package-data]
+fleetvuln = ["data/*.json", "collectors/*.sh"]

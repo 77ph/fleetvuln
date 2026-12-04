@@ -1,0 +1,466 @@
+"""Inventory model, parsing and ingestion (R-INV-*).
+
+Two first-class component classes:
+
+* ``package``      -- from dpkg/rpm/apk with the package manager's version.
+* ``source-build`` -- software outside package management (``/usr/local``,
+  ``/opt``, custom prefixes, vendored), with upstream identity, version, path
+  and *how it was detected*.
+
+plus ``kernel`` (the *running* kernel, which is what matters until reboot),
+``ecosystem`` (language dependencies) and ``firmware``/``image``.
+
+Inputs (R-INV-5): the POSIX-sh collector output (pushed over HTTP, pulled over
+SSH, or run inside a container image) and JSON manifests supplied by an
+operator or the AI agent.  Collector output is parsed on the server so the
+script that runs on legacy hosts stays dumb and small.
+"""
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import re
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Optional
+
+from .db import Actor, Database, dumps, loads, now, parse_ts
+
+DATA = os.path.join(os.path.dirname(__file__), "data")
+
+
+def _load(name: str) -> dict:
+    with open(os.path.join(DATA, name), encoding="utf-8") as f:
+        d = json.load(f)
+    d.pop("_comment", None)
+    return d
+
+
+DISTROS = _load("distros.json")
+KNOWN = _load("known_components.json")
+
+KERNEL_SOURCES = {"linux", "kernel"}
+KERNEL_BINARY_RE = re.compile(r"^(linux-image-|kernel$|kernel-core$|kernel-uek$|kernel-default$|linux-(lts|virt|edge|rpi)$)")
+
+
+class InventoryError(ValueError):
+    pass
+
+
+# --------------------------------------------------------------------------- identity helpers
+
+def upstream_identity(name: str) -> dict:
+    """Map any name (probe name, package name, alias) to the known upstream entry."""
+    n = (name or "").lower()
+    if n in KNOWN:
+        e = KNOWN[n]
+        up = e.get("upstream", n)
+        base = KNOWN.get(up, e)
+        return {"upstream": up, "cpe": e.get("cpe") or base.get("cpe", []),
+                "cna": e.get("cna") or base.get("cna", []), "names": base.get("names", []) + e.get("names", [])}
+    for k, e in KNOWN.items():
+        if n in e.get("names", []):
+            up = e.get("upstream", k)
+            return {"upstream": up, "cpe": e.get("cpe", []), "cna": e.get("cna", []), "names": e.get("names", [])}
+    return {"upstream": n, "cpe": [], "cna": [], "names": []}
+
+
+def normalize_source_name(src: str) -> str:
+    """Kernel signing wrappers carry the real source in their name."""
+    s = src
+    if s.startswith("linux-signed"):
+        rest = s[len("linux-signed"):].lstrip("-")
+        s = "linux" if not rest or re.match(r"^(amd64|arm64|i386|armhf|ppc64el|s390x)$", rest) else "linux-" + rest
+    return s
+
+
+# --------------------------------------------------------------------------- distro resolution
+
+def resolve_distro(os_id: str, version: str, id_like: str = "", codename: str = "") -> dict:
+    """Return distro facts: family, pkg type, ecosystems (patterns), lineage, eol."""
+    os_id = (os_id or "").lower()
+    entry = DISTROS.get(os_id)
+    if entry and not (version or "").strip() and codename:
+        # rolling/testing releases carry only a codename (e.g. Debian 'forky/sid')
+        version = (entry.get("codenames") or {}).get(codename.lower(), "")
+    if entry is None:
+        for like in (id_like or "").split():
+            if like in DISTROS:
+                entry = dict(DISTROS[like])
+                entry["lineage_from"] = like
+                break
+    if entry is None:
+        return {"family": "unknown", "pkg": None, "match": "source", "ecosystems": [], "lineage": None, "eol": None,
+                "eol_date": None}
+    version = (version or "").strip()
+    parts = re.findall(r"\d+", version)
+    major = parts[0] if parts else ""
+    minor = parts[1] if len(parts) > 1 else "0"
+    lineage = entry.get("lineage_from")
+    patterns = []
+    if "old_style" in entry and version[:3] in entry["old_style"]:
+        patterns.append(entry["old_style"][version[:3]])
+    src_entry = DISTROS.get(lineage, {}) if lineage and not entry.get("ecosystems") else entry
+    for p in src_entry.get("ecosystems", []) if major else []:
+        patterns.append(p.format(major=major, minor=minor, version=version))
+    eol_table = entry.get("eol", {})
+    eol_date = eol_table.get(version) or eol_table.get(f"{major}.{minor}") or eol_table.get(major)
+    eol = None
+    if eol_date:
+        eol = date.fromisoformat(eol_date) < datetime.now(timezone.utc).date()
+    return {"family": entry["family"], "pkg": entry["pkg"], "match": entry["match"], "ecosystems": patterns,
+            "lineage": lineage if patterns and lineage else None, "eol": eol, "eol_date": eol_date,
+            "major": major, "minor": minor}
+
+
+def match_ecosystems(db: Database, patterns: list[str]) -> list[str]:
+    """Resolve ecosystem patterns against the ecosystems the feeds actually carry."""
+    known = [r["ecosystem"] for r in db.q("SELECT ecosystem FROM ecosystem_stats")]
+    out: list[str] = []
+    for p in patterns:
+        if any(ch in p for ch in "*?["):
+            out.extend(sorted(e for e in known if fnmatch.fnmatchcase(e, p)))
+        else:
+            out.append(p)
+    seen = set()
+    return [e for e in out if not (e in seen or seen.add(e))]
+
+
+# --------------------------------------------------------------------------- collector output parsing
+
+def _parse_rpm_source(srpm: str) -> tuple[str, str]:
+    """'openssl-3.0.7-25.el9_3.src.rpm' -> ('openssl', '3.0.7-25.el9_3')."""
+    s = srpm.strip()
+    if not s or s == "(none)":
+        return "", ""
+    s = re.sub(r"\.(no)?src\.rpm$", "", s)
+    m = re.match(r"^(.*)-([^-]+)-([^-]+)$", s)
+    if not m:
+        return s, ""
+    return m.group(1), f"{m.group(2)}-{m.group(3)}"
+
+
+def parse_collector_output(text: str) -> dict:
+    """Parse the line-oriented output of collectors/collect.sh into a manifest dict."""
+    lines = text.splitlines()
+    if not lines or not lines[0].startswith("#fleetvuln-inventory"):
+        raise InventoryError("not fleetvuln collector output (missing '#fleetvuln-inventory' header)")
+    meta: dict[str, str] = {}
+    comps: list[dict] = []
+    warnings: list[str] = []
+    probes: list[dict] = []
+    for ln, line in enumerate(lines[1:], 2):
+        if not line.strip():
+            continue
+        f = line.split("\t")
+        t = f[0]
+        try:
+            if t == "M":
+                meta[f[1]] = f[2] if len(f) > 2 else ""
+            elif t == "P":
+                ptype, name, ver = f[1], f[2], f[3]
+                src = f[4] if len(f) > 4 else ""
+                arch = f[5] if len(f) > 5 else ""
+                c = {"class": "package", "pkg_type": ptype, "name": name, "version": ver, "arch": arch,
+                     "detection": f"{ptype} database"}
+                if ptype == "deb":
+                    # dpkg ${Source}: "" | "src" | "src (srcver)"
+                    m = re.match(r"^\s*(\S+)(?:\s+\((.+)\))?", src or "")
+                    c["source_name"] = m.group(1) if m else name
+                    c["source_version"] = (m.group(2) if m and m.group(2) else ver)
+                elif ptype == "rpm":
+                    sn, sv = _parse_rpm_source(src)
+                    c["source_name"], c["source_version"] = sn or name, sv or ver
+                    if ":" not in ver and len(f) > 6 and f[6] not in ("", "(none)", "0"):
+                        c["version"] = f"{f[6]}:{ver}"
+                elif ptype == "apk":
+                    c["source_name"] = src or name
+                    c["source_version"] = ver
+                comps.append(c)
+            elif t == "B":
+                probes.append({"probe": f[1], "path": f[2], "owner": f[3] if len(f) > 3 else "",
+                               "output": f[4] if len(f) > 4 else ""})
+            elif t == "C":
+                comps.append({"class": f[6] if len(f) > 6 and f[6] else "source-build", "name": f[1],
+                              "version": f[2], "path": f[3] if len(f) > 3 else "",
+                              "cpe": f[4] if len(f) > 4 else "", "detection": f[5] if len(f) > 5 and f[5] else "host manifest"})
+            elif t == "L":
+                comps.append({"class": "ecosystem", "ecosystem": f[1], "name": f[2], "version": f[3],
+                              "path": f[4] if len(f) > 4 else "", "detection": "language package metadata"})
+            elif t == "W":
+                warnings.append(f[1] if len(f) > 1 else "")
+        except IndexError:
+            warnings.append(f"line {ln}: malformed record ({t})")
+    for p in probes:
+        c = probe_to_component(p)
+        if c:
+            comps.append(c)
+        elif p["owner"] in ("", "-"):
+            warnings.append(f"unparsed probe {p['probe']} at {p['path']}: {p['output'][:120]}")
+    return {
+        "host": {"machine_id": meta.get("machine_id", ""), "hostname": meta.get("hostname", ""),
+                 "fqdn": meta.get("fqdn", ""), "addresses": [a for a in meta.get("addresses", "").split() if a]},
+        "os": {"id": meta.get("os.id", ""), "version_id": meta.get("os.version_id", ""),
+               "id_like": meta.get("os.id_like", ""), "pretty": meta.get("os.pretty", ""),
+               "codename": meta.get("os.codename", "")},
+        "arch": meta.get("arch", ""),
+        "kernel": {"release": meta.get("kernel.release", ""), "version": meta.get("kernel.version", "")},
+        "facts": {k[5:]: v for k, v in meta.items() if k.startswith("fact.")},
+        "collector": {"version": meta.get("collector.version", ""), "user": meta.get("collector.user", ""),
+                      "collected_at": meta.get("collected_at", "")},
+        "components": comps,
+        "warnings": warnings,
+        "probes": probes,
+    }
+
+
+def probe_to_component(p: dict) -> Optional[dict]:
+    """A binary found by the collector that the package manager does not own -> source-build."""
+    owner = p.get("owner", "")
+    if owner not in ("", "-"):
+        return None  # owned by a package: covered by the package strategy
+    name = p["probe"]
+    entry = KNOWN.get(name)
+    if not entry or not entry.get("regex"):
+        return None
+    version = None
+    for line in p.get("output", "").split(" || "):
+        m = re.search(entry["regex"], line)
+        if m:
+            version = m.group(1).rstrip(".")
+            break
+    ident = upstream_identity(name)
+    return {"class": "source-build", "name": ident["upstream"], "version": version or "",
+            "path": p["path"], "detection": f"binary probe '{entry['probe']}' (not owned by any package)",
+            "extra": {"probe_output": p.get("output", "")[:300]}}
+
+
+# --------------------------------------------------------------------------- kernel
+
+def running_kernel_component(os_info: dict, distro: dict, kernel: dict, packages: list[dict]) -> Optional[dict]:
+    """Derive the *running* kernel as a component.
+
+    Distro kernels are mapped to the package that provides the running image
+    (so the distro strategy and backport data apply).  If no package provides
+    it, the kernel is treated as a source build (custom kernel) and compared
+    against upstream ranges.
+    """
+    rel = kernel.get("release") or ""
+    if not rel:
+        return None
+    kver = kernel.get("version") or ""
+    pkg = None
+    newest = None
+    kernel_pkgs = [c for c in packages if KERNEL_BINARY_RE.match(c["name"])]
+    if distro.get("pkg") == "deb":
+        for c in kernel_pkgs:
+            if c["name"] == f"linux-image-{rel}" or c["name"] == f"linux-image-{rel}-unsigned":
+                pkg = c
+    elif distro.get("pkg") == "rpm":
+        base = re.sub(r"\.(x86_64|i[3-6]86|aarch64|ppc64le|s390x|noarch)$", "", rel)
+        for c in kernel_pkgs:
+            vr = c["version"].split(":", 1)[-1]
+            if vr == base:
+                pkg = c
+    elif distro.get("pkg") == "apk":
+        m = re.match(r"^(\d+\.\d+\.\d+)-(\d+)-(\w+)$", rel)
+        if m:
+            for c in kernel_pkgs:
+                if c["name"] == f"linux-{m.group(3)}" and c["version"] == f"{m.group(1)}-r{m.group(2)}":
+                    pkg = c
+    if kernel_pkgs:
+        from .versions import compare
+        scheme = {"deb": "dpkg", "rpm": "rpm", "apk": "apk"}.get(distro.get("pkg") or "", "generic")
+        for c in kernel_pkgs:
+            v = c.get("source_version") or c["version"]
+            if newest is None or compare(scheme, v, newest["v"])[0] > 0:
+                newest = {"name": c["name"], "v": v}
+    upstream_ver = re.match(r"^(\d+\.\d+(?:\.\d+)?)", rel)
+    extra = {"uname_r": rel, "uname_v": kver}
+    if pkg:
+        sv = pkg.get("source_version") or pkg["version"]
+        if pkg.get("pkg_type") == "deb" and pkg.get("version"):
+            sv = pkg["version"]  # signed wrapper source versions differ; the binary version is authoritative
+        if newest and newest["v"] != sv:
+            from .versions import compare
+            scheme = {"deb": "dpkg", "rpm": "rpm", "apk": "apk"}[pkg["pkg_type"]]
+            if compare(scheme, newest["v"], sv)[0] > 0:
+                extra["reboot_pending"] = True
+                extra["newest_installed"] = newest
+        src = normalize_source_name(pkg.get("source_name") or pkg["name"])
+        if pkg["pkg_type"] == "rpm":
+            src = pkg["name"] if pkg["name"] != "kernel-core" else "kernel"
+        return {"class": "kernel", "name": src, "version": sv, "pkg_type": pkg["pkg_type"],
+                "source_name": src, "source_version": sv,
+                "upstream": "linux_kernel", "cpe": "linux:linux_kernel",
+                "detection": f"running kernel (uname -r {rel}) provided by package {pkg['name']}",
+                "extra": extra}
+    return {"class": "kernel", "name": "linux", "version": upstream_ver.group(1) if upstream_ver else rel,
+            "upstream": "linux_kernel", "cpe": "linux:linux_kernel",
+            "detection": f"running kernel (uname -r {rel}); no package provides it: treated as a custom/source build",
+            "extra": dict(extra, custom=True)}
+
+
+# --------------------------------------------------------------------------- ingestion
+
+def component_key(c: dict) -> str:
+    cls = c["class"]
+    if cls == "package":
+        return f"package:{c.get('pkg_type', '')}:{c['name']}:{c.get('arch', '')}"
+    if cls == "kernel":
+        return "kernel:running"
+    return f"{cls}:{c.get('ecosystem') or ''}:{c['name']}:{c.get('path') or ''}"
+
+
+def _enrich_component(c: dict) -> dict:
+    c = dict(c)
+    c.setdefault("version", "")
+    if c["class"] in ("source-build", "firmware", "kernel") or (c["class"] == "package" and not c.get("source_name")):
+        ident = upstream_identity(c.get("upstream") or c["name"])
+        c.setdefault("upstream", ident["upstream"])
+        if not c.get("cpe") and ident["cpe"]:
+            c["cpe"] = ident["cpe"][0]
+    if c["class"] == "package":
+        ident = upstream_identity(c.get("source_name") or c["name"])
+        c.setdefault("upstream", ident["upstream"])
+    return c
+
+
+def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = None,
+           origin: str = "collector", mode: str = "replace") -> dict:
+    """Store one host's inventory.  ``mode=replace`` replaces only components
+    from the same ``origin`` (so an AI-declared source build survives the next
+    collector run); ``merge`` upserts the given components only.
+    """
+    h = manifest.get("host", {}) or {}
+    osi = manifest.get("os", {}) or {}
+    machine_id = (h.get("machine_id") or "").strip()
+    hid = host_id or h.get("id") or ""
+    if not hid and machine_id:
+        r = db.one("SELECT id FROM hosts WHERE machine_id=?", (machine_id,))
+        hid = r["id"] if r else ""
+    if not hid:
+        hid = h.get("hostname") or machine_id
+    if not hid:
+        raise InventoryError("cannot determine host identity: give host_id, host.id, machine_id or hostname")
+    distro = resolve_distro(osi.get("id", ""), osi.get("version_id", ""), osi.get("id_like", ""), osi.get("codename", ""))
+    comps_in = [_enrich_component(c) for c in manifest.get("components", [])]
+    pkgs = [c for c in comps_in if c["class"] == "package"]
+    kern = manifest.get("kernel") or {}
+    mfacts = manifest.get("facts", {}) or {}
+    old_kind = None
+    if hid:
+        r0 = db.one("SELECT kind FROM hosts WHERE id=?", (hid,))
+        old_kind = r0["kind"] if r0 else None
+    in_container = str(mfacts.get("container", "")) == "1" or (h.get("kind") or old_kind) == "image"
+    if in_container:
+        # a container shares the host's kernel and DMI identity: neither belongs to this inventory
+        kern = {}
+        if machine_id.startswith("dmi-"):
+            machine_id = ""
+    kc = running_kernel_component(osi, distro, kern, pkgs) if kern.get("release") else None
+    if kc:
+        comps_in.append(_enrich_component(kc))
+    warnings = list(manifest.get("warnings", []))
+    ts = now()
+    with db.tx() as c:
+        old = c.execute("SELECT * FROM hosts WHERE id=?", (hid,)).fetchone()
+        if old and machine_id and old["machine_id"] and old["machine_id"] != machine_id:
+            warnings.append(f"machine-id changed ({old['machine_id']} -> {machine_id}): reinstalled or cloned host?")
+        if machine_id:
+            dup = c.execute("SELECT id FROM hosts WHERE machine_id=? AND id<>?", (machine_id, hid)).fetchall()
+            if dup:
+                warnings.append("machine-id shared with " + ", ".join(r["id"] for r in dup) +
+                                ": cloned image? identities are kept separate by host id")
+        facts = loads(old["facts"], {}) if old else {}
+        facts.update(manifest.get("facts", {}) or {})
+        facts["collector_warnings"] = warnings
+        if manifest.get("collector"):
+            facts["collector"] = manifest["collector"]
+        if kc and kc.get("extra", {}).get("reboot_pending"):
+            facts["reboot_pending"] = kc["extra"]["newest_installed"]
+        else:
+            facts.pop("reboot_pending", None)
+        eol = distro["eol"]
+        if facts.get("eol_override") is not None:
+            eol = bool(facts["eol_override"])
+        seq = db.next_seq()
+        keep_mid = old["machine_id"] if old and not in_container else None
+        row = dict(name=h.get("hostname") or (old["name"] if old else hid), machine_id=machine_id or keep_mid,
+                   os_id=osi.get("id") or None, os_version=osi.get("version_id") or None,
+                   os_codename=osi.get("codename") or None, os_pretty=osi.get("pretty") or None,
+                   os_family=distro["family"], eol=None if eol is None else int(eol),
+                   distro_ecosystems=dumps({"patterns": distro["ecosystems"], "lineage": distro["lineage"],
+                                            "pkg": distro["pkg"], "match": distro["match"], "eol_date": distro["eol_date"]}),
+                   arch=manifest.get("arch") or None, kernel_release=kern.get("release") or None,
+                   kernel_version=kern.get("version") or None, facts=dumps(facts),
+                   last_inventory_at=ts if (mode == "replace" or not old) else old["last_inventory_at"],
+                   inventory_source=origin if (mode == "replace" or not old) else old["inventory_source"], last_collect_error=None, updated_at=ts, seq=seq)
+        if osi.get("id") is None and old:
+            for k in ("os_id", "os_version", "os_codename", "os_pretty", "os_family", "eol", "distro_ecosystems"):
+                row[k] = old[k]
+        if old:
+            sets = ", ".join(f"{k}=?" for k in row)
+            c.execute(f"UPDATE hosts SET {sets} WHERE id=?", (*row.values(), hid))
+        else:
+            row.update(id=hid, created_at=ts, labels=dumps(h.get("labels", {})), groups_=dumps(h.get("groups", [])),
+                       kind=h.get("kind", "host"))
+            cols = ", ".join(row)
+            c.execute(f"INSERT INTO hosts({cols}) VALUES({', '.join('?' * len(row))})", tuple(row.values()))
+        for a in [h.get("hostname"), h.get("fqdn")] + list(h.get("addresses", [])):
+            if a:
+                c.execute("INSERT OR IGNORE INTO host_aliases(host_id, alias, kind) VALUES(?,?,?)",
+                          (hid, a, "address" if re.match(r"^[0-9a-fA-F.:]+$", a) and any(ch.isdigit() for ch in a) else "name"))
+        existing = {r["key"]: r for r in c.execute("SELECT * FROM components WHERE host_id=?", (hid,))}
+        seen = set()
+        added = changed = 0
+        for comp in comps_in:
+            k = component_key(comp)
+            if k in seen:
+                continue
+            seen.add(k)
+            extra = dict(comp.get("extra", {}) or {})
+            extra["origin"] = origin if comp["class"] != "kernel" else "collector"
+            vals = (comp["class"], comp["name"], comp.get("version", ""), comp.get("pkg_type"), comp.get("source_name"),
+                    comp.get("source_version"), comp.get("ecosystem"), comp.get("upstream"), comp.get("cpe") or None,
+                    comp.get("path") or None, comp.get("detection"), comp.get("arch"), dumps(extra))
+            if k in existing:
+                if existing[k]["version"] != comp.get("version", ""):
+                    changed += 1
+                c.execute("UPDATE components SET class=?, name=?, version=?, pkg_type=?, source_name=?, source_version=?,"
+                          " ecosystem=?, upstream=?, cpe=?, path=?, detection=?, arch=?, extra=? WHERE host_id=? AND key=?",
+                          (*vals, hid, k))
+            else:
+                added += 1
+                c.execute("INSERT INTO components(class, name, version, pkg_type, source_name, source_version, ecosystem,"
+                          " upstream, cpe, path, detection, arch, extra, host_id, key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (*vals, hid, k))
+        removed = 0
+        if mode == "replace":
+            for k, r in existing.items():
+                if k in seen:
+                    continue
+                r_origin = loads(r["extra"], {}).get("origin", "collector")
+                if r_origin == origin or (r["class"] == "kernel" and kc is not None):
+                    c.execute("DELETE FROM components WHERE id=?", (r["id"],))
+                    removed += 1
+        summary = {"host_id": hid, "components": len(seen), "added": added, "changed": changed, "removed": removed,
+                   "warnings": warnings, "eol": eol, "distro": distro["family"], "ecosystems": distro["ecosystems"]}
+        db.audit(actor, "inventory.submit", "host", hid, None, {k: v for k, v in summary.items() if k != "warnings"},
+                 reason=f"origin={origin} mode={mode}")
+    return summary
+
+
+def ingest_text(db: Database, text: str, actor: Actor, host_id: Optional[str] = None, origin: str = "collector") -> dict:
+    t = text.lstrip()
+    if t.startswith("{"):
+        m = json.loads(t)
+        return ingest(db, m, actor, host_id=host_id, origin=m.get("origin", "manifest"), mode=m.get("mode", "replace"))
+    return ingest(db, parse_collector_output(text), actor, host_id=host_id, origin=origin)
+
+
+def host_is_stale(host, stale_days: int) -> bool:
+    ts = parse_ts(host["last_inventory_at"])
+    if ts is None:
+        return True
+    return datetime.now(timezone.utc) - ts > timedelta(days=stale_days)

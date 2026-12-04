@@ -1,0 +1,11 @@
+# /etc/systemd/system/fleetvuln-cycle.service -- one headless cycle (run by the timer)
+[Unit]
+Description=fleetvuln cycle
+
+[Service]
+Type=oneshot
+User=fleetvuln
+Environment=FLEETVULN_HOME=/var/lib/fleetvuln
+WorkingDirectory=/opt/fleetvuln
+ExecStart=/usr/bin/python3 -m fleetvuln -q cycle --collect
+NoNewPrivileges=yes

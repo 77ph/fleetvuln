@@ -1,0 +1,102 @@
+"""One headless cycle (R-SCHED-1/2/4):
+
+  [collect] -> ingest feed deltas -> re-correlate -> update findings ->
+  briefing -> [notify]
+
+Concurrency guard: an exclusive non-blocking ``flock`` on ``<data>/cycle.lock``;
+an overlapping run returns ``skipped`` without touching state.  All writes are
+idempotent, so a crashed or repeated cycle is harmless; notifications are
+de-duplicated per (event, channel).
+"""
+from __future__ import annotations
+
+import fcntl
+import os
+import traceback
+from typing import Optional
+
+from . import briefing, config as cfgmod, notify, plugins
+from .correlate.runner import correlate
+from .db import Database, SYSTEM, dumps, loads, now
+from .feeds.base import Fetcher
+
+
+def full_config(db: Database) -> dict:
+    return {s: cfgmod.get(db, s) for s in cfgmod.CONFIG_SECTIONS}
+
+
+def sync_feeds(db: Database, cfg: dict, workdir: str, only: Optional[list] = None, full: bool = False,
+               log=print) -> dict:
+    feeds_cfg = cfg["feeds"]
+    fetcher = Fetcher(offline=bool(feeds_cfg.get("offline")))
+    results: dict = {}
+    for name, cls in plugins.sources(cfg).items():
+        scfg = feeds_cfg.get(name, {}) or {}
+        enabled = scfg.get("enabled", cls.default_enabled)
+        if only and name not in only:
+            continue
+        if not enabled and not only:
+            continue
+        try:
+            results[name] = cls(db, scfg, fetcher, workdir).sync(full=full, log=log)
+        except Exception as e:  # a failing source degrades, never aborts
+            results[name] = {"error": str(e)[:300]}
+            log(f"feed {name}: {e}")
+    return results
+
+
+def run_cycle(db: Database, workdir: str, feeds: bool = True, collect: bool = False, log=print) -> dict:
+    os.makedirs(workdir, exist_ok=True)
+    lock_path = os.path.join(workdir, "cycle.lock")
+    lf = open(lock_path, "a+")
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lf.close()
+        return {"status": "skipped", "reason": "another cycle is running"}
+    try:
+        cfgmod.install_aliases(db)
+        cfg = full_config(db)
+        prev = db.one("SELECT to_seq FROM cycles WHERE status='ok' AND to_seq IS NOT NULL ORDER BY id DESC LIMIT 1")
+        since = prev["to_seq"] if prev else None
+        with db.tx() as c:
+            cid = c.execute("INSERT INTO cycles(started_at, status, from_seq) VALUES (?,?,?)",
+                            (now(), "running", since)).lastrowid
+        stats: dict = {}
+        errors: list = []
+        status = "ok"
+        try:
+            if collect:
+                from .collect import collect_hosts
+                stats["collect"] = collect_hosts(db, cfg, log=log)
+            if feeds:
+                stats["feeds"] = sync_feeds(db, cfg, workdir, log=log)
+                errors += [f"feed {k}: {v['error']}" for k, v in stats["feeds"].items() if isinstance(v, dict) and "error" in v]
+            stats["correlation"] = correlate(db, since_seq=since, log=log)
+            errors += [f"host {e['host']}: {e['error']}" for e in stats["correlation"].get("errors", [])]
+        except Exception as e:
+            status = "failed"
+            errors.append(f"{e}\n{traceback.format_exc()[-1500:]}")
+            log(f"cycle failed: {e}")
+        to_seq = db.current_seq()
+        with db.tx() as c:
+            c.execute("UPDATE cycles SET finished_at=?, status=?, to_seq=?, stats=?, errors=? WHERE id=?",
+                      (now(), status, to_seq if status == "ok" else None, dumps(stats), dumps(errors), cid))
+        db.audit(SYSTEM, "cycle.run", "cycle", cid, None, {"status": status, "from_seq": since, "to_seq": to_seq})
+        brief = briefing.build(db, since=since or 0)
+        events = [{"type": "escalation", "dedupe_key": f"escalation:{e['id']}", "title": e["subject"],
+                   "text": f"{e['subject']}\nreason: {e['reason']}\nraised by: {e['raised_by']}", "escalation": e}
+                  for e in brief["escalations"]]
+        if brief["summary"]["needs_decision"] and status == "ok":
+            events.append({"type": "cycle", "dedupe_key": f"cycle:{cid}", "title": f"cycle {cid}: "
+                           f"{brief['summary']['needs_decision']} findings need a decision",
+                           "text": "\n".join(f"{u['priority']} {u['action']} {u['target']} -> {u['to'] or '?'}"
+                                             f" ({u['vuln_count']} vulns, {len(u['hosts'])} hosts)"
+                                             for u in brief["needs_decision"][:15]),
+                           "summary": brief["summary"]})
+        stats["notify"] = notify.dispatch(db, cfg, events, log=log)
+        return {"status": status, "cycle_id": cid, "from_seq": since, "to_seq": to_seq, "stats": stats,
+                "errors": errors, "briefing": brief}
+    finally:
+        fcntl.flock(lf, fcntl.LOCK_UN)
+        lf.close()

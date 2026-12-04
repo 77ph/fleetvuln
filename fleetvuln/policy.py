@@ -1,0 +1,201 @@
+"""Human policy, applied mechanically (R-TRI-3, R-CFG-4).
+
+The AI never decides what is "significant enough": thresholds, priorities,
+watchlists and escalation rules are configuration owned by the human.  The
+effective policy for a host is ``defaults`` <- every matching ``groups`` entry
+(in order) <- ``hosts[<id>]``.
+
+Conditions (used by ``priority_rules`` and ``escalate``) are dicts whose keys
+must *all* hold:
+
+  kev: true|false               min_severity: low|medium|high|critical
+  verdict: str | [str]          labels: {key: value | [values]}
+  groups: [str] (any)           component_class: str | [str]
+  min_epss: 0.0-1.0             eol: true|false
+  watched: true|false           hosts: [host ids]
+"""
+from __future__ import annotations
+
+import copy
+from typing import Any, Optional
+
+from .cvss import sev_rank
+from .db import Database, loads
+
+DEFAULT_POLICY: dict = {
+    "defaults": {
+        "min_severity": "medium",            # below this -> priority 'below-threshold' (still recorded)
+        "unknown_severity_as": "medium",     # no CVSS anywhere yet: do not hide it
+        "stale_inventory_days": 7,
+        "unanalyzed_window_days": 90,
+        "review_days": {"deferred": 30, "accepted-risk": 90},
+        "auto_close_remediated": True,
+        "include_possibly_affected": True,
+        "distro_negligible_cap": "low",      # Debian 'unimportant' / Ubuntu 'negligible' -> effective severity cap (null: off)
+        "priority_rules": [
+            {"if": {"kev": True, "verdict": ["affected", "possibly-affected"]}, "priority": "P1"},
+            {"if": {"min_severity": "critical", "labels": {"exposure": "internet"}}, "priority": "P1"},
+            {"if": {"min_severity": "critical"}, "priority": "P2"},
+            {"if": {"min_severity": "high", "labels": {"exposure": "internet"}}, "priority": "P2"},
+            {"if": {"watched": True}, "priority": "P2"},
+            {"if": {"min_severity": "high"}, "priority": "P3"},
+            {"if": {}, "priority": "P4"},
+        ],
+        "escalate": [
+            {"name": "known-exploited", "if": {"kev": True, "verdict": "affected"}},
+            {"name": "critical-internet", "if": {"min_severity": "critical", "verdict": "affected",
+                                                 "labels": {"exposure": "internet"}}},
+        ],
+        "watch": {"components": [], "vulns": []},
+    },
+    "groups": {},
+    "hosts": {},
+}
+
+
+def deep_merge(a: dict, b: dict) -> dict:
+    out = copy.deepcopy(a)
+    for k, v in (b or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict) and k not in ("labels",):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def load_policy(db: Database) -> dict:
+    p = db.get_config("policy")
+    if p is None:
+        return copy.deepcopy(DEFAULT_POLICY)
+    return deep_merge(DEFAULT_POLICY, p)
+
+
+def host_matches(match: dict, host) -> bool:
+    labels = loads(host["labels"], {}) or {}
+    groups = loads(host["groups_"], []) or []
+    if "hosts" in match and host["id"] not in match["hosts"]:
+        return False
+    if "groups" in match and not set(match["groups"]) & set(groups):
+        return False
+    for k, v in (match.get("labels") or {}).items():
+        vals = v if isinstance(v, list) else [v]
+        if labels.get(k) not in vals:
+            return False
+    if "os_id" in match and host["os_id"] not in (match["os_id"] if isinstance(match["os_id"], list) else [match["os_id"]]):
+        return False
+    if "eol" in match and bool(host["eol"]) != bool(match["eol"]):
+        return False
+    return True
+
+
+def effective_for_host(policy: dict, host) -> dict:
+    eff = copy.deepcopy(policy["defaults"])
+    for name, g in (policy.get("groups") or {}).items():
+        if host_matches(g.get("match") or {"groups": [name]}, host):
+            eff = deep_merge(eff, g.get("overrides") or {})
+    hp = (policy.get("hosts") or {}).get(host["id"])
+    if hp:
+        eff = deep_merge(eff, hp)
+    return eff
+
+
+def is_watched(eff: dict, comp, vuln_id: str) -> bool:
+    w = eff.get("watch") or {}
+    if vuln_id in (w.get("vulns") or []):
+        return True
+    names = {comp["name"], comp["upstream"] or "", comp["source_name"] or ""} if comp is not None else set()
+    return bool(names & set(w.get("components") or []))
+
+
+def cond_holds(cond: dict, ctx: dict) -> bool:
+    for k, v in (cond or {}).items():
+        if k == "kev":
+            if bool(ctx["kev"]) != bool(v):
+                return False
+        elif k == "min_severity":
+            if sev_rank(ctx["severity"]) < sev_rank(v):
+                return False
+        elif k == "verdict":
+            if ctx["verdict"] not in (v if isinstance(v, list) else [v]):
+                return False
+        elif k == "labels":
+            for lk, lv in v.items():
+                if ctx["labels"].get(lk) not in (lv if isinstance(lv, list) else [lv]):
+                    return False
+        elif k == "groups":
+            if not set(v) & set(ctx["groups"]):
+                return False
+        elif k == "hosts":
+            if ctx["host_id"] not in v:
+                return False
+        elif k == "component_class":
+            if ctx["component_class"] not in (v if isinstance(v, list) else [v]):
+                return False
+        elif k == "min_epss":
+            if (ctx.get("epss") or 0) < float(v):
+                return False
+        elif k == "eol":
+            if bool(ctx.get("eol")) != bool(v):
+                return False
+        elif k == "watched":
+            if bool(ctx.get("watched")) != bool(v):
+                return False
+        else:
+            return False  # unknown keys never match: fail closed, visible in policy check
+    return True
+
+
+def finding_context(host, comp, vuln, verdict: str, effective_severity: str, eff: dict) -> dict:
+    sev = effective_severity
+    if sev in (None, "unknown"):
+        sev = eff.get("unknown_severity_as", "medium")
+    return {"kev": bool(vuln["kev"]) if vuln is not None else False, "severity": sev, "verdict": verdict,
+            "labels": loads(host["labels"], {}) or {}, "groups": loads(host["groups_"], []) or [],
+            "host_id": host["id"], "component_class": comp["class"] if comp is not None else None,
+            "epss": vuln["epss"] if vuln is not None else None, "eol": bool(host["eol"]),
+            "watched": is_watched(eff, comp, vuln["id"] if vuln is not None else "")}
+
+
+def priority(eff: dict, ctx: dict) -> str:
+    if not ctx["watched"] and not ctx["kev"] and sev_rank(ctx["severity"]) < sev_rank(eff.get("min_severity", "medium")):
+        return "below-threshold"
+    if ctx["verdict"] == "possibly-affected" and not eff.get("include_possibly_affected", True):
+        return "below-threshold"
+    for rule in eff.get("priority_rules") or []:
+        if cond_holds(rule.get("if") or {}, ctx):
+            return rule.get("priority", "P4")
+    return "P4"
+
+
+def escalation_rules(eff: dict, ctx: dict) -> list[str]:
+    return [r.get("name", f"rule{i}") for i, r in enumerate(eff.get("escalate") or []) if cond_holds(r.get("if") or {}, ctx)]
+
+
+def validate_policy(p: dict) -> list[str]:
+    """Return a list of problems (empty == valid)."""
+    errs = []
+    known = {"kev", "min_severity", "verdict", "labels", "groups", "hosts", "component_class", "min_epss", "eol", "watched"}
+    sev = {"low", "medium", "high", "critical", "none", "unknown"}
+    if not isinstance(p, dict):
+        return ["policy must be an object"]
+    for section in ("defaults",):
+        if section in p and not isinstance(p[section], dict):
+            errs.append(f"{section} must be an object")
+
+    def check_block(where: str, blk: dict):
+        if "min_severity" in blk and blk["min_severity"] not in sev:
+            errs.append(f"{where}.min_severity: invalid '{blk['min_severity']}'")
+        for listname in ("priority_rules", "escalate"):
+            for i, r in enumerate(blk.get(listname) or []):
+                for k in (r.get("if") or {}):
+                    if k not in known:
+                        errs.append(f"{where}.{listname}[{i}]: unknown condition '{k}'")
+                if listname == "priority_rules" and r.get("priority") not in ("P1", "P2", "P3", "P4"):
+                    errs.append(f"{where}.{listname}[{i}]: priority must be P1..P4")
+
+    check_block("defaults", p.get("defaults") or {})
+    for g, blk in (p.get("groups") or {}).items():
+        check_block(f"groups.{g}.overrides", blk.get("overrides") or {})
+    for h, blk in (p.get("hosts") or {}).items():
+        check_block(f"hosts.{h}", blk or {})
+    return errs

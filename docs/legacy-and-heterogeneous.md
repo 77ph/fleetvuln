@@ -1,0 +1,94 @@
+# Legacy and heterogeneous fleets
+
+fleetvuln assumes nothing about how your hosts are managed. This page collects the practical cases.
+
+## Collecting inventory
+
+| Situation | Method |
+|---|---|
+| Normal Linux host, SSH from the fleetvuln server | `reachability = { method = "ssh", target = "user@host" }` (+ `port`, `jump`, `identity`, `sudo`) |
+| Host that may not be reached from the server (DMZ, other network) | **push**: cron on the host runs `collect.sh \| curl --data-binary @-` with an `inventory`-only token |
+| Air-gapped island | run `sh collect.sh > host.inv`, carry the file over, `fleetvuln collect --file host.inv --host-id X` |
+| Container image | `reachability = { method = "docker", image = "registry/app:tag" }` (runs with `--network none`; kernel and DMI identity of the build host are ignored) |
+| Appliance / firmware / no shell | declare components in `[[components]]` (class `firmware`, with `cpe`), or via `POST /hosts/{id}/components` |
+| Vendored libraries, static builds | declare them (path + version + cpe); or drop `*.tsv` files in `/etc/fleetvuln/components.d/` on the host |
+
+The collector (`fleetvuln/collectors/collect.sh`) is POSIX sh: tested with dash, bash and busybox
+ash. It needs no root: package databases are world-readable, and binary probes run only for
+executables **not owned by any package** (in `$PATH`, `/usr/local`, `/opt/*`, `/srv/*`,
+`$FV_EXTRA_DIRS`) with `--version`-style arguments and stdin from `/dev/null`. Legacy release files
+(`/etc/redhat-release`, `/etc/debian_version`, `/etc/alpine-release`, `/etc/SuSE-release`) are
+understood when `/etc/os-release` does not exist (CentOS 5/6, Debian ≤ 6).
+
+## Host identity
+
+Identity is the configured host `id`, else the machine-id, else the hostname. Addresses and names
+are stored as aliases (the API accepts them wherever a host id is expected) but never define
+identity. Cloned VMs often share a machine-id: fleetvuln keeps them separate by host id and reports
+the duplicate as a coverage gap.
+
+## How packages on each OS are judged
+
+| OS | Advisory data | Comparison |
+|---|---|---|
+| Debian 7+ (and 3.0–6.0 historical DSA) | OSV Debian (security tracker, DSA, DLA) | dpkg, by source package |
+| Ubuntu (LTS, interim, **Pro/ESM**) | OSV Ubuntu (USN, UBUNTU-CVE; Pro ecosystems) | dpkg, by source package; a fix available only via ESM is labelled as such |
+| Alpine | OSV Alpine (secdb) | apk, by origin |
+| Rocky / AlmaLinux / RHEL | OSV Rocky, AlmaLinux, Red Hat | rpm (epoch:version-release), by binary package |
+| CentOS, Oracle Linux, Scientific | **lineage**: Red Hat data for the same major release, confidence `medium` | rpm |
+| SUSE / openSUSE | OSV SUSE / openSUSE | rpm |
+| Anything else / release missing from the data | upstream fallback (below) | generic |
+
+### End-of-life and uncovered releases
+
+When the distribution has **no statement** for this release:
+
+* if the tracker lists the package for *other* releases of the same distribution and this release is
+  supported → `not-affected` (confidence `medium`);
+* otherwise the package's upstream version (epoch and distro revision stripped) is compared with
+  upstream ranges:
+  * inside the range, vulnerability **published after the release's EOL** → `affected`
+    ("no vendor fix can exist");
+  * inside the range, published before EOL → `possibly-affected` (a vendor backport may exist);
+* packages without a known upstream identity cannot be checked this way; the count is reported per
+  host under `coverage_gaps.unchecked_packages_on_uncovered_hosts`. Extend identities with
+  `[aliases.<name>]` in the config.
+
+EOL dates ship in `fleetvuln/data/distros.json` (standard/LTS support) and can be overridden per host
+(`eol = true|false`), e.g. for hosts under a paid extended-support contract.
+
+Before a distribution's feed has synced for the first time, packages on that OS are **not**
+upstream-checked (that would flood the queue with noise); the host appears under
+`coverage_gaps.awaiting_distro_feed` instead.
+
+## Source builds
+
+A component of class `source-build` (or `firmware`) is compared with upstream applicability data
+only: NVD CPE ranges first, CNA-supplied product/version ranges (from the CVE record) when NVD has
+not analysed the CVE, and — for recent CVEs with no structured data at all — a whole-word match of
+the component's name in the description (`possibly-affected`, confidence `low`). Remediation for
+these is always `rebuild-or-upgrade-upstream`: distribution updates do not touch them.
+
+Upstream identities for ~40 commonly hand-built projects ship in
+`fleetvuln/data/known_components.json` (OpenSSL, OpenSSH, nginx, Apache httpd, PHP, Python, Node.js,
+Redis, PostgreSQL, MySQL/MariaDB, BIND, curl, HAProxy, Squid, Exim, Postfix, Dovecot, Samba, sudo,
+OpenVPN, Java, Tomcat, Asterisk, Kamailio, Zabbix agent, glibc, …). Components without an identity
+are listed as `unidentified_components`.
+
+## Kernels
+
+The **running** kernel (`uname -r`) is what is exposed. If a distribution package provides it, it is
+judged with the distribution's data; if the fixed kernel is installed but not running, the
+remediation is `reboot` and the host is listed under `coverage_gaps.reboot_pending`. Installed
+kernel images, headers and `linux-libc-dev` are not reported separately. A kernel no package
+provides is a custom build and is compared with upstream (NVD `linux:linux_kernel`) ranges.
+
+## Air-gapped operation
+
+* `feeds.offline = true` refuses any network access by feed plugins.
+* OSV: mirror `https://osv-vulnerabilities.storage.googleapis.com/<Ecosystem>/{all.zip,modified_id.csv,<ID>.json}`
+  to a directory and set `feeds.osv.base_url = "file:///srv/mirror/osv"`, or import zips with
+  `fleetvuln feeds import osv Debian-all.zip` (sets the delta cursor).
+* NVD: save API pages (JSON) and `fleetvuln feeds import nvd /srv/mirror/nvd/`.
+* KEV: `fleetvuln feeds import kev known_exploited_vulnerabilities.json`.
+* Local advisories (OSV format, any ecosystem, `cpe` for vendor:product) from `feeds.local.paths`.

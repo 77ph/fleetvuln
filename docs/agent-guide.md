@@ -1,0 +1,139 @@
+# Operating fleetvuln as an AI agent
+
+This guide is for the AI operations agent that installs fleetvuln, configures it for a fleet, runs
+it on a schedule and acts on its output on behalf of a human. The human owns **policy**; you own the
+**routine**. Everything you need is in the API; the web UI is the human's oversight surface.
+
+## 1. Setup (once)
+
+1. Install: copy the repository to the server (no dependencies). `export FLEETVULN_HOME=/var/lib/fleetvuln`.
+2. Write the fleet description as config-as-data (start from `examples/fleet.toml`): hosts with a
+   stable `id`, `labels` (role, exposure, env, owner, criticality…), `groups`, and `reachability`
+   (`ssh`, `local`, `docker`, `push`, `manifest`). Keep it in version control.
+3. `fleetvuln init --config fleet.toml` prints an `admin` token (give it to the human) and an
+   `agent` token (yours). Create `inventory`-only tokens for push collectors:
+   `fleetvuln token create push-web --scopes inventory --kind system`.
+4. Ask the human to set the policy section (thresholds, watchlists, escalation rules). Do not invent
+   significance thresholds yourself (R-TRI-3).
+
+## 2. The cycle (cron / timer)
+
+```sh
+fleetvuln cycle --collect          # or: POST /api/v1/cycles {"collect": true, "wait": true}
+```
+
+A cycle: pull collectors (SSH/local/docker) → feed deltas → re-correlation → findings updated
+(auto-remediated / reopened with evidence) → policy escalations → briefing → optional notifications.
+Overlapping runs return `{"status": "skipped"}`; repeated runs are harmless.
+
+Then read the briefing:
+
+```http
+GET /api/v1/briefing
+Authorization: Bearer <agent token>
+```
+
+| field | use |
+|---|---|
+| `cursor.next` | store it; pass as `?since=` next time (or use `GET /changes?since=`) |
+| `needs_decision[]` | **remediation units**: one action (`upgrade-package`, `rebuild-or-upgrade-upstream`, `reboot`, `no-fix-available`, `upgrade-or-replace`, `investigate`) on one target, with all affected hosts, vulns and `finding_ids` |
+| `state_changes[]` | what the system did on its own (remediated after an upgrade, reopened on regression, verdict changes) |
+| `review_due[]` | deferred / accepted-risk findings past their review date |
+| `escalations[]` | open escalations (policy-raised or yours) |
+| `coverage_gaps` | why a "clear" might not be trustworthy: stale/missing inventory, failing collectors, OSes without advisory data, unidentified components |
+| `feed_health[]` | stale or failing sources |
+| `policy_drift` | the live policy differs from the last applied config file |
+
+## 3. Triage: show your work
+
+For each unit, decide applicability and record **what you actually checked** (R-TRI-2). A
+`not-applicable` decision without checks is rejected.
+
+```http
+POST /api/v1/findings/123/triage
+{
+  "applicability": "not-applicable",
+  "rationale": {
+    "checks": [
+      {"check": "is the vulnerable resolver feature enabled", "result": "no",
+       "evidence": "nginx -T | grep -c resolver -> 0"},
+      {"check": "is the binary running", "result": "no", "evidence": "pgrep -fa /opt/nginx/sbin/nginx -> none"}
+    ],
+    "conclusion": "vulnerable code path not configured on this host"
+  },
+  "next_state": "triaged"
+}
+```
+
+`next_state` may be `triaged` (default), `action-decided`, `deferred`, … Use
+`POST /api/v1/findings/transition` with `ids` from a remediation unit to move a whole unit at once.
+
+Rules enforced by the server (you get a structured `409/422/403` if you break them):
+
+* every state change needs a `reason`; `deferred` / `accepted-risk` get a review date (policy default if omitted);
+* `closed` only from `remediated`, or from `triaged` + `not-applicable`;
+* you may accept risk only for priorities the policy allows (`ai_may_accept_risk_priorities`, default `below-threshold`, `P4`); otherwise escalate;
+* `force` transitions are admin-only and audited.
+
+## 4. Mitigations (interim) vs remediation (final)
+
+If a stop-gap is in place (feature disabled, port firewalled, input path blocked), record it with an
+exact scope; matching findings become `mitigated` with lowered *effective* severity, but stay open
+until the real fix:
+
+```http
+POST /api/v1/mitigations
+{"title": "sshd LoginGraceTime 0", "kind": "config", "effect": "not-exploitable",
+ "rationale": "vendor-documented workaround for the signal race",
+ "scope": {"vulns": ["CVE-2024-6387"], "labels": {"role": "bastion"}},
+ "review_at": "2027-01-15"}
+```
+
+Retire it (`POST /mitigations/{id}/retire`) when it is removed — findings return to work. When a
+later inventory shows the fixed version (or the running kernel after reboot), the system moves the
+finding to `remediated` (and `closed`, per policy) **with the evidence** in the audit trail.
+
+## 5. Things you discover yourself
+
+Found a hand-built binary the collector missed, or a vendored library? Declare it:
+
+```http
+POST /api/v1/hosts/billing-legacy/components
+{"components": [{"class": "source-build", "name": "libxml2", "version": "2.9.4",
+                 "path": "/opt/billing/vendor/libxml2", "cpe": "xmlsoft:libxml2",
+                 "detection": "found in build manifest /opt/billing/BUILDINFO"}]}
+```
+
+Declared components survive later collector runs (they belong to origin `agent`). If you cannot
+determine the version, declare it anyway: it becomes an explicit `unknown` instead of a silent gap.
+
+## 6. When you were wrong
+
+If something you closed or judged not-applicable turns out to matter:
+`POST /api/v1/findings/{id}/reopen {"reason": "...", "miss": true}`. Misses are counted in the
+briefing and kept with the original rationale for lessons learned. Do not hide them.
+
+## 7. Escalate per policy
+
+Policy rules raise escalations automatically (e.g. KEV + affected, critical on internet-facing
+hosts). Raise your own when a decision is the human's: `POST /api/v1/escalations {subject, reason,
+finding_id}`. Clear them with a reason once handled.
+
+## 8. Useful queries
+
+```text
+GET /api/v1/findings?open=true&priority=P1,P2&full=false
+GET /api/v1/findings?since_seq=<cursor>
+GET /api/v1/explain?host=<id or address>&vuln=CVE-...      # includes not-affected reasoning
+GET /api/v1/coverage
+GET /api/v1/hosts?stale=true
+GET /api/v1/vulns/CVE-...                                  # every source's statement
+GET /api/v1/audit?object_type=finding&object_id=123
+GET /api/v1/changes?since=<cursor>                         # ids of everything changed
+```
+
+## 9. Reporting friction
+
+You are an interested consumer of this project. When the API makes you reassemble context, guess,
+or work around something, open an issue referencing the requirement ID (e.g. "R-API-7: briefing
+lacks X").

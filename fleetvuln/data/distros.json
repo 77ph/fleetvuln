@@ -1,0 +1,218 @@
+{
+ "_comment": "Distribution knowledge. 'eol' = end of the last support tier the operator can normally get without a paid contract (standard/LTS). Override per host with the 'eol' field in fleet config. 'ecosystems' are OSV ecosystem names (fnmatch patterns allowed); {major}/{minor}/{version} are substituted. 'lineage' = data borrowed from a related distribution: verdicts become possibly-affected because rebuild lag and package differences are unknown.",
+ "debian": {
+  "family": "debian",
+  "pkg": "deb",
+  "match": "source",
+  "ecosystems": [
+   "Debian:{major}"
+  ],
+  "old_style": {
+   "3.0": "Debian:3.0",
+   "3.1": "Debian:3.1",
+   "4.0": "Debian:4.0",
+   "5.0": "Debian:5.0",
+   "6.0": "Debian:6.0"
+  },
+  "eol": {
+   "6": "2016-02-29",
+   "7": "2018-05-31",
+   "8": "2020-06-30",
+   "9": "2022-06-30",
+   "10": "2024-06-30",
+   "11": "2026-08-31",
+   "12": "2028-06-30",
+   "13": "2030-06-30"
+  },
+  "codenames": {
+   "lenny": "5.0",
+   "squeeze": "6.0",
+   "wheezy": "7",
+   "jessie": "8",
+   "stretch": "9",
+   "buster": "10",
+   "bullseye": "11",
+   "bookworm": "12",
+   "trixie": "13",
+   "forky": "14",
+   "duke": "15"
+  }
+ },
+ "ubuntu": {
+  "family": "debian",
+  "pkg": "deb",
+  "match": "source",
+  "ecosystems": [
+   "Ubuntu:{version}:LTS",
+   "Ubuntu:{version}",
+   "Ubuntu:Pro:{version}:LTS"
+  ],
+  "eol": {
+   "12.04": "2017-04-28",
+   "14.04": "2019-04-25",
+   "16.04": "2021-04-30",
+   "18.04": "2023-05-31",
+   "20.04": "2025-05-29",
+   "22.04": "2027-06-01",
+   "24.04": "2029-05-31",
+   "26.04": "2031-05-31"
+  },
+  "codenames": {
+   "precise": "12.04",
+   "trusty": "14.04",
+   "xenial": "16.04",
+   "bionic": "18.04",
+   "focal": "20.04",
+   "jammy": "22.04",
+   "noble": "24.04"
+  }
+ },
+ "linuxmint": {
+  "family": "debian",
+  "pkg": "deb",
+  "match": "source",
+  "lineage_from": "ubuntu",
+  "ecosystems": []
+ },
+ "raspbian": {
+  "family": "debian",
+  "pkg": "deb",
+  "match": "source",
+  "lineage_from": "debian",
+  "ecosystems": []
+ },
+ "alpine": {
+  "family": "alpine",
+  "pkg": "apk",
+  "match": "source",
+  "ecosystems": [
+   "Alpine:v{major}.{minor}"
+  ],
+  "eol": {
+   "3.12": "2022-05-01",
+   "3.13": "2022-11-01",
+   "3.14": "2023-05-01",
+   "3.15": "2023-11-01",
+   "3.16": "2024-05-23",
+   "3.17": "2024-11-22",
+   "3.18": "2025-05-09",
+   "3.19": "2025-11-01",
+   "3.20": "2026-04-01",
+   "3.21": "2026-11-01",
+   "3.22": "2027-05-01",
+   "3.23": "2027-11-01"
+  }
+ },
+ "rocky": {
+  "family": "rhel",
+  "pkg": "rpm",
+  "match": "binary",
+  "ecosystems": [
+   "Rocky Linux:{major}"
+  ],
+  "eol": {
+   "8": "2029-05-31",
+   "9": "2032-05-31",
+   "10": "2035-05-31"
+  }
+ },
+ "almalinux": {
+  "family": "rhel",
+  "pkg": "rpm",
+  "match": "binary",
+  "ecosystems": [
+   "AlmaLinux:{major}"
+  ],
+  "eol": {
+   "8": "2029-03-01",
+   "9": "2032-05-31",
+   "10": "2035-05-31"
+  }
+ },
+ "rhel": {
+  "family": "rhel",
+  "pkg": "rpm",
+  "match": "binary",
+  "ecosystems": [
+   "Red Hat:enterprise_linux:{major}*",
+   "Red Hat:rhel_els:{major}*"
+  ],
+  "eol": {
+   "6": "2020-11-30",
+   "7": "2024-06-30",
+   "8": "2029-05-31",
+   "9": "2032-05-31"
+  }
+ },
+ "centos": {
+  "family": "rhel",
+  "pkg": "rpm",
+  "match": "binary",
+  "lineage_from": "rhel",
+  "ecosystems": [],
+  "eol": {
+   "5": "2017-03-31",
+   "6": "2020-11-30",
+   "7": "2024-06-30",
+   "8": "2021-12-31",
+   "9": "2027-05-31"
+  }
+ },
+ "ol": {
+  "family": "rhel",
+  "pkg": "rpm",
+  "match": "binary",
+  "lineage_from": "rhel",
+  "ecosystems": [],
+  "eol": {
+   "6": "2021-03-01",
+   "7": "2024-12-01",
+   "8": "2029-07-01",
+   "9": "2032-06-30"
+  }
+ },
+ "scientific": {
+  "family": "rhel",
+  "pkg": "rpm",
+  "match": "binary",
+  "lineage_from": "rhel",
+  "ecosystems": [],
+  "eol": {
+   "6": "2020-11-30",
+   "7": "2024-06-30"
+  }
+ },
+ "fedora": {
+  "family": "rhel",
+  "pkg": "rpm",
+  "match": "binary",
+  "ecosystems": []
+ },
+ "amzn": {
+  "family": "rhel",
+  "pkg": "rpm",
+  "match": "binary",
+  "ecosystems": [],
+  "eol": {
+   "1": "2023-12-31",
+   "2": "2026-06-30"
+  }
+ },
+ "sles": {
+  "family": "suse",
+  "pkg": "rpm",
+  "match": "binary",
+  "ecosystems": [
+   "SUSE:Linux Enterprise Server {major} SP{minor}",
+   "SUSE:Linux Enterprise Server {major}"
+  ]
+ },
+ "opensuse-leap": {
+  "family": "suse",
+  "pkg": "rpm",
+  "match": "binary",
+  "ecosystems": [
+   "openSUSE:Leap {version}"
+  ]
+ }
+}

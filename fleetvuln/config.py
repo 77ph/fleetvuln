@@ -1,0 +1,195 @@
+"""Configuration as data (R-CFG-2).
+
+One declarative file (TOML or JSON) describes the fleet, feeds, policy,
+notifications and extra component identities.  ``fleetvuln config apply``
+loads it into the database (idempotent, audited); the API can change the same
+objects; ``fleetvuln config export`` writes the database view back out in the
+same shape, so the file kept under version control and the live state can be
+diffed.  The digest of the last applied file is kept, and the briefing warns
+when the live policy has drifted from it.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from typing import Any, Optional
+
+from . import inventory
+from .db import Actor, Database, dumps, loads, now
+from .policy import DEFAULT_POLICY, validate_policy
+
+try:  # Python 3.11+
+    import tomllib  # type: ignore
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore
+
+CONFIG_SECTIONS = ("server", "feeds", "collect", "notify", "plugins")
+
+DEFAULTS: dict = {
+    "server": {"listen": "127.0.0.1:8470", "ui": True, "tls_cert": "", "tls_key": "", "max_body_mb": 64},
+    "feeds": {"osv": {"enabled": True, "ecosystems": ["auto"]}, "nvd": {"enabled": True},
+              "kev": {"enabled": True}, "epss": {"enabled": False}, "local": {"enabled": True, "paths": []},
+              "offline": False},
+    "collect": {"ssh_options": ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15"],
+                "timeout": 600, "parallel": 4},
+    "notify": {},
+    "plugins": {},
+}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def read_file(path: str) -> dict:
+    with open(path, "rb") as f:
+        raw = f.read()
+    if path.endswith(".json"):
+        return json.loads(raw)
+    if tomllib is None:
+        raise ConfigError("TOML needs Python 3.11+; use a .json config file instead")
+    return tomllib.loads(raw.decode("utf-8"))
+
+
+def digest(doc: dict) -> str:
+    return hashlib.sha256(dumps(doc).encode()).hexdigest()[:16]
+
+
+def get(db: Database, section: str) -> dict:
+    from .policy import deep_merge
+    return deep_merge(DEFAULTS.get(section, {}), db.get_config(section, {}) or {})
+
+
+def install_aliases(db: Database) -> None:
+    """Extra upstream identities from config extend the shipped table."""
+    for name, entry in (db.get_config("aliases", {}) or {}).items():
+        e = {"probe": "", "regex": "", "cpe": [], "names": [], "cna": []}
+        e.update(entry)
+        inventory.KNOWN[name] = e
+
+
+def apply(db: Database, doc: dict, actor: Actor, source: str = "file") -> dict:
+    """Apply a declarative config document.  Returns a summary of changes."""
+    summary: dict = {"hosts": 0, "components": 0, "sections": [], "policy": False}
+    pol = doc.get("policy")
+    if pol is not None:
+        errs = validate_policy(pol)
+        if errs:
+            raise ConfigError("invalid policy: " + "; ".join(errs))
+    for sec in CONFIG_SECTIONS:
+        if sec in doc:
+            if db.get_config(sec) != doc[sec]:
+                db.set_config(sec, doc[sec], actor, reason=f"config apply ({source})")
+                summary["sections"].append(sec)
+    if "aliases" in doc:
+        if db.get_config("aliases") != doc["aliases"]:
+            db.set_config("aliases", doc["aliases"], actor, reason=f"config apply ({source})")
+            summary["sections"].append("aliases")
+        install_aliases(db)
+    if pol is not None and db.get_config("policy") != pol:
+        db.set_config("policy", pol, actor, reason=f"config apply ({source})")
+        summary["policy"] = True
+    for h in doc.get("hosts", []) or []:
+        upsert_host_meta(db, h, actor)
+        summary["hosts"] += 1
+    by_host: dict[str, list] = {}
+    for c in doc.get("components", []) or []:
+        c = dict(c)
+        hid = c.pop("host")
+        c.setdefault("class", "source-build")
+        c.setdefault("detection", "declared in fleet config")
+        by_host.setdefault(hid, []).append(c)
+    for hid, comps in by_host.items():
+        inventory.ingest(db, {"host": {"id": hid}, "components": comps}, actor, host_id=hid, origin="config",
+                         mode="replace")
+        summary["components"] += len(comps)
+    db.set_config("applied", {"digest": digest(doc), "at": now(), "source": source}, actor, reason="config apply")
+    if pol is not None:
+        db.set_config("applied_policy_digest", digest(pol), actor, reason="config apply")
+    return summary
+
+
+def upsert_host_meta(db: Database, h: dict, actor: Actor) -> None:
+    hid = h.get("id")
+    if not hid:
+        raise ConfigError("every [[hosts]] entry needs an id")
+    ts = now()
+    with db.tx() as c:
+        old = c.execute("SELECT * FROM hosts WHERE id=?", (hid,)).fetchone()
+        labels = h.get("labels", {})
+        groups = h.get("groups", [])
+        reach = h.get("reachability", {})
+        facts = loads(old["facts"], {}) if old else {}
+        if "eol" in h:
+            facts["eol_override"] = bool(h["eol"])
+        else:
+            facts.pop("eol_override", None)
+        if "ubuntu_pro" in h:
+            facts["ubuntu_pro"] = bool(h["ubuntu_pro"])
+        if "owner" in h:
+            facts["owner"] = h["owner"]
+        new = {"name": h.get("name", hid), "kind": h.get("kind", "host"), "labels": dumps(labels),
+               "groups_": dumps(groups), "reachability": dumps(reach), "facts": dumps(facts)}
+        if old and all(old[k] == v for k, v in new.items()) and (
+                "eol" not in h or old["eol"] == int(bool(h["eol"]))):
+            return
+        seq = db.next_seq()
+        if old:
+            c.execute("UPDATE hosts SET name=?, kind=?, labels=?, groups_=?, reachability=?, facts=?, updated_at=?, seq=?"
+                      + (", eol=?" if "eol" in h else "") + " WHERE id=?",
+                      (*new.values(), ts, seq, *([int(bool(h["eol"]))] if "eol" in h else []), hid))
+        else:
+            c.execute("INSERT INTO hosts(id, name, kind, labels, groups_, reachability, facts, eol, created_at, updated_at, seq)"
+                      " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                      (hid, *new.values(), int(bool(h["eol"])) if "eol" in h else None, ts, ts, seq))
+        for a in h.get("aliases", []) or []:
+            c.execute("INSERT OR IGNORE INTO host_aliases(host_id, alias, kind) VALUES(?,?,'name')", (hid, a))
+        db.audit(actor, "host.configure", "host", hid,
+                 {k: old[k] for k in new} if old else None, new, reason="fleet config")
+
+
+def export(db: Database) -> dict:
+    out: dict[str, Any] = {}
+    for sec in CONFIG_SECTIONS + ("aliases",):
+        v = db.get_config(sec)
+        if v is not None:
+            out[sec] = v
+    out["policy"] = db.get_config("policy", {}) or {}
+    hosts = []
+    for h in db.q("SELECT * FROM hosts ORDER BY id"):
+        e: dict[str, Any] = {"id": h["id"]}
+        if h["name"] and h["name"] != h["id"]:
+            e["name"] = h["name"]
+        if h["kind"] != "host":
+            e["kind"] = h["kind"]
+        for k, col in (("labels", "labels"), ("groups", "groups_"), ("reachability", "reachability")):
+            v = loads(h[col], None)
+            if v:
+                e[k] = v
+        facts = loads(h["facts"], {})
+        if facts.get("eol_override") is not None:
+            e["eol"] = facts["eol_override"]
+        hosts.append(e)
+    out["hosts"] = hosts
+    comps = []
+    for c in db.q("SELECT * FROM components ORDER BY host_id, id"):
+        if loads(c["extra"], {}).get("origin") == "config":
+            e = {"host": c["host_id"], "class": c["class"], "name": c["name"], "version": c["version"]}
+            for k in ("path", "cpe", "ecosystem"):
+                if c[k]:
+                    e[k] = c[k]
+            comps.append(e)
+    if comps:
+        out["components"] = comps
+    return out
+
+
+def policy_drift(db: Database) -> Optional[str]:
+    applied = db.get_config("applied_policy_digest")
+    if applied is None:
+        return None
+    cur = digest(db.get_config("policy", {}) or {})
+    if cur != applied:
+        return "live policy differs from the last applied config file (changed via API/UI); export and commit it, or re-apply the file"
+    return None

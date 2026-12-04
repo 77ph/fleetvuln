@@ -1,0 +1,12 @@
+# /etc/systemd/system/fleetvuln-cycle.timer
+[Unit]
+Description=fleetvuln cycle every 6 hours
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

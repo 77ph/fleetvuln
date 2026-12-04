@@ -1,0 +1,418 @@
+"""Findings lifecycle, triage, mitigations and escalations (R-TRI-*, R-CORR-7).
+
+States::
+
+    new -> triaged -> action-decided -> mitigated -> remediated -> closed
+      \\-> accepted-risk (reason + review date)    \\-> deferred (reason + review date)
+
+* ``mitigated`` is the *interim* phase: a stop-gap is in place, full
+  remediation is still pending; the finding stays open (R-TRI-4).
+* ``closed`` is only reachable from ``remediated``, or from ``triaged`` with
+  applicability ``not-applicable`` (with a recorded rationale).
+* ``reopen`` moves any finding back to ``new``; ``miss=true`` marks that the
+  earlier decision was wrong and keeps the original reasoning (R-TRI-5).
+
+Every change is written to the append-only audit trail (R-NFR-6).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
+
+from .cvss import sev_rank
+from .db import Actor, Database, SYSTEM, dumps, loads, now
+from .policy import (effective_for_host, escalation_rules, finding_context, host_matches, load_policy, priority)
+
+STATES = ("new", "triaged", "action-decided", "mitigated", "remediated", "closed", "accepted-risk", "deferred")
+OPEN_STATES = ("new", "triaged", "action-decided", "mitigated", "deferred", "accepted-risk")
+TRANSITIONS = {
+    "new": {"triaged", "action-decided", "mitigated", "remediated", "accepted-risk", "deferred"},
+    "triaged": {"action-decided", "mitigated", "remediated", "accepted-risk", "deferred", "closed"},
+    "action-decided": {"mitigated", "remediated", "accepted-risk", "deferred", "triaged"},
+    "mitigated": {"remediated", "accepted-risk", "deferred", "action-decided"},
+    "remediated": {"closed"},
+    "deferred": {"triaged", "action-decided", "mitigated", "remediated", "accepted-risk"},
+    "accepted-risk": {"triaged", "action-decided", "mitigated", "remediated", "closed"},
+    "closed": set(),
+}
+NEEDS_REVIEW_DATE = {"deferred", "accepted-risk"}
+
+
+class LifecycleError(ValueError):
+    def __init__(self, code: str, message: str, details: Any = None):
+        super().__init__(message)
+        self.code = code
+        self.details = details
+
+
+def _digest(v: Any) -> str:
+    return hashlib.sha256(dumps(v).encode()).hexdigest()[:16]
+
+
+def finding_dict(r) -> dict:
+    d = dict(r)
+    for k in ("explanation", "remediation", "mitigations", "rationale"):
+        if k in d:
+            d[k] = loads(d[k], None)
+    d["miss"] = bool(d.get("miss"))
+    return d
+
+
+class Findings:
+    def __init__(self, db: Database):
+        self.db = db
+        self.policy = load_policy(db)
+        self._mitigations = None
+
+    # ------------------------------------------------------------------ mitigations
+    def active_mitigations(self) -> list[dict]:
+        if self._mitigations is None:
+            self._mitigations = [dict(r, scope=loads(r["scope"], {})) for r in
+                                 self.db.q("SELECT * FROM mitigations WHERE active=1 ORDER BY id")]
+        return self._mitigations
+
+    def mitigations_for(self, host, comp_key: str, comp_name: str, vuln_id: str) -> list[dict]:
+        out = []
+        for m in self.active_mitigations():
+            s = m["scope"]
+            vulns = s.get("vulns", "*")
+            if vulns != "*" and vuln_id not in vulns:
+                continue
+            if s.get("hosts") and host["id"] not in s["hosts"]:
+                continue
+            if s.get("labels") or s.get("groups"):
+                if not host_matches({k: v for k, v in s.items() if k in ("labels", "groups")}, host):
+                    continue
+            comps = s.get("components")
+            if comps and comp_key not in comps and comp_name not in comps:
+                continue
+            out.append(m)
+        return out
+
+    def effective_severity(self, severity: str, mits: list[dict]) -> str:
+        eff = severity or "unknown"
+        for m in mits:
+            if m["effect"] == "not-exploitable":
+                return "none"
+            cap = m.get("severity_cap")
+            if cap and sev_rank(eff) > sev_rank(cap):
+                eff = cap
+        return eff
+
+    # ------------------------------------------------------------------ correlation results -> findings
+    def apply_evaluation(self, host, comp, ev, actor: Actor = SYSTEM) -> Optional[str]:
+        """Create/update a finding from an Evaluation.  Returns an event name or None."""
+        vuln = self.db.one("SELECT * FROM vulns WHERE id=?", (ev.vuln_id,))
+        expl = ev.explanation()
+        expl["component"] = {"key": comp["key"], "class": comp["class"], "name": comp["name"],
+                             "version": comp["version"], "path": comp["path"]}
+        old = self.db.one("SELECT * FROM findings WHERE host_id=? AND component_key=? AND vuln_id=?",
+                          (host["id"], comp["key"], ev.vuln_id))
+        if old is None and ev.verdict == "not-affected":
+            return None
+        severity = (vuln["severity"] if vuln is not None else None) or "unknown"
+        mits = self.mitigations_for(host, comp["key"], comp["name"], ev.vuln_id)
+        eff_sev = self.effective_severity(severity, mits)
+        eff = effective_for_host(self.policy, host)
+        cap = eff.get("distro_negligible_cap")
+        if cap and (ev.distro_rating or "") in ("unimportant", "negligible") and sev_rank(eff_sev) > sev_rank(cap):
+            eff_sev = cap
+            expl["notes"] = expl["notes"] + [f"distribution rates this '{ev.distro_rating}': effective severity capped "
+                                             f"at '{cap}' by policy (distro_negligible_cap)"]
+        ctx = finding_context(host, comp, vuln, ev.verdict, eff_sev, eff)
+        prio = priority(eff, ctx) if ev.verdict != "not-affected" else "below-threshold"
+        ts = now()
+        with self.db.tx() as c:
+            if old is None:
+                seq = self.db.next_seq()
+                cur = c.execute(
+                    "INSERT INTO findings(host_id, component_key, vuln_id, verdict, strategy, explanation, fix_version,"
+                    " remediation, state, severity, effective_severity, priority, mitigations, first_seen, updated_at,"
+                    " verdict_changed_at, seq, created_seq) VALUES (?,?,?,?,?,?,?,?,'new',?,?,?,?,?,?,?,?,?)",
+                    (host["id"], comp["key"], ev.vuln_id, ev.verdict, ev.strategy, dumps(expl), ev.fix_version,
+                     dumps(ev.remediation), severity, eff_sev, prio, dumps([m["id"] for m in mits]), ts, ts, ts, seq, seq))
+                fid = cur.lastrowid
+                self.db.audit(actor, "finding.create", "finding", fid, None,
+                              {"verdict": ev.verdict, "state": "new", "priority": prio}, reason=ev.rule)
+                if mits and eff_sev == "none":
+                    self._set_state(c, fid, "new", "mitigated", actor, "exposure-modifying mitigation in scope: "
+                                    + ", ".join(f"#{m['id']} {m['title']}" for m in mits))
+                self._maybe_escalate(c, fid, host, eff, ctx)
+                return "created"
+            event = None
+            changed = (old["verdict"] != ev.verdict or _digest(loads(old["explanation"])) != _digest(expl)
+                       or old["priority"] != prio or old["effective_severity"] != eff_sev
+                       or loads(old["mitigations"], []) != [m["id"] for m in mits])
+            if not changed:
+                return None
+            seq = self.db.next_seq()
+            c.execute("UPDATE findings SET verdict=?, strategy=?, explanation=?, fix_version=?, remediation=?, severity=?,"
+                      " effective_severity=?, priority=?, mitigations=?, updated_at=?, seq=?,"
+                      " verdict_changed_at=CASE WHEN verdict<>? THEN ? ELSE verdict_changed_at END WHERE id=?",
+                      (ev.verdict, ev.strategy, dumps(expl), ev.fix_version, dumps(ev.remediation), severity, eff_sev,
+                       prio, dumps([m["id"] for m in mits]), ts, seq, ev.verdict, ts, old["id"]))
+            if old["verdict"] != ev.verdict:
+                self.db.audit(actor, "finding.verdict", "finding", old["id"], {"verdict": old["verdict"]},
+                              {"verdict": ev.verdict}, reason=ev.rule)
+                event = "verdict-changed"
+            state = old["state"]
+            if ev.verdict == "not-affected" and state in OPEN_STATES:
+                old_comp = (loads(old["explanation"], {}) or {}).get("component", {})
+                if old_comp.get("version") != comp["version"]:
+                    reason = f"re-correlation: {comp['name']} now {comp['version']} (was {old_comp.get('version')}): {ev.rule}"
+                else:
+                    reason = f"re-correlation: advisory data now says not affected: {ev.rule}"
+                self._set_state(c, old["id"], state, "remediated", actor, reason)
+                if eff.get("auto_close_remediated", True):
+                    self._set_state(c, old["id"], "remediated", "closed", actor, "auto-close: remediation verified by re-correlation")
+                event = "remediated"
+            elif ev.verdict in ("affected", "possibly-affected") and (
+                    state in ("remediated", "closed") or (state == "triaged" and old["applicability"] == "not-applicable"
+                                                          and old["verdict"] == "not-affected")):
+                self._reopen(c, old, actor, f"re-correlation regression: now {ev.verdict}: {ev.rule}", miss=False)
+                event = "reopened"
+            elif mits and eff_sev == "none" and state in ("new", "triaged", "action-decided"):
+                self._set_state(c, old["id"], state, "mitigated", actor, "exposure-modifying mitigation in scope")
+            elif not mits and state == "mitigated" and loads(old["mitigations"], []):
+                self._set_state(c, old["id"], state, "action-decided", actor,
+                                "mitigation retired or out of scope: remediation still required")
+            self._maybe_escalate(c, old["id"], host, eff, ctx)
+            return event or "updated"
+
+    def component_gone(self, host, comp_key: str, actor: Actor = SYSTEM) -> int:
+        n = 0
+        rows = self.db.q("SELECT * FROM findings WHERE host_id=? AND component_key=? AND state IN (%s)"
+                         % ",".join("?" * len(OPEN_STATES)), (host["id"], comp_key, *OPEN_STATES))
+        eff = effective_for_host(self.policy, host)
+        with self.db.tx() as c:
+            for f in rows:
+                seq = self.db.next_seq()
+                c.execute("UPDATE findings SET verdict='not-affected', updated_at=?, seq=? WHERE id=?", (now(), seq, f["id"]))
+                self._set_state(c, f["id"], f["state"], "remediated", actor, f"component {comp_key} no longer present on host")
+                if eff.get("auto_close_remediated", True):
+                    self._set_state(c, f["id"], "remediated", "closed", actor, "auto-close: component removed")
+                n += 1
+        return n
+
+    # ------------------------------------------------------------------ escalation
+    def _maybe_escalate(self, c, fid: int, host, eff: dict, ctx: dict) -> None:
+        f = c.execute("SELECT state FROM findings WHERE id=?", (fid,)).fetchone()
+        if f["state"] not in ("new", "triaged", "action-decided"):
+            return
+        for rule in escalation_rules(eff, ctx):
+            key = f"finding:{fid}:{rule}"
+            if c.execute("SELECT 1 FROM escalations WHERE dedupe_key=?", (key,)).fetchone():
+                continue
+            fr = c.execute("SELECT vuln_id, component_key FROM findings WHERE id=?", (fid,)).fetchone()
+            seq = self.db.next_seq()
+            cur = c.execute("INSERT INTO escalations(finding_id, subject, reason, rule, raised_by, created_at, dedupe_key, seq)"
+                            " VALUES (?,?,?,?,?,?,?,?)",
+                            (fid, f"{fr['vuln_id']} on {host['id']} ({fr['component_key']})",
+                             f"policy rule '{rule}' matched", rule, SYSTEM.name, now(), key, seq))
+            self.db.audit(SYSTEM, "escalation.raise", "escalation", cur.lastrowid, None, {"finding": fid, "rule": rule})
+
+    def raise_escalation(self, actor: Actor, subject: str, reason: str, finding_id: Optional[int] = None,
+                         dedupe_key: Optional[str] = None) -> dict:
+        key = dedupe_key or f"manual:{finding_id}:{_digest([subject, reason])}"
+        with self.db.tx() as c:
+            r = c.execute("SELECT * FROM escalations WHERE dedupe_key=?", (key,)).fetchone()
+            if r:
+                return dict(r)
+            seq = self.db.next_seq()
+            cur = c.execute("INSERT INTO escalations(finding_id, subject, reason, raised_by, created_at, dedupe_key, seq)"
+                            " VALUES (?,?,?,?,?,?,?)", (finding_id, subject, reason, actor.name, now(), key, seq))
+            self.db.audit(actor, "escalation.raise", "escalation", cur.lastrowid, None, {"subject": subject}, reason)
+            return dict(c.execute("SELECT * FROM escalations WHERE id=?", (cur.lastrowid,)).fetchone())
+
+    def clear_escalation(self, actor: Actor, eid: int, reason: str) -> dict:
+        with self.db.tx() as c:
+            r = c.execute("SELECT * FROM escalations WHERE id=?", (eid,)).fetchone()
+            if r is None:
+                raise LifecycleError("not_found", f"escalation {eid} not found")
+            if r["state"] == "cleared":
+                return dict(r)
+            seq = self.db.next_seq()
+            c.execute("UPDATE escalations SET state='cleared', cleared_at=?, cleared_by=?, clear_reason=?, seq=? WHERE id=?",
+                      (now(), actor.name, reason, seq, eid))
+            self.db.audit(actor, "escalation.clear", "escalation", eid, {"state": "open"}, {"state": "cleared"}, reason)
+            return dict(c.execute("SELECT * FROM escalations WHERE id=?", (eid,)).fetchone())
+
+    # ------------------------------------------------------------------ state machine
+    def _set_state(self, c, fid: int, frm: str, to: str, actor: Actor, reason: str, review_at: Optional[str] = None,
+                   applicability: Optional[str] = None) -> None:
+        if frm == to:
+            return
+        seq = self.db.next_seq()
+        sets, params = ["state=?", "state_reason=?", "updated_at=?", "seq=?"], [to, reason, now(), seq]
+        if review_at is not None or to not in NEEDS_REVIEW_DATE:
+            sets.append("review_at=?")
+            params.append(review_at)
+        if applicability is not None:
+            sets.append("applicability=?")
+            params.append(applicability)
+        c.execute(f"UPDATE findings SET {', '.join(sets)} WHERE id=?", (*params, fid))
+        self.db.audit(actor, "finding.state", "finding", fid, {"state": frm}, {"state": to}, reason,
+                      {"review_at": review_at} if review_at else None)
+
+    def _reopen(self, c, old, actor: Actor, reason: str, miss: bool) -> None:
+        seq = self.db.next_seq()
+        c.execute("UPDATE findings SET state='new', applicability=NULL, state_reason=?, reopen_count=reopen_count+1,"
+                  " miss=CASE WHEN ? THEN 1 ELSE miss END, updated_at=?, seq=? WHERE id=?",
+                  (reason, 1 if miss else 0, now(), seq, old["id"]))
+        self.db.audit(actor, "finding.reopen", "finding", old["id"],
+                      {"state": old["state"], "applicability": old["applicability"], "rationale": loads(old["rationale"])},
+                      {"state": "new", "miss": miss}, reason)
+
+    def get(self, fid: int):
+        r = self.db.one("SELECT * FROM findings WHERE id=?", (fid,))
+        if r is None:
+            raise LifecycleError("not_found", f"finding {fid} not found")
+        return r
+
+    def _review_date(self, state: str, review_at: Optional[str], host) -> str:
+        if review_at:
+            return review_at
+        eff = effective_for_host(self.policy, host)
+        days = int((eff.get("review_days") or {}).get(state, 30))
+        return (datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%d")
+
+    def transition(self, actor: Actor, fid: int, to: str, reason: str, review_at: Optional[str] = None,
+                   force: bool = False) -> dict:
+        if to not in STATES:
+            raise LifecycleError("invalid_state", f"unknown state '{to}'", {"allowed": STATES})
+        if not reason or not reason.strip():
+            raise LifecycleError("reason_required", "a reason is required for every state change")
+        f = self.get(fid)
+        if f["state"] == to:
+            return finding_dict(f)  # idempotent
+        allowed = TRANSITIONS[f["state"]]
+        if to not in allowed and not (force and "admin" in actor.scopes):
+            raise LifecycleError("invalid_transition", f"{f['state']} -> {to} is not allowed",
+                                 {"from": f["state"], "allowed": sorted(allowed),
+                                  "hint": "humans with admin scope may pass force=true (audited)"})
+        if to == "closed" and f["state"] == "triaged" and f["applicability"] != "not-applicable" and not force:
+            raise LifecycleError("invalid_transition", "only not-applicable or remediated findings can be closed",
+                                 {"applicability": f["applicability"]})
+        if to == "closed" and f["state"] == "accepted-risk" and actor.kind != "human" and not force:
+            raise LifecycleError("human_required", "closing an accepted risk is a human decision")
+        if to == "accepted-risk" and actor.kind == "ai" and not self._ai_may_accept(f):
+            raise LifecycleError("human_required", "policy does not allow the agent to accept risk for this priority",
+                                 {"priority": f["priority"]})
+        host = self.db.one("SELECT * FROM hosts WHERE id=?", (f["host_id"],))
+        ra = self._review_date(to, review_at, host) if to in NEEDS_REVIEW_DATE else None
+        with self.db.tx() as c:
+            self._set_state(c, fid, f["state"], to, actor, reason + (" [forced]" if force and to not in allowed else ""), ra)
+        return finding_dict(self.get(fid))
+
+    def _ai_may_accept(self, f) -> bool:
+        allowed = self.policy["defaults"].get("ai_may_accept_risk_priorities", ["below-threshold", "P4"])
+        return f["priority"] in allowed
+
+    def triage(self, actor: Actor, fid: int, applicability: str, rationale: dict, next_state: Optional[str] = None,
+               reason: Optional[str] = None) -> dict:
+        """Record first-pass triage with a structured rationale (R-TRI-2).
+
+        ``rationale`` = {"checks": [{"check": str, "result": str, "evidence": str}, ...], "conclusion": str}
+        A 'not-applicable' decision must list what was actually examined.
+        """
+        if applicability not in ("applicable", "not-applicable"):
+            raise LifecycleError("invalid_applicability", "applicability must be 'applicable' or 'not-applicable'")
+        checks = (rationale or {}).get("checks") or []
+        if not isinstance(checks, list) or not all(isinstance(x, dict) and x.get("check") and "result" in x for x in checks):
+            raise LifecycleError("invalid_rationale", "rationale.checks must be a list of {check, result, evidence}")
+        if applicability == "not-applicable" and not checks:
+            raise LifecycleError("rationale_required",
+                                 "a not-applicable verdict must show what was examined (rationale.checks is empty)")
+        if not (rationale or {}).get("conclusion"):
+            raise LifecycleError("rationale_required", "rationale.conclusion is required")
+        f = self.get(fid)
+        same = (f["applicability"] == applicability and loads(f["rationale"]) == rationale
+                and (next_state is None or f["state"] == next_state))
+        if same:
+            return finding_dict(f)
+        with self.db.tx() as c:
+            seq = self.db.next_seq()
+            c.execute("UPDATE findings SET applicability=?, rationale=?, updated_at=?, seq=? WHERE id=?",
+                      (applicability, dumps(rationale), now(), seq, fid))
+            self.db.audit(actor, "finding.triage", "finding", fid,
+                          {"applicability": f["applicability"], "rationale": loads(f["rationale"])},
+                          {"applicability": applicability, "rationale": rationale}, reason or rationale.get("conclusion"))
+            target = next_state or ("triaged" if f["state"] in ("new", "deferred") else f["state"])
+            if target != f["state"]:
+                if target not in TRANSITIONS[f["state"]]:
+                    raise LifecycleError("invalid_transition", f"{f['state']} -> {target} is not allowed")
+                host = self.db.one("SELECT * FROM hosts WHERE id=?", (f["host_id"],))
+                ra = self._review_date(target, None, host) if target in NEEDS_REVIEW_DATE else None
+                self._set_state(c, fid, f["state"], target, actor, reason or rationale["conclusion"], ra)
+        return finding_dict(self.get(fid))
+
+    def reopen(self, actor: Actor, fid: int, reason: str, miss: bool = False) -> dict:
+        if not reason:
+            raise LifecycleError("reason_required", "a reason is required to reopen")
+        f = self.get(fid)
+        if f["state"] == "new" and (not miss or f["miss"]):
+            return finding_dict(f)
+        with self.db.tx() as c:
+            self._reopen(c, f, actor, reason, miss)
+        return finding_dict(self.get(fid))
+
+    # ------------------------------------------------------------------ mitigations
+    def add_mitigation(self, actor: Actor, title: str, kind: str, rationale: str, scope: dict, effect: str,
+                       severity_cap: Optional[str] = None, review_at: Optional[str] = None) -> dict:
+        if effect not in ("not-exploitable", "reduced"):
+            raise LifecycleError("invalid_effect", "effect must be 'not-exploitable' or 'reduced'")
+        if effect == "reduced" and severity_cap not in ("low", "medium", "high"):
+            raise LifecycleError("invalid_effect", "effect 'reduced' needs severity_cap low|medium|high")
+        if not rationale:
+            raise LifecycleError("rationale_required", "a mitigation must carry its rationale")
+        if not scope or not (scope.get("vulns") or scope.get("components")):
+            raise LifecycleError("invalid_scope", "scope must name vulns (list or '*') and/or components")
+        if scope.get("vulns") == "*" and not (scope.get("hosts") or scope.get("labels") or scope.get("components")):
+            raise LifecycleError("invalid_scope", "a wildcard mitigation must be limited to hosts, labels or components")
+        with self.db.tx() as c:
+            seq = self.db.next_seq()
+            cur = c.execute("INSERT INTO mitigations(title, kind, rationale, scope, effect, severity_cap, review_at,"
+                            " created_by, created_at, seq) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            (title, kind, rationale, dumps(scope), effect, severity_cap, review_at, actor.name, now(), seq))
+            mid = cur.lastrowid
+            self.db.audit(actor, "mitigation.create", "mitigation", mid, None,
+                          {"title": title, "scope": scope, "effect": effect, "severity_cap": severity_cap}, rationale)
+        self._mitigations = None
+        self.reapply_mitigations(actor)
+        return dict(self.db.one("SELECT * FROM mitigations WHERE id=?", (mid,)))
+
+    def retire_mitigation(self, actor: Actor, mid: int, reason: str) -> dict:
+        with self.db.tx() as c:
+            r = c.execute("SELECT * FROM mitigations WHERE id=?", (mid,)).fetchone()
+            if r is None:
+                raise LifecycleError("not_found", f"mitigation {mid} not found")
+            if r["active"]:
+                seq = self.db.next_seq()
+                c.execute("UPDATE mitigations SET active=0, retired_at=?, retired_reason=?, seq=? WHERE id=?",
+                          (now(), reason, seq, mid))
+                self.db.audit(actor, "mitigation.retire", "mitigation", mid, {"active": True}, {"active": False}, reason)
+        self._mitigations = None
+        self.reapply_mitigations(actor)
+        return dict(self.db.one("SELECT * FROM mitigations WHERE id=?", (mid,)))
+
+    def reapply_mitigations(self, actor: Actor = SYSTEM) -> int:
+        """Recompute effective severity / priority / mitigation state of open findings."""
+        from .correlate.engine import Evaluation
+        n = 0
+        rows = self.db.q("SELECT f.*, c.id AS cid FROM findings f LEFT JOIN components c ON c.host_id=f.host_id"
+                         " AND c.key=f.component_key WHERE f.state IN (%s)" % ",".join("?" * len(OPEN_STATES)), OPEN_STATES)
+        for f in rows:
+            if f["cid"] is None:
+                continue
+            host = self.db.one("SELECT * FROM hosts WHERE id=?", (f["host_id"],))
+            comp = self.db.one("SELECT * FROM components WHERE id=?", (f["cid"],))
+            expl = loads(f["explanation"], {})
+            notes = [n for n in expl.get("notes", []) if "distro_negligible_cap" not in n]
+            ev = Evaluation(f["vuln_id"], f["verdict"], f["strategy"], expl.get("confidence", "high"), expl.get("rule", ""),
+                            expl.get("checks", []), expl.get("evidence", []), notes, f["fix_version"],
+                            loads(f["remediation"]), expl.get("basis_verdict"), expl.get("distro_rating"))
+            if self.apply_evaluation(host, comp, ev, actor):
+                n += 1
+        return n

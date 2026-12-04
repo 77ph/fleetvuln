@@ -1,0 +1,19 @@
+# /etc/systemd/system/fleetvuln.service -- API + UI (loopback; put a TLS reverse proxy in front)
+[Unit]
+Description=fleetvuln API
+After=network-online.target
+
+[Service]
+User=fleetvuln
+Environment=FLEETVULN_HOME=/var/lib/fleetvuln
+ExecStart=/usr/bin/python3 -m fleetvuln serve
+WorkingDirectory=/opt/fleetvuln
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/fleetvuln
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

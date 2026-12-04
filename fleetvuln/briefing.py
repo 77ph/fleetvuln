@@ -1,0 +1,197 @@
+"""The per-cycle briefing (R-API-7) and coverage gaps (R-TRI-6, R-UI-3).
+
+The briefing is compact and action-oriented: findings that need a decision
+are grouped into *remediation units* ("upgrade openssh to X on hosts A, B
+fixes CVE-1, CVE-2"), so an agent spends tokens on judgment, not on
+reassembling context.  Everything listed links back to queryable ids.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Optional
+
+from . import config as cfgmod
+from .cvss import sev_rank
+from .db import Database, loads, now, parse_ts
+from .findings import OPEN_STATES
+from .inventory import KNOWN, host_is_stale
+from .policy import load_policy
+from .versions import compare
+
+PRIO_ORDER = {"P1": 0, "P2": 1, "P3": 2, "P4": 3, "below-threshold": 9}
+
+
+def coverage(db: Database) -> dict:
+    pol = load_policy(db)
+    stale_days = int(pol["defaults"].get("stale_inventory_days", 7))
+    from .correlate.engine import Correlator
+    corr = Correlator(db, pol)
+    out: dict = {"stale_inventory": [], "never_inventoried": [], "collect_errors": [], "no_distro_feed": [],
+                 "eol_hosts": [], "unidentified_components": [], "versionless_components": [],
+                 "unknown_findings": 0, "unchecked_packages_on_uncovered_hosts": {}, "collector_warnings": {},
+                 "reboot_pending": [], "duplicate_machine_ids": [], "awaiting_distro_feed": [], "feeds_never_synced": []}
+    feeds_cfg = cfgmod.get(db, "feeds")
+    for name in ("nvd", "kev"):
+        if (feeds_cfg.get(name) or {}).get("enabled", True):
+            st = db.one("SELECT last_success, status FROM feed_state WHERE source=?", (name,))
+            if st is None or not st["last_success"]:
+                out["feeds_never_synced"].append({"feed": name, "status": st["status"] if st else "never run",
+                                                  "impact": "source builds / EOL fallback / KEV priority incomplete"
+                                                  if name == "nvd" else "known-exploited prioritisation unavailable"})
+    for h in db.q("SELECT * FROM hosts ORDER BY id"):
+        if not h["last_inventory_at"]:
+            out["never_inventoried"].append(h["id"])
+            continue
+        if host_is_stale(h, stale_days):
+            out["stale_inventory"].append({"host": h["id"], "last_inventory_at": h["last_inventory_at"]})
+        if h["last_collect_error"]:
+            out["collect_errors"].append({"host": h["id"], "error": h["last_collect_error"]})
+        if h["eol"]:
+            d = loads(h["distro_ecosystems"], {}) or {}
+            out["eol_hosts"].append({"host": h["id"], "os": h["os_pretty"] or f"{h['os_id']} {h['os_version']}",
+                                     "eol_date": d.get("eol_date")})
+        facts = loads(h["facts"], {}) or {}
+        if facts.get("reboot_pending"):
+            out["reboot_pending"].append({"host": h["id"], "running": h["kernel_release"], "installed": facts["reboot_pending"]})
+        if facts.get("collector_warnings"):
+            out["collector_warnings"][h["id"]] = facts["collector_warnings"][:20]
+        if h["kind"] in ("host", "image") and h["os_id"]:
+            ctx = corr.host_context(h)
+            if ctx.awaiting:
+                out["awaiting_distro_feed"].append({"host": h["id"], "families": ctx.awaiting,
+                                                    "hint": "sync the osv feed; packages are not checked until then"})
+            elif not ctx.ecosystems:
+                out["no_distro_feed"].append({"host": h["id"], "os": f"{h['os_id']} {h['os_version']}",
+                                              "patterns": (loads(h["distro_ecosystems"], {}) or {}).get("patterns", [])})
+                n_pk = db.one("SELECT COUNT(*) FROM components WHERE host_id=? AND class='package'", (h["id"],))[0]
+                checkable = 0
+                for c in db.q("SELECT * FROM components WHERE host_id=? AND class='package'", (h["id"],)):
+                    if corr.has_upstream_identity(c) and c["upstream"] in KNOWN:
+                        checkable += 1
+                out["unchecked_packages_on_uncovered_hosts"][h["id"]] = {"packages": n_pk, "upstream_checkable": checkable}
+    for c in db.q("SELECT host_id, key, name, version, path, cpe, upstream, detection FROM components"
+                  " WHERE class IN ('source-build','firmware') ORDER BY host_id, key"):
+        ident_known = bool(c["cpe"]) or c["upstream"] in KNOWN
+        if not ident_known:
+            out["unidentified_components"].append({"host": c["host_id"], "component": c["key"], "name": c["name"],
+                                                   "hint": "declare a cpe (vendor:product) or add an alias"})
+        if not c["version"]:
+            out["versionless_components"].append({"host": c["host_id"], "component": c["key"], "detection": c["detection"]})
+    out["unknown_findings"] = db.one("SELECT COUNT(*) FROM findings WHERE verdict='unknown' AND state IN (%s)"
+                                     % ",".join("?" * len(OPEN_STATES)), OPEN_STATES)[0]
+    for r in db.q("SELECT machine_id, GROUP_CONCAT(id) AS ids, COUNT(*) AS n FROM hosts WHERE machine_id IS NOT NULL"
+                  " AND machine_id<>'' GROUP BY machine_id HAVING n>1"):
+        out["duplicate_machine_ids"].append({"machine_id": r["machine_id"], "hosts": r["ids"].split(",")})
+    return out
+
+
+def feed_health(db: Database) -> list[dict]:
+    out = []
+    for r in db.q("SELECT * FROM feed_state ORDER BY source"):
+        last = parse_ts(r["last_success"])
+        age_h = round((datetime.now(timezone.utc) - last).total_seconds() / 3600, 1) if last else None
+        out.append({"source": r["source"], "status": r["status"], "last_success": r["last_success"],
+                    "age_hours": age_h, "error": r["error"], "stale": age_h is None or age_h > 48})
+    return out
+
+
+def _unit_key(f) -> tuple:
+    rem = loads(f["remediation"], {}) or {}
+    comp = (loads(f["explanation"], {}) or {}).get("component", {})
+    return (rem.get("action") or "investigate", rem.get("package") or rem.get("component") or comp.get("name"),
+            f["verdict"] if f["verdict"] == "unknown" else "",
+            f["component_key"].split(":")[1] if f["component_key"].startswith("package:") else "")  # deb/rpm/apk
+
+
+def remediation_units(rows: list, limit: int = 40) -> list[dict]:
+    units: dict[tuple, dict] = {}
+    for f in rows:
+        k = _unit_key(f)
+        u = units.get(k)
+        comp = (loads(f["explanation"], {}) or {}).get("component", {})
+        if u is None:
+            rem = loads(f["remediation"], {}) or {}
+            u = units[k] = {"action": k[0], "target": k[1], "to": None, "pkg_type": k[3] or None, "note": rem.get("note"),
+                            "via": rem.get("via"), "priority": f["priority"], "kev": False, "max_severity": "unknown",
+                            "verdicts": set(), "hosts": set(), "vulns": set(), "finding_ids": [],
+                            "component_class": comp.get("class"), "paths": set()}
+        to = (loads(f["remediation"], {}) or {}).get("to")
+        if to and (u["to"] is None or compare("generic", to, u["to"])[0] > 0):
+            u["to"] = to  # one action per package: upgrade to the highest required fixed version
+        u["hosts"].add(f["host_id"])
+        u["vulns"].add(f["vuln_id"])
+        u["finding_ids"].append(f["id"])
+        u["verdicts"].add(f["verdict"])
+        if comp.get("path"):
+            u["paths"].add(comp["path"])
+        if PRIO_ORDER.get(f["priority"], 9) < PRIO_ORDER.get(u["priority"], 9):
+            u["priority"] = f["priority"]
+        if sev_rank(f["severity"]) > sev_rank(u["max_severity"]):
+            u["max_severity"] = f["severity"]
+        if f["kev"]:
+            u["kev"] = True
+    out = []
+    for u in units.values():
+        out.append({**u, "hosts": sorted(u["hosts"]), "vulns": sorted(u["vulns"])[:25], "vuln_count": len(u["vulns"]),
+                    "verdicts": sorted(u["verdicts"]), "paths": sorted(u["paths"])[:10],
+                    "finding_ids": u["finding_ids"][:200], "finding_count": len(u["finding_ids"])})
+    out.sort(key=lambda u: (PRIO_ORDER.get(u["priority"], 9), not u["kev"], -sev_rank(u["max_severity"]), -u["vuln_count"]))
+    return out[:limit]
+
+
+def build(db: Database, since: Optional[int] = None, limit: int = 40) -> dict:
+    until = db.current_seq()
+    if since is None:
+        r = db.one("SELECT to_seq FROM cycles WHERE status='ok' AND to_seq IS NOT NULL ORDER BY id DESC LIMIT 1 OFFSET 1")
+        since = r["to_seq"] if r else 0
+    open_ph = ",".join("?" * len(OPEN_STATES))
+    base = ("SELECT f.*, v.kev, v.summary FROM findings f LEFT JOIN vulns v ON v.id=f.vuln_id ")
+    needs = db.q(base + "WHERE f.state='new' AND f.priority<>'below-threshold' ORDER BY f.id")
+    counts = {}
+    for r in db.q(f"SELECT priority, verdict, COUNT(*) n FROM findings WHERE state IN ({open_ph}) GROUP BY priority, verdict",
+                  OPEN_STATES):
+        counts.setdefault(r["priority"] or "-", {})[r["verdict"]] = r["n"]
+    states = {r["state"]: r["n"] for r in db.q("SELECT state, COUNT(*) n FROM findings GROUP BY state")}
+    new_since = db.one("SELECT COUNT(*) FROM findings WHERE created_seq>?", (since,))[0]
+    changes = []
+    for a in db.q("SELECT * FROM audit WHERE cseq>? AND actor_kind='system' AND object_type='finding'"
+                  " AND action IN ('finding.reopen','finding.verdict','finding.state') ORDER BY seq DESC LIMIT 60", (since,)):
+        changes.append({"finding_id": int(a["object_id"]), "action": a["action"], "from": loads(a["before"]),
+                        "to": loads(a["after"]), "reason": a["reason"], "ts": a["ts"]})
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    review_due = [{"finding_id": r["id"], "state": r["state"], "review_at": r["review_at"], "vuln": r["vuln_id"],
+                   "host": r["host_id"], "reason": r["state_reason"]}
+                  for r in db.q("SELECT * FROM findings WHERE state IN ('deferred','accepted-risk') AND review_at<=?"
+                                " ORDER BY review_at LIMIT 50", (today,))]
+    mit_due = [{"mitigation_id": r["id"], "title": r["title"], "review_at": r["review_at"]}
+               for r in db.q("SELECT * FROM mitigations WHERE active=1 AND review_at IS NOT NULL AND review_at<=?", (today,))]
+    esc = [dict(r) for r in db.q("SELECT * FROM escalations WHERE state='open' ORDER BY id DESC LIMIT 50")]
+    misses = db.one("SELECT COUNT(*) FROM findings WHERE miss=1")[0]
+    cov = coverage(db)
+    cov_summary = {k: (len(v) if isinstance(v, (list, dict)) else v) for k, v in cov.items()}
+    last_cycle = db.one("SELECT * FROM cycles ORDER BY id DESC LIMIT 1")
+    hints = []
+    if needs:
+        hints.append("triage needs_decision units: POST /api/v1/findings/{id}/triage with rationale.checks")
+    if review_due:
+        hints.append("review_due findings passed their review date: re-triage or extend with a reason")
+    if cov_summary["stale_inventory"] or cov_summary["never_inventoried"] or cov_summary["collect_errors"]:
+        hints.append("coverage gaps: refresh inventory (fleetvuln collect / push collector) before trusting 'clear'")
+    drift = cfgmod.policy_drift(db)
+    return {
+        "generated_at": now(),
+        "cursor": {"since": since, "until": until, "next": until},
+        "last_cycle": dict(last_cycle) if last_cycle else None,
+        "summary": {"open_by_priority": counts, "by_state": states, "new_findings_since_cursor": new_since,
+                    "needs_decision": len(needs), "open_escalations": len(esc), "review_due": len(review_due),
+                    "misses_recorded": misses, "hosts": db.one("SELECT COUNT(*) FROM hosts")[0]},
+        "needs_decision": remediation_units(needs, limit),
+        "state_changes": changes,
+        "review_due": review_due,
+        "mitigations_review_due": mit_due,
+        "escalations": esc,
+        "coverage_gaps": cov_summary,
+        "feed_health": feed_health(db),
+        "policy_drift": drift,
+        "hints": hints,
+    }

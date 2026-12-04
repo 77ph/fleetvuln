@@ -1,0 +1,9 @@
+# fleetvuln server (no systemd): one cycle every 6 hours; overlapping runs are skipped safely
+FLEETVULN_HOME=/var/lib/fleetvuln
+17 */6 * * *  fleetvuln  cd /opt/fleetvuln && python3 -m fleetvuln -q cycle --collect >> /var/log/fleetvuln-cycle.log 2>&1
+
+# legacy host in push mode (only sh + curl; inventory-only token in a root-readable file)
+# 41 3 * * *  root  sh /usr/local/lib/fleetvuln/collect.sh | curl -sf -H "Authorization: Bearer $(cat /etc/fleetvuln/token)" --data-binary @- https://fleetvuln.example.internal/api/v1/inventory >/dev/null
+
+# AI agent: run the cycle and fetch the briefing through the API
+# 23 */6 * * *  agent  curl -sf -X POST -H "Authorization: Bearer $AGENT_TOKEN" -d '{"wait":true}' http://127.0.0.1:8470/api/v1/cycles > /dev/null && curl -sf -H "Authorization: Bearer $AGENT_TOKEN" http://127.0.0.1:8470/api/v1/briefing > /var/lib/agent/briefing.json

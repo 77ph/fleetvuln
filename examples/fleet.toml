@@ -1,0 +1,132 @@
+# fleetvuln -- example fleet configuration (config-as-data).
+#
+# Keep this file under version control. Apply with:
+#     fleetvuln config apply fleet.toml
+# Changes made later through the API/UI can be pulled back with:
+#     fleetvuln config export > fleet.json
+# All names, addresses and hosts below are fictitious examples.
+
+[server]
+listen = "127.0.0.1:8470"     # put a TLS reverse proxy in front, or set tls_cert/tls_key
+ui = true
+
+# ---------------------------------------------------------------- advisory feeds (all free, no keys)
+[feeds.osv]
+enabled = true
+ecosystems = ["auto"]          # derived from inventory: Debian, Ubuntu, Alpine, Rocky Linux, AlmaLinux, Red Hat, ...
+# base_url = "file:///srv/mirror/osv"   # air-gapped: local mirror of the OSV bulk export
+
+[feeds.nvd]
+enabled = true                 # optional key via env FLEETVULN_NVD_API_KEY (only raises the rate limit)
+
+[feeds.kev]
+enabled = true
+
+[feeds.epss]
+enabled = false                # exploit prediction scores; enrichment only
+
+[feeds.local]
+enabled = true
+paths = ["/etc/fleetvuln/advisories"]   # your own OSV-format advisories (appliances, vendor bulletins)
+
+# ---------------------------------------------------------------- collection
+[collect]
+ssh_options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
+parallel = 4
+timeout = 600
+
+# ---------------------------------------------------------------- the fleet
+# Identity is the host id. Addresses/hostnames are aliases, not identity.
+[[hosts]]
+id = "web-01"
+labels = { role = "web", exposure = "internet", env = "prod" }
+groups = ["dmz"]
+reachability = { method = "ssh", target = "fleetvuln@web-01.example.internal" }
+
+[[hosts]]
+id = "billing-legacy"                 # CentOS 6, hand-built OpenSSL and PHP in /opt
+labels = { role = "billing", exposure = "internal", env = "prod", owner = "finance-it" }
+groups = ["legacy"]
+reachability = { method = "ssh", target = "audit@10.20.0.17", jump = "bastion.example.internal", sudo = true }
+
+[[hosts]]
+id = "pbx-01"                         # SSH-only appliance-like box
+labels = { role = "voip", exposure = "internet" }
+reachability = { method = "ssh", target = "root@pbx-01.example.internal", port = 2222 }
+
+[[hosts]]
+id = "edge-fw"
+kind = "appliance"                    # no shell: inventory comes from [[components]] below
+labels = { role = "firewall", exposure = "internet" }
+reachability = { method = "manifest" }
+
+[[hosts]]
+id = "img-api"
+kind = "image"
+labels = { role = "api", env = "prod" }
+reachability = { method = "docker", image = "registry.example.internal/api:2026.11" }
+
+[[hosts]]
+id = "lab-alpine"
+labels = { env = "lab" }
+reachability = { method = "push" }    # host runs collect.sh | curl with an 'inventory' token
+
+# ---------------------------------------------------------------- declared components
+# Things no collector can see: appliance firmware, vendored libraries, known custom builds.
+[[components]]
+host = "edge-fw"
+class = "firmware"
+name = "fortios"
+version = "7.0.12"
+cpe = "fortinet:fortios"
+
+[[components]]
+host = "billing-legacy"
+class = "source-build"
+name = "libxml2"
+version = "2.9.4"
+path = "/opt/billing/vendor/libxml2"
+cpe = "xmlsoft:libxml2"
+detection = "vendored in application tree (build manifest)"
+
+# Extra upstream identities (extends fleetvuln/data/known_components.json)
+[aliases.fortios]
+cpe = ["fortinet:fortios"]
+names = ["fortios"]
+cna = ["fortios"]
+
+# ---------------------------------------------------------------- policy (owned by the human)
+[policy.defaults]
+min_severity = "medium"
+stale_inventory_days = 7
+ai_may_accept_risk_priorities = ["below-threshold", "P4"]
+watch = { components = ["openssl", "openssh", "sudo", "glibc"], vulns = [] }
+
+[policy.groups.internet-facing]
+match = { labels = { exposure = "internet" } }
+overrides = { min_severity = "low" }
+
+[policy.groups.lab]
+match = { labels = { env = "lab" } }
+overrides = { min_severity = "high", escalate = [] }
+
+[policy.hosts.billing-legacy]
+# EOL host: everything relevant is surfaced, nothing is escalated automatically except KEV
+min_severity = "medium"
+escalate = [ { name = "known-exploited", if = { kev = true, verdict = ["affected", "possibly-affected"] } } ]
+
+# ---------------------------------------------------------------- notifications (optional, escalation only)
+[notify.ops-webhook]
+type = "webhook"
+url = "https://chat.example.internal/hooks/fleetvuln"
+authorization = "Bearer s3cr3t"            # better: "env:FLEETVULN_WEBHOOK_AUTH" or "file:/etc/fleetvuln/webhook.secret"
+events = ["escalation"]
+enabled = false
+
+[notify.mail]
+type = "email"
+smtp_host = "smtp.example.internal"
+from = "fleetvuln@example.internal"
+to = ["secops@example.internal"]
+events = ["escalation"]
+enabled = false
