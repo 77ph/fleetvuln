@@ -12,6 +12,7 @@ import sys
 from typing import Any
 
 from . import __version__
+from .query import DIMENSIONS, FILTERS, QueryError, finding_stats, finding_where
 
 
 def _home(args) -> str:
@@ -177,11 +178,11 @@ def cmd_correlate(args):
 
 
 def cmd_briefing(args):
-    from .briefing import build
+    from .briefing import build, compact
     db = _db(args)
     b = build(db, since=args.since, limit=args.limit)
     if args.json:
-        return _out(args, b)
+        return _out(args, compact(b) if args.compact else b)
     s = b["summary"]
     lines = [f"fleetvuln briefing (cursor {b['cursor']['since']} -> {b['cursor']['until']})",
              f"hosts: {s['hosts']}  decisions needed: {s['needs_decision']} ({s.get('needs_decision_findings', 0)} findings)  open escalations: {s['open_escalations']}"
@@ -209,24 +210,80 @@ def cmd_explain(args):
     _out(args, h_explain(app, req)[1])
 
 
+FINDING_COLUMNS = {"id": "f.id", "priority": "f.priority", "verdict": "f.verdict", "state": "f.state",
+                   "host_id": "f.host_id", "vuln_id": "f.vuln_id", "component_key": "f.component_key",
+                   "fix_version": "f.fix_version", "strategy": "f.strategy", "severity": "f.severity",
+                   "effective_severity": "f.effective_severity", "applicability": "f.applicability",
+                   "class": DIMENSIONS["class"], "weak_evidence": DIMENSIONS["weak_evidence"],
+                   "via": DIMENSIONS["via"], "action": DIMENSIONS["action"], "kev": DIMENSIONS["kev"],
+                   "summary": "v.summary", "seq": "f.seq"}
+DEFAULT_COLUMNS = ("id", "priority", "verdict", "state", "host_id", "vuln_id", "component_key", "fix_version")
+
+
+def _finding_filter_args(s) -> None:
+    for k in FILTERS:
+        s.add_argument(f"--{k.replace('_', '-')}", dest=f"f_{k}", metavar="V[,V]")
+    s.add_argument("--open", action="store_true", help="open states only")
+    s.add_argument("--closed", action="store_true", help="closed states only")
+    s.add_argument("--kev", action="store_true", help="only advisories in CISA KEV")
+    s.add_argument("--miss", action="store_true")
+    s.add_argument("--component", help="substring of the component key")
+    s.add_argument("--summary", help="substring of the advisory summary")
+    s.add_argument("--label", action="append", default=[], help="key:value (repeatable)")
+
+
+def _finding_where(args) -> tuple[list, list]:
+    def get_list(name):
+        if name == "label":
+            return args.label
+        v = getattr(args, f"f_{name}", None)
+        return [x for x in v.split(",") if x] if v else []
+
+    def get_bool(name):
+        if name == "open":
+            return True if args.open else (False if args.closed else None)
+        return True if getattr(args, name, False) else None
+    try:
+        return finding_where(get_list, get_bool, lambda name: getattr(args, name, None))
+    except QueryError as e:
+        raise SystemExit(f"fleetvuln: {e}")
+
+
 def cmd_findings(args):
-    from .findings import OPEN_STATES
     db = _db(args)
-    where, params = [], []
-    if args.open:
-        where.append(f"state IN ({','.join('?' * len(OPEN_STATES))})"); params += list(OPEN_STATES)
-    for k in ("host", "vuln", "state", "priority", "verdict"):
-        v = getattr(args, k)
-        if v:
-            col = {"host": "host_id", "vuln": "vuln_id"}.get(k, k)
-            where.append(f"{col}=?"); params.append(v)
-    rows = db.q("SELECT id, priority, verdict, state, host_id, component_key, vuln_id, fix_version FROM findings"
-                + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id LIMIT ?", params + [args.limit])
+    cols = [c for c in (args.fields or "").split(",") if c] or list(DEFAULT_COLUMNS)
+    bad = [c for c in cols if c not in FINDING_COLUMNS]
+    if bad:
+        raise SystemExit(f"fleetvuln: unknown field {bad[0]!r}; one of: {', '.join(FINDING_COLUMNS)}")
+    where, params = _finding_where(args)
+    sel = ", ".join(f"{FINDING_COLUMNS[c]} AS \"{c}\"" for c in cols)
+    rows = db.q(f"SELECT {sel} FROM findings f LEFT JOIN vulns v ON v.id=f.vuln_id LEFT JOIN hosts h ON h.id=f.host_id"
+                + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY f.id LIMIT ?", params + [args.limit])
     if args.json:
         return _out(args, [dict(r) for r in rows])
+    if not args.fields:
+        for r in rows:
+            print(f"#{r['id']:<6} {r['priority'] or '':<15} {r['verdict']:<18} {r['state']:<14} {r['host_id']:<20} "
+                  f"{r['vuln_id']:<18} {r['component_key']}  fix={r['fix_version'] or '-'}")
+        return
     for r in rows:
-        print(f"#{r['id']:<6} {r['priority'] or '':<15} {r['verdict']:<18} {r['state']:<14} {r['host_id']:<20} "
-              f"{r['vuln_id']:<18} {r['component_key']}  fix={r['fix_version'] or '-'}")
+        print("\t".join("" if r[c] is None else str(r[c]) for c in cols))
+
+
+def cmd_stats(args):
+    db = _db(args)
+    where, params = _finding_where(args)
+    try:
+        res = finding_stats(db, [d for d in args.by.split(",") if d], where, params, top=args.top)
+    except QueryError as e:
+        raise SystemExit(f"fleetvuln: {e}")
+    if args.json:
+        return _out(args, res)
+    print(f"{res['total']} finding(s) matched; by {', '.join(res['by'])}")
+    for g in res["groups"]:
+        print(f"{g['count']:>8}  " + "  ".join(f"{d}={g[d]}" for d in res["by"]))
+    if res["truncated"]:
+        print(f"... more groups (use --top)")
 
 
 def cmd_token(args):
@@ -331,6 +388,7 @@ def main(argv=None):
     s = sub.add_parser("briefing", help="show the briefing")
     s.add_argument("--since", type=int)
     s.add_argument("--limit", type=int, default=40)
+    s.add_argument("--compact", action="store_true", help="with --json: counts and one line per decision unit")
     s.set_defaults(fn=cmd_briefing)
 
     s = sub.add_parser("explain", help="why is/isn't HOST affected by VULN")
@@ -338,12 +396,17 @@ def main(argv=None):
     s.add_argument("vuln")
     s.set_defaults(fn=cmd_explain)
 
-    s = sub.add_parser("findings", help="list findings")
-    s.add_argument("--open", action="store_true")
-    for k in ("host", "vuln", "state", "priority", "verdict"):
-        s.add_argument(f"--{k}")
+    s = sub.add_parser("findings", help="list findings (filters: comma list = any of)")
+    _finding_filter_args(s)
+    s.add_argument("--fields", help="comma list of columns to output, e.g. id,host_id,vuln_id,class,weak_evidence")
     s.add_argument("--limit", type=int, default=200)
     s.set_defaults(fn=cmd_findings)
+
+    s = sub.add_parser("stats", help="grouped finding counts, e.g. stats --by class,verdict --open")
+    s.add_argument("--by", required=True, help="comma list of up to 4 of: " + ", ".join(DIMENSIONS))
+    s.add_argument("--top", type=int, default=50, help="max groups (default 50)")
+    _finding_filter_args(s)
+    s.set_defaults(fn=cmd_stats)
 
     s = sub.add_parser("token", help="API tokens")
     ts = s.add_subparsers(dest="token_cmd", required=True)
@@ -376,8 +439,20 @@ def main(argv=None):
     s.add_argument("file")
     s.set_defaults(fn=cmd_import)
 
+    _global_flags_everywhere(sub)
     args = p.parse_args(argv)
     args.fn(args)
+
+
+def _global_flags_everywhere(sub) -> None:
+    """Accept --json / -q after the subcommand too (`fleetvuln findings --json`), as agents and people expect.
+    SUPPRESS keeps a value given before the subcommand from being reset by the subparser's default."""
+    for sp in set(sub.choices.values()):
+        sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="machine-readable output")
+        sp.add_argument("-q", "--quiet", action="store_true", default=argparse.SUPPRESS)
+        for a in sp._actions:
+            if isinstance(a, argparse._SubParsersAction):
+                _global_flags_everywhere(a)
 
 
 if __name__ == "__main__":

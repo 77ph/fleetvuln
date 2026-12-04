@@ -181,6 +181,68 @@ class APITest(unittest.TestCase):
                             headers={"Cookie": cookie, "Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(r.status, 403)
 
+    def test_6_compact_output_and_stats(self):
+        # data comes from test_1 (inventory pushed, cycle run)
+        st, all_ = self.call("GET", "/api/v1/findings?limit=1000&full=false", token=self.ro)
+        self.assertEqual(st, 200)
+        n = len(all_["items"])
+        self.assertGreater(n, 0)
+        # grouped counts add up to the total and match a manual count
+        st, s = self.call("GET", "/api/v1/findings/stats?by=class,verdict", token=self.ro)
+        self.assertEqual(st, 200, s)
+        self.assertEqual(s["total"], n)
+        self.assertEqual(sum(g["count"] for g in s["groups"]), n)
+        manual = {}
+        for f in all_["items"]:
+            k = (f["component_key"].split(":", 1)[0], f["verdict"])
+            manual[k] = manual.get(k, 0) + 1
+        self.assertEqual({(g["class"], g["verdict"]): g["count"] for g in s["groups"]}, manual)
+        # filters are shared with /findings
+        st, s2 = self.call("GET", "/api/v1/findings/stats?by=host&vuln=CVE-2099-0002", token=self.ro)
+        st, f2 = self.call("GET", "/api/v1/findings?vuln=CVE-2099-0002&full=false", token=self.ro)
+        self.assertEqual(s2["total"], len(f2["items"]))
+        # dimensions come from an allow-list; the label key is validated
+        for q in ("by=nope", "by=", "by=verdict&label=a')||1:x", "by=a,b,c,d,e"):
+            st, e = self.call("GET", "/api/v1/findings/stats?" + q, token=self.ro)
+            self.assertEqual(st, 400, q)
+        st, _ = self.call("GET", "/api/v1/findings/stats?by=verdict", token=self.push)
+        self.assertEqual(st, 403)
+        # top truncates and says so
+        st, s3 = self.call("GET", "/api/v1/findings/stats?by=vuln&top=1", token=self.ro)
+        self.assertEqual(len(s3["groups"]), 1)
+        self.assertEqual(s3["truncated"], s["total"] > s3["groups"][0]["count"])
+        # fields: compact list items
+        st, f3 = self.call("GET", "/api/v1/findings?fields=id,vuln_id&limit=3", token=self.ro)
+        self.assertTrue(all(set(i) == {"id", "vuln_id"} for i in f3["items"]))
+        # compact briefing: same summary, much smaller
+        st, full = self.call("GET", "/api/v1/briefing?since=0", token=self.ro)
+        st, comp = self.call("GET", "/api/v1/briefing?since=0&compact=true", token=self.ro)
+        self.assertEqual(comp["summary"], full["summary"])
+        self.assertEqual(len(comp["needs_decision"]), len(full["needs_decision"]))
+        self.assertNotIn("finding_ids", comp["needs_decision"][0])
+        self.assertLess(len(json.dumps(comp)), len(json.dumps(full)))
+
+    def test_7_cli_compact_and_stats(self):
+        import contextlib
+        import io
+        from fleetvuln import cli
+
+        def run(*argv):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cli.main(["--home", self.tmp, *argv])
+            return buf.getvalue()
+        api = self.call("GET", "/api/v1/findings/stats?by=class&open=true", token=self.ro)[1]
+        out = json.loads(run("stats", "--by", "class", "--open", "--json"))  # --json after the subcommand
+        self.assertEqual(out, api)
+        self.assertEqual(json.loads(run("--json", "stats", "--by", "class", "--open")), api)
+        rows = json.loads(run("findings", "--json", "--fields", "id,class,weak_evidence,via", "--limit", "5"))
+        self.assertTrue(rows and all(set(r) == {"id", "class", "weak_evidence", "via"} for r in rows))
+        b = json.loads(run("briefing", "--json", "--compact", "--since", "0"))
+        self.assertTrue(b["compact"])
+        with self.assertRaises(SystemExit):
+            run("findings", "--fields", "id;DROP")
+
     def test_5_export_roundtrip(self):
         st, doc = self.call("GET", "/api/v1/export", token=self.ro)
         self.assertEqual(doc["format"], "fleetvuln-export/1")
