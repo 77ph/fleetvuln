@@ -114,3 +114,12 @@ with the owning package:
 
 All of these appear under `coverage.package_binary_drift` in the briefing, with a hint that distribution
 updates will not fix them.
+
+## Unbounded CPE matches
+
+Some NVD records list a product without any version constraint (`cpe:...:php:php:*`). For a current
+source build such a match carries almost no information, and old records of this kind accumulate as
+`possibly-affected` noise. Findings whose *only* evidence is an unbounded CPE on a vulnerability older than
+`policy.defaults.unbounded_match_min_age_years` (default 5) keep their verdict but have their effective
+severity capped at `unbounded_match_cap` (default `low`), which puts them below threshold. They remain
+queryable (`weak_evidence: unbounded` in the explanation); set the cap to `null` to disable.

@@ -45,6 +45,7 @@ class Evaluation:
     remediation: Optional[dict] = None
     basis: Optional[str] = None                     # verdict suggested by stale data (verdict is then 'unknown')
     distro_rating: Optional[str] = None             # distribution's own urgency/priority for this issue
+    weak_evidence: Optional[str] = None             # e.g. 'unbounded': matched only by a CPE without version bounds
 
     def explanation(self) -> dict:
         e = {"verdict": self.verdict, "strategy": self.strategy, "confidence": self.confidence, "rule": self.rule,
@@ -55,6 +56,8 @@ class Evaluation:
             e["fix_version"] = self.fix_version
         if self.distro_rating:
             e["distro_rating"] = self.distro_rating
+        if self.weak_evidence:
+            e["weak_evidence"] = self.weak_evidence
         return e
 
 
@@ -416,6 +419,8 @@ class Correlator:
             _fmt_range(m) if m and "exact" not in m else f"=={m['exact']}" for _, m in hits[:3]), "evidence": src})
         if unsure:
             ev.notes.append("range is unbounded, platform-conditional, or the version could not be ordered with certainty")
+        if all(m and m.get("all_versions") for _, m in hits):
+            ev.weak_evidence = "unbounded"  # no version constraint at all: weakest possible match
         if origin == "source-build":
             last = [m["last_affected"] for _, m in hits if m and m.get("last_affected")]
             ev.remediation = {"action": "rebuild-or-upgrade-upstream", "component": comp["name"], "path": comp["path"],

@@ -363,3 +363,31 @@ class TestLifecycle(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestUnboundedMatchNoise(Base):
+    def test_old_unbounded_cpe_matches_are_capped_recent_ones_are_not(self):
+        """Pilot finding (synthetic): a current source build matched only by a CPE without any version
+        bounds collects decades-old CVEs as possibly-affected.  Old unbounded matches are kept but capped
+        below threshold; a recent unbounded match keeps its priority."""
+        from datetime import datetime, timezone
+        from fleetvuln.feeds.base import Fetcher
+        from fleetvuln.feeds.nvd import NVDSource
+        from helpers import nvd_cve
+        cpe = [{"criteria": "cpe:2.3:a:php:php:*:*:*:*:*:*:*:*"}]
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00.000")
+        n = NVDSource(self.db, {}, Fetcher(offline=True), self.tmp)
+        n.import_page(nvd_cve("CVE-2099-0101", "Test ancient PHP flaw.", 9.8, cpes=cpe, published="2001-03-01T00:00:00.000"))
+        n.import_page(nvd_cve("CVE-2099-0102", "Test recent PHP flaw.", 9.8, cpes=cpe, published=today))
+        self.host("app", "debian", "12", [{"class": "source-build", "name": "php", "version": "8.9.1",
+                                           "path": "/opt/php/bin/php", "detection": "binary probe"}])
+        correlate(self.db)
+        old = find(self.db, "app", "CVE-2099-0101")[0]
+        new = find(self.db, "app", "CVE-2099-0102")[0]
+        self.assertEqual(old["verdict"], "possibly-affected", "kept and queryable")
+        self.assertEqual(old["effective_severity"], "low")
+        self.assertEqual(old["priority"], "below-threshold")
+        self.assertEqual(json.loads(old["explanation"])["weak_evidence"], "unbounded")
+        self.assertEqual(new["verdict"], "possibly-affected")
+        self.assertEqual(new["effective_severity"], "critical")
+        self.assertNotEqual(new["priority"], "below-threshold")
