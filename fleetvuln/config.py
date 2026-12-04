@@ -42,6 +42,8 @@ class ConfigError(ValueError):
     pass
 
 
+DECLARED = "declared in fleet config"  # default detection of [[components]] entries
+
 def read_file(path: str) -> dict:
     with open(path, "rb") as f:
         raw = f.read()
@@ -98,7 +100,7 @@ def apply(db: Database, doc: dict, actor: Actor, source: str = "file") -> dict:
         c = dict(c)
         hid = c.pop("host")
         c.setdefault("class", "source-build")
-        c.setdefault("detection", "declared in fleet config")
+        c.setdefault("detection", DECLARED)
         by_host.setdefault(hid, []).append(c)
     for hid, comps in by_host.items():
         inventory.ingest(db, {"host": {"id": hid}, "components": comps}, actor, host_id=hid, origin="config",
@@ -181,8 +183,11 @@ def export(db: Database) -> dict:
     for c in db.q("SELECT * FROM components ORDER BY host_id, id"):
         if loads(c["extra"], {}).get("origin") == "config":
             e = {"host": c["host_id"], "class": c["class"], "name": c["name"], "version": c["version"]}
-            for k in ("path", "cpe", "ecosystem"):
-                if c[k]:
+            # every declared field, so that apply(export()) is a no-op: a field lost here comes back as a default,
+            # which counts as an inventory change and costs the host a full re-correlation
+            for k in ("path", "cpe", "ecosystem", "pkg_type", "source_name", "source_version", "arch",
+                      "detection"):
+                if c[k] and not (k == "detection" and c[k] == DECLARED):
                     e[k] = c[k]
             comps.append(e)
     if comps:

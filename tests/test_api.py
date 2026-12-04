@@ -273,6 +273,14 @@ class ConfigTest(unittest.TestCase):
             exp = config.export(db)
             self.assertEqual(exp["policy"], doc["policy"])
             self.assertEqual({h["id"] for h in exp["hosts"]}, {h["id"] for h in doc["hosts"]})
+            # apply(export()) changes nothing: no host looks changed, so no host is re-correlated in full
+            seqs = {r["id"]: r["seq"] for r in db.q("SELECT id, seq FROM hosts")}
+            comps = [dict(r) for r in db.q("SELECT host_id, key, detection, version, cpe FROM components ORDER BY id")]
+            config.apply(db, json.loads(json.dumps(exp)), HUMAN)
+            self.assertEqual({r["id"]: r["seq"] for r in db.q("SELECT id, seq FROM hosts")}, seqs)
+            self.assertEqual([dict(r) for r in db.q("SELECT host_id, key, detection, version, cpe FROM components"
+                                                    " ORDER BY id")], comps)
+            self.assertEqual(config.export(db), exp)
             self.assertIsNone(config.policy_drift(db))
             db.set_config("policy", {"defaults": {"min_severity": "low"}}, HUMAN, "test")
             self.assertIsNotNone(config.policy_drift(db))
