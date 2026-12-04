@@ -27,6 +27,23 @@ def full_config(db: Database) -> dict:
 
 def sync_feeds(db: Database, cfg: dict, workdir: str, only: Optional[list] = None, full: bool = False,
                log=print) -> dict:
+    # one feed sync at a time across processes (cron cycle, API, CLI): concurrent syncs raced on feed_state
+    # and on the same download files
+    lf = open(os.path.join(workdir, "feeds.lock"), "a")
+    try:
+        fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lf.close()
+        log("feeds: another feed sync is running; skipped")
+        return {"skipped": "another feed sync is running"}
+    try:
+        return _sync_feeds_locked(db, cfg, workdir, only, full, log)
+    finally:
+        fcntl.flock(lf, fcntl.LOCK_UN)
+        lf.close()
+
+
+def _sync_feeds_locked(db: Database, cfg: dict, workdir: str, only: Optional[list], full: bool, log) -> dict:
     feeds_cfg = cfg["feeds"]
     fetcher = Fetcher(offline=bool(feeds_cfg.get("offline")))
     results: dict = {}

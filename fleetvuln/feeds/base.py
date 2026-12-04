@@ -10,6 +10,7 @@ import io
 import os
 import random
 import shutil
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -90,13 +91,18 @@ class Fetcher:
         return data
 
     def download(self, url: str, dest: str) -> str:
-        tmp = dest + ".part"
+        fd, tmp = tempfile.mkstemp(prefix=os.path.basename(dest) + ".", suffix=".part", dir=os.path.dirname(dest) or ".")
+        os.close(fd)
 
         def consume(r):
             with open(tmp, "wb") as f:  # rewritten from the start on every attempt
                 shutil.copyfileobj(r, f, 1 << 20)
-        self._read_retrying(url, consume)
-        os.replace(tmp, dest)
+        try:
+            self._read_retrying(url, consume)
+            os.replace(tmp, dest)  # atomic: readers see the old or the new file, never a partial one
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         return dest
 
 

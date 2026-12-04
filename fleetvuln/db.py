@@ -287,6 +287,11 @@ class Database:
             # migration: the seq snapshot taken before correlation (changes after it go to the next cycle)
             self.conn.execute("ALTER TABLE cycles ADD COLUMN corr_seq INTEGER")
             self.conn.commit()
+        ncols = {r[1] for r in self.conn.execute("PRAGMA table_info(notifications)")}
+        if "attempts" not in ncols:  # migration: failed deliveries back off instead of retrying every cycle
+            self.conn.execute("ALTER TABLE notifications ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            self.conn.execute("ALTER TABLE notifications ADD COLUMN next_attempt_at TEXT")
+            self.conn.commit()
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(tokens)")}
         if "bound_host" not in cols:  # migration: inventory tokens bound to one host
             self.conn.execute("ALTER TABLE tokens ADD COLUMN bound_host TEXT")

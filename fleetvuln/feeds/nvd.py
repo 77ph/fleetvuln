@@ -17,7 +17,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
 
-from ..db import now, parse_ts
+from ..db import dumps, loads, now, parse_ts
 from .base import Source
 
 API = "https://services.nvd.nist.gov/rest/json/cves/2.0"
@@ -180,10 +180,20 @@ class NVDSource(Source):
                 end = min(start + timedelta(days=119), started)
                 windows.append((start.strftime("%Y-%m-%dT%H:%M:%S.000Z"), end.strftime("%Y-%m-%dT%H:%M:%S.000Z")))
                 start = end
+        # resume an interrupted sync of the same base (the initial full sync is ~150 rate-limited pages)
+        resume = loads((self.db.one("SELECT value FROM meta WHERE key='nvd_resume'") or {"value": "null"})["value"])
+        first_wi, first_idx = 0, 0
+        if not full and resume and resume.get("cursor") == cursor:
+            started = parse_ts(resume["started"])
+            windows = [tuple(w) for w in resume["windows"]]
+            first_wi, first_idx = resume["wi"], resume["idx"]
+            log(f"nvd: resuming at window {first_wi + 1}/{len(windows)}, index {first_idx}")
         total = changed = 0
         try:
-            for ws, we in windows:
-                idx = 0
+            for wi, (ws, we) in enumerate(windows):
+                if wi < first_wi:
+                    continue
+                idx = first_idx if wi == first_wi else 0
                 while True:
                     q = {"startIndex": idx, "resultsPerPage": PAGE}
                     if ws:
@@ -194,7 +204,9 @@ class NVDSource(Source):
                     total += got
                     idx += got
                     log(f"nvd: {idx}/{data.get('totalResults', '?')} ({ws or 'full'})")
-                    if got == 0 or idx >= data.get("totalResults", 0):
+                    done = got == 0 or idx >= data.get("totalResults", 0)
+                    self._checkpoint(cursor, started, windows, wi + 1 if done else wi, 0 if done else idx)
+                    if done:
                         break
                     time.sleep(pause)
                 time.sleep(pause)
@@ -203,4 +215,12 @@ class NVDSource(Source):
             raise
         self.save_state(cursor=started.strftime("%Y-%m-%dT%H:%M:%SZ"), last_success=now(), status="ok", error=None,
                         stats={"fetched": total, "changed": changed})
+        with self.db.tx() as c:
+            c.execute("DELETE FROM meta WHERE key='nvd_resume'")
         return {"fetched": total, "changed": changed}
+
+    def _checkpoint(self, cursor, started, windows, wi: int, idx: int) -> None:
+        with self.db.tx() as c:
+            c.execute("INSERT INTO meta(key, value) VALUES('nvd_resume', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                      (dumps({"cursor": cursor, "started": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                              "windows": [list(w) for w in windows], "wi": wi, "idx": idx}),))
