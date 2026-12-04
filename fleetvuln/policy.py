@@ -32,6 +32,8 @@ DEFAULT_POLICY: dict = {
         "auto_close_remediated": True,
         "include_possibly_affected": True,
         "distro_negligible_cap": "low",      # Debian 'unimportant' / Ubuntu 'negligible' -> effective severity cap (null: off)
+        "unbounded_match_cap": "low",        # matched only by a CPE without any version bounds ... (null: off)
+        "unbounded_match_min_age_years": 5,  # ... on a vulnerability published more than N years ago
         "priority_rules": [
             {"if": {"kev": True, "verdict": ["affected", "possibly-affected"]}, "priority": "P1"},
             {"if": {"min_severity": "critical", "labels": {"exposure": "internet"}}, "priority": "P1"},

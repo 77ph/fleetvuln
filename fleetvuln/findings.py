@@ -60,6 +60,16 @@ def finding_dict(r) -> dict:
     return d
 
 
+
+def _older_than_years(published: Optional[str], years: float) -> bool:
+    if not published:
+        return False
+    try:
+        d = datetime.strptime(published[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    return (datetime.now(timezone.utc) - d).days > years * 365.25
+
 class Findings:
     def __init__(self, db: Database):
         self.db = db
@@ -121,6 +131,13 @@ class Findings:
             eff_sev = cap
             expl["notes"] = expl["notes"] + [f"distribution rates this '{ev.distro_rating}': effective severity capped "
                                              f"at '{cap}' by policy (distro_negligible_cap)"]
+        ucap, uage = eff.get("unbounded_match_cap"), eff.get("unbounded_match_min_age_years")
+        if ucap and uage is not None and ev.weak_evidence == "unbounded" and vuln is not None and \
+                _older_than_years(vuln["published"], float(uage)) and sev_rank(eff_sev) > sev_rank(ucap):
+            eff_sev = ucap
+            expl["notes"] = expl["notes"] + [
+                f"matched only by an unbounded CPE (no version constraint) on a vulnerability published "
+                f"{(vuln['published'] or '')[:10]}: effective severity capped at '{ucap}' by policy (unbounded_match_cap)"]
         ctx = finding_context(host, comp, vuln, ev.verdict, eff_sev, eff)
         prio = priority(eff, ctx) if ev.verdict != "not-affected" else "below-threshold"
         ts = now()
@@ -409,10 +426,11 @@ class Findings:
             host = self.db.one("SELECT * FROM hosts WHERE id=?", (f["host_id"],))
             comp = self.db.one("SELECT * FROM components WHERE id=?", (f["cid"],))
             expl = loads(f["explanation"], {})
-            notes = [n for n in expl.get("notes", []) if "distro_negligible_cap" not in n]
+            notes = [n for n in expl.get("notes", []) if "distro_negligible_cap" not in n and "unbounded_match_cap" not in n]
             ev = Evaluation(f["vuln_id"], f["verdict"], f["strategy"], expl.get("confidence", "high"), expl.get("rule", ""),
                             expl.get("checks", []), expl.get("evidence", []), notes, f["fix_version"],
-                            loads(f["remediation"]), expl.get("basis_verdict"), expl.get("distro_rating"))
+                            loads(f["remediation"]), expl.get("basis_verdict"), expl.get("distro_rating"),
+                            expl.get("weak_evidence"))
             if self.apply_evaluation(host, comp, ev, actor):
                 n += 1
         return n
