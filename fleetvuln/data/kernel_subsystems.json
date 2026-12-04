@@ -1,0 +1,14 @@
+{
+  "_comment": "Linux subsystems by the mainline version that introduced them. A kernel CVE whose description unambiguously names one of these is weak evidence against a running kernel whose base version predates it. Only subsystems without widespread distro backports are listed (WireGuard and MPTCP were backported to older distro kernels and are deliberately absent). rpm-family kernels are not gated (heavy feature backports). Patterns are case-insensitive regexes over the vulnerability description.",
+  "subsystems": [
+    {"name": "io_uring",  "introduced": "5.1",  "patterns": ["\\bio_uring\\b"]},
+    {"name": "ksmbd",     "introduced": "5.15", "patterns": ["\\bksmbd\\b"]},
+    {"name": "ntfs3",     "introduced": "5.15", "patterns": ["\\bntfs3\\b"]},
+    {"name": "bcachefs",  "introduced": "6.7",  "patterns": ["\\bbcachefs\\b"]},
+    {"name": "rust",      "introduced": "6.1",  "patterns": ["resolved:\\s*rust\\b"]},
+    {"name": "landlock",  "introduced": "5.13", "patterns": ["\\blandlock\\b"]},
+    {"name": "ublk",      "introduced": "6.0",  "patterns": ["\\bublk\\b"]},
+    {"name": "AF_XDP",    "introduced": "4.18", "patterns": ["\\bAF_XDP\\b", "resolved:\\s*xsk\\b"]},
+    {"name": "nvme-tcp",  "introduced": "5.0",  "patterns": ["\\bnvmet?-tcp\\b"]}
+  ]
+}

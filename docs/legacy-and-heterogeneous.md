@@ -83,6 +83,20 @@ remediation is `reboot` and the host is listed under `coverage_gaps.reboot_pendi
 kernel images, headers and `linux-libc-dev` are not reported separately. A kernel no package
 provides is a custom build and is compared with upstream (NVD `linux:linux_kernel`) ranges.
 
+**Subsystems newer than the running kernel.** Distribution data often marks every kernel CVE of a
+release "affected" without regard to the running kernel's feature set. On an old LTS kernel, that
+includes flaws in subsystems the kernel does not contain at all, such as io_uring (5.1), ksmbd
+(5.15) or bcachefs (6.7). When a CVE description unambiguously names a subsystem from
+`fleetvuln/data/kernel_subsystems.json` that is newer than the running kernel's base version:
+
+* the **verdict is kept**;
+* the finding carries `weak_evidence: "subsystem-absent"` with the reason in its notes;
+* its effective severity is capped by `policy.defaults.kernel_subsystem_absent_cap` (default `low`;
+  `null` turns this off).
+
+rpm-family kernels are not gated, because their vendors backport whole subsystems. Subsystems that
+were widely backported to older distribution kernels (WireGuard, MPTCP) are not in the table.
+
 ## Air-gapped operation
 
 * `feeds.offline = true` refuses any network access by feed plugins.

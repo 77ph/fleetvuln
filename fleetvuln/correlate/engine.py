@@ -24,8 +24,12 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
 from ..db import Database, loads, parse_ts
-from ..inventory import KERNEL_BINARY_RE, KNOWN, host_is_stale, match_ecosystems, upstream_identity
+from ..inventory import _load as _load_data, KERNEL_BINARY_RE, KNOWN, host_is_stale, match_ecosystems, upstream_identity
 from ..versions import compare, in_range
+
+KERNEL_SUBSYSTEMS = _load_data("kernel_subsystems.json")["subsystems"]
+for _s in KERNEL_SUBSYSTEMS:
+    _s["_re"] = [re.compile(p, re.I) for p in _s["patterns"]]
 
 AFFECTED, POSSIBLY, NOT_AFFECTED, UNKNOWN = "affected", "possibly-affected", "not-affected", "unknown"
 VERDICTS = (AFFECTED, POSSIBLY, NOT_AFFECTED, UNKNOWN)
@@ -232,6 +236,7 @@ class Correlator:
             ev = self._eval_upstream(ctx, comp, vid, rows, origin="source-build")
         if cls == "kernel":
             self._kernel_notes(comp, ev)
+            self._subsystem_gate(ctx, comp, vid, ev)
         if ctx.stale and ev.verdict in (AFFECTED, POSSIBLY, NOT_AFFECTED):
             last = ctx.host["last_inventory_at"] or "never"
             ev.notes.append(f"inventory is stale (last {last}); verdict reflects last known state: {ev.verdict}")
@@ -447,6 +452,30 @@ class Correlator:
                               "path": comp["path"]}
         ev.checks.append({"check": "installed version", "result": comp["version"], "evidence": comp["path"] or ""})
         return ev
+
+    def _subsystem_gate(self, ctx: HostContext, comp, vid: str, ev: Evaluation) -> None:
+        """A flaw in a subsystem that did not exist in the running kernel's base version is weak evidence.
+
+        Distro data (e.g. per-release 'affected, no fix' kernel entries) is not gated on the running kernel's
+        feature set.  The verdict is kept; the finding is marked so policy can cap it, with the reason shown.
+        """
+        if ev.verdict not in (AFFECTED, POSSIBLY) or comp["pkg_type"] == "rpm" or ctx.pkg == "rpm":
+            return
+        extra = loads(comp["extra"], {}) or {}
+        m = re.match(r"(\d+)\.(\d+)", extra.get("uname_r") or comp["version"] or "")
+        v = self.vuln(vid)
+        if not m or v is None or not v["summary"]:
+            return
+        running = (int(m.group(1)), int(m.group(2)))
+        for sub in KERNEL_SUBSYSTEMS:
+            intro = tuple(int(x) for x in sub["introduced"].split("."))
+            if running < intro and any(p.search(v["summary"]) for p in sub["_re"]):
+                ev.weak_evidence = ev.weak_evidence or "subsystem-absent"
+                ev.notes.append(f"the description names {sub['name']}, introduced in Linux {sub['introduced']}; the "
+                                f"running kernel is based on {running[0]}.{running[1]} and does not contain it")
+                ev.checks.append({"check": "kernel subsystem present", "result": "absent",
+                                  "evidence": f"{sub['name']} >= {sub['introduced']}, running {running[0]}.{running[1]}"})
+                return
 
     def _kernel_notes(self, comp, ev: Evaluation) -> None:
         extra = loads(comp["extra"], {})

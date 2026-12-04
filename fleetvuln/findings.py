@@ -150,6 +150,12 @@ class Findings:
             expl["notes"] = expl["notes"] + [
                 f"matched only by an unbounded CPE (no version constraint) on a vulnerability published "
                 f"{(vuln['published'] or '')[:10]}: effective severity capped at '{ucap}' by policy (unbounded_match_cap)"]
+        kcap = eff.get("kernel_subsystem_absent_cap")
+        if kcap and ev.weak_evidence == "subsystem-absent" and sev_rank(eff_sev) > sev_rank(kcap):
+            eff_sev = kcap
+            expl["notes"] = expl["notes"] + [
+                f"flaw is in a kernel subsystem the running kernel predates: effective severity capped at '{kcap}' "
+                f"by policy (kernel_subsystem_absent_cap)"]
         ctx = finding_context(host, comp, vuln, ev.verdict, eff_sev, eff)
         prio = priority(eff, ctx) if ev.verdict != "not-affected" else "below-threshold"
         ts = now()
@@ -445,7 +451,8 @@ class Findings:
             host = hosts.get(f["host_id"])
             comp = self.db.one("SELECT * FROM components WHERE id=?", (f["cid"],))
             expl = loads(f["explanation"], {})
-            notes = [n for n in expl.get("notes", []) if "distro_negligible_cap" not in n and "unbounded_match_cap" not in n]
+            notes = [n for n in expl.get("notes", []) if "distro_negligible_cap" not in n and "unbounded_match_cap" not in n
+                     and "kernel_subsystem_absent_cap" not in n]
             ev = Evaluation(f["vuln_id"], f["verdict"], f["strategy"], expl.get("confidence", "high"), expl.get("rule", ""),
                             expl.get("checks", []), expl.get("evidence", []), notes, f["fix_version"],
                             loads(f["remediation"]), expl.get("basis_verdict"), expl.get("distro_rating"),

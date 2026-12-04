@@ -441,3 +441,43 @@ class TestWithdrawnVsRemediated(Base):
         st = correlate(self.db)
         self.assertEqual(st.get("remediated"), 1)
         self.assertEqual(self.db.one("SELECT state FROM findings WHERE id=?", (o["id"],))["state"], "closed")
+
+
+class TestKernelSubsystemGate(Base):
+    """Distro data marks kernel CVEs affected per release, whatever the running kernel's feature set."""
+
+    def _add(self, vid, summary):
+        from fleetvuln.feeds.base import Fetcher
+        from fleetvuln.feeds.osv import OSVSource
+        from helpers import aff, osv
+        src = OSVSource(self.db, {}, Fetcher(offline=True), self.tmp)
+        with self.db.tx():
+            src.import_record(osv("DEBIAN-" + vid, [vid], [aff("Debian:12", "linux")], summary=summary,
+                                  severity="CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"))
+
+    def test_absent_subsystem_is_weak_evidence_and_capped(self):
+        self._add("CVE-2099-7001", "In the Linux kernel, the following vulnerability has been resolved: "
+                                   "bcachefs: fix a use-after-free in journal replay")
+        self._add("CVE-2099-7002", "In the Linux kernel, the following vulnerability has been resolved: "
+                                   "netfilter: nf_tables: fix a use-after-free")
+        pk = [deb("linux-image-6.1.0-26-amd64", "6.1.112-1", "linux-signed-amd64", "6.1.112+1")]
+        self.host("k9", "debian", "12", pk, kernel={"release": "6.1.0-26-amd64", "version": "#1 SMP Debian 6.1.112-1"})
+        correlate(self.db)
+        gated = find(self.db, "k9", "CVE-2099-7001")[0]
+        expl = json.loads(gated["explanation"])
+        self.assertEqual(gated["verdict"], "affected", "the verdict is kept: never a silent not-affected")
+        self.assertEqual(expl["weak_evidence"], "subsystem-absent")
+        self.assertTrue(any("bcachefs, introduced in Linux 6.7" in n for n in expl["notes"]))
+        self.assertEqual(gated["effective_severity"], "low")
+        control = find(self.db, "k9", "CVE-2099-7002")[0]
+        self.assertNotIn("weak_evidence", json.loads(control["explanation"]))
+        self.assertEqual(control["effective_severity"], "high")
+
+    def test_newer_kernel_is_not_gated(self):
+        self._add("CVE-2099-7003", "In the Linux kernel, the following vulnerability has been resolved: "
+                                   "io_uring/net: fix a refcount leak")
+        pk = [deb("linux-image-6.1.0-26-amd64", "6.1.112-1", "linux-signed-amd64", "6.1.112+1")]
+        self.host("k8", "debian", "12", pk, kernel={"release": "6.1.0-26-amd64", "version": "#1 SMP Debian 6.1.112-1"})
+        correlate(self.db)
+        f = find(self.db, "k8", "CVE-2099-7003")[0]
+        self.assertNotIn("weak_evidence", json.loads(f["explanation"]), "io_uring (5.1) exists in 6.1")
