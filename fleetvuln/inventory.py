@@ -180,8 +180,10 @@ def parse_collector_output(text: str) -> dict:
                     c["source_version"] = ver
                 comps.append(c)
             elif t == "B":
-                probes.append({"probe": f[1], "path": f[2], "owner": f[3] if len(f) > 3 else "",
-                               "output": f[4] if len(f) > 4 else ""})
+                if len(probes) >= MAX_PROBES:
+                    continue
+                probes.append({"probe": f[1][:64], "path": f[2][:MAX_FIELD], "owner": f[3][:MAX_FIELD] if len(f) > 3 else "",
+                               "output": f[4][:MAX_PROBE_OUTPUT] if len(f) > 4 else ""})
             elif t == "C":
                 comps.append({"class": f[6] if len(f) > 6 and f[6] else "source-build", "name": f[1],
                               "version": f[2], "path": f[3] if len(f) > 3 else "",
@@ -193,7 +195,7 @@ def parse_collector_output(text: str) -> dict:
                 warnings.append(f[1] if len(f) > 1 else "")
         except IndexError:
             warnings.append(f"line {ln}: malformed record ({t})")
-    packages = [c for c in comps if c["class"] == "package"]
+    packages = _PackageIndex(c for c in comps if c["class"] == "package")
     for p in probes:
         found = probe_components(p, packages)
         comps.extend(found)
@@ -261,8 +263,35 @@ def _upstream_of_package_version(c: dict) -> str:
     return m.group(0) if m else v
 
 
+MAX_PROBES = 5000
+MAX_PROBE_OUTPUT = 1500  # the collector itself sends at most 1500 characters
+
+
+class _PackageIndex(list):
+    """Package list with a name index: owner lookups stay linear on hostile inventories."""
+
+    def __init__(self, it):
+        super().__init__(it)
+        self.by_name: dict = {}
+        for c in self:
+            self.by_name.setdefault(c["name"], c)
+
+
 def _owning_package(owner: str, packages: list[dict]) -> Optional[dict]:
-    names = [o.strip() for o in owner.split(",") if o.strip()]  # dpkg -S may list several packages
+    names = [o.strip() for o in owner.split(",") if o.strip()][:16]  # dpkg -S may list several packages
+    idx = getattr(packages, "by_name", None)
+    if idx is not None:
+        for o in names:
+            c = idx.get(o) or idx.get(o.split(":")[0])
+            if c is not None:
+                return c
+            # rpm NVR / apk name-version: try every '-'-separated prefix as a package name
+            parts = o.split("-")
+            for i in range(len(parts) - 1, 0, -1):
+                c = idx.get("-".join(parts[:i]))
+                if c is not None and _upstream_of_package_version(c) in o:
+                    return c
+        return None
     for c in packages:
         for o in names:
             if o == c["name"] or o.split(":")[0] == c["name"]:
@@ -435,14 +464,8 @@ def _enrich_component(c: dict) -> dict:
     return c
 
 
-def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = None,
-           origin: str = "collector", mode: str = "replace") -> dict:
-    """Store one host's inventory.  ``mode=replace`` replaces only components
-    from the same ``origin`` (so an AI-declared source build survives the next
-    collector run); ``merge`` upserts the given components only.
-    """
+def resolve_host_id(db: Database, manifest: dict, host_id: Optional[str] = None) -> str:
     h = manifest.get("host", {}) or {}
-    osi = manifest.get("os", {}) or {}
     machine_id = (h.get("machine_id") or "").strip()
     hid = host_id or h.get("id") or ""
     if not hid and machine_id:
@@ -452,6 +475,39 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
         hid = h.get("hostname") or machine_id
     if not hid:
         raise InventoryError("cannot determine host identity: give host_id, host.id, machine_id or hostname")
+    if len(hid) > 253 or not hid.isprintable():
+        raise InventoryError("host identity must be printable and at most 253 characters")
+    return hid
+
+
+# what a push collector (inventory-only token) may assert about its host: observations, not decisions
+PUSH_FACTS_ALLOWED = {"container"}
+
+
+def restrict_push_manifest(manifest: dict) -> dict:
+    """Strip everything an inventory-only token must not decide: host id, labels, groups, kind (policy
+    selection), EOL / Ubuntu Pro overrides and other facts, origin/mode (which components get replaced)."""
+    m = dict(manifest)
+    h = dict(m.get("host") or {})
+    for k in ("id", "labels", "groups", "kind"):
+        h.pop(k, None)
+    m["host"] = h
+    m["facts"] = {k: v for k, v in (m.get("facts") or {}).items() if k in PUSH_FACTS_ALLOWED}
+    m.pop("origin", None)
+    m.pop("mode", None)
+    return m
+
+
+def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = None,
+           origin: str = "collector", mode: str = "replace") -> dict:
+    """Store one host's inventory.  ``mode=replace`` replaces only components
+    from the same ``origin`` (so an AI-declared source build survives the next
+    collector run); ``merge`` upserts the given components only.
+    """
+    h = manifest.get("host", {}) or {}
+    osi = manifest.get("os", {}) or {}
+    machine_id = (h.get("machine_id") or "").strip()
+    hid = resolve_host_id(db, manifest, host_id)
     distro = resolve_distro(osi.get("id", ""), osi.get("version_id", ""), osi.get("id_like", ""), osi.get("codename", ""))
     comps_in = [_enrich_component(c) for c in manifest.get("components", [])]
     pkgs = [c for c in comps_in if c["class"] == "package"]
@@ -560,12 +616,87 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
     return summary
 
 
-def ingest_text(db: Database, text: str, actor: Actor, host_id: Optional[str] = None, origin: str = "collector") -> dict:
+MAX_FIELD = 4096
+MAX_COMPONENTS = 200_000
+_CTRL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+
+
+def _clean(v: Any, field: str) -> Any:
+    if isinstance(v, str):
+        return _CTRL.sub(" ", v)[:MAX_FIELD]
+    if v is None or isinstance(v, (bool, int, float)):
+        return v
+    raise InventoryError(f"{field}: expected a scalar value")
+
+
+def validate_manifest(m: Any) -> dict:
+    """Structural validation + sanitising of untrusted inventory (types, control characters, sizes)."""
+    if not isinstance(m, dict):
+        raise InventoryError("manifest must be a JSON object")
+    out = dict(m)
+    for sect in ("host", "os", "kernel", "facts", "collector"):
+        v = m.get(sect)
+        if v is None:
+            continue
+        if not isinstance(v, dict):
+            raise InventoryError(f"'{sect}' must be an object")
+        cleaned = {}
+        for k, x in v.items():
+            if sect == "host" and k in ("addresses", "groups") and isinstance(x, list):
+                cleaned[k] = [_clean(a, f"host.{k}") for a in x[:256]]
+            elif sect == "host" and k == "labels" and isinstance(x, dict):
+                cleaned[k] = {str(_clean(a, "host.labels")): _clean(b, "host.labels") for a, b in list(x.items())[:256]}
+            elif sect == "collector" and isinstance(x, (dict, list)):
+                continue
+            else:
+                cleaned[str(_clean(k, sect))] = _clean(x, f"{sect}.{k}") if not isinstance(x, list) else \
+                    [_clean(a, f"{sect}.{k}") for a in x[:256]]
+        out[sect] = cleaned
+    comps = m.get("components", [])
+    if not isinstance(comps, list):
+        raise InventoryError("'components' must be a list")
+    if len(comps) > MAX_COMPONENTS:
+        raise InventoryError(f"too many components (max {MAX_COMPONENTS})")
+    clean_comps = []
+    for i, c in enumerate(comps):
+        if not isinstance(c, dict):
+            raise InventoryError(f"components[{i}] must be an object")
+        cc = {}
+        for k, x in c.items():
+            if k == "extra":
+                cc[k] = x if isinstance(x, dict) else {}
+            else:
+                cc[k] = _clean(x, f"components[{i}].{k}")
+        if not isinstance(cc.get("class"), str) or not cc.get("name") or not isinstance(cc.get("name"), str):
+            raise InventoryError(f"components[{i}] needs string 'class' and 'name'")
+        clean_comps.append(cc)
+    out["components"] = clean_comps
+    w = m.get("warnings", [])
+    out["warnings"] = [str(_clean(x, "warnings")) for x in (w if isinstance(w, list) else [w])[:1000]
+                       if isinstance(x, (str, int, float))]
+    for k in ("origin", "mode", "arch"):
+        if k in m:
+            out[k] = _clean(m[k], k)
+    return out
+
+
+def parse_inventory_text(text: str) -> dict:
+    """Collector output or a JSON manifest -> validated manifest."""
     t = text.lstrip()
     if t.startswith("{"):
-        m = json.loads(t)
+        try:
+            m = json.loads(t)
+        except (ValueError, RecursionError) as e:
+            raise InventoryError(f"invalid JSON manifest: {str(e)[:120]}")
+        return validate_manifest(m)
+    return validate_manifest(parse_collector_output(text))
+
+
+def ingest_text(db: Database, text: str, actor: Actor, host_id: Optional[str] = None, origin: str = "collector") -> dict:
+    m = parse_inventory_text(text)
+    if text.lstrip().startswith("{"):
         return ingest(db, m, actor, host_id=host_id, origin=m.get("origin", "manifest"), mode=m.get("mode", "replace"))
-    return ingest(db, parse_collector_output(text), actor, host_id=host_id, origin=origin)
+    return ingest(db, m, actor, host_id=host_id, origin=origin)
 
 
 def host_is_stale(host, stale_days: int) -> bool:

@@ -11,8 +11,13 @@ it on a schedule and acts on its output on behalf of a human. The human owns **p
    stable `id`, `labels` (role, exposure, env, owner, criticality…), `groups`, and `reachability`
    (`ssh`, `local`, `docker`, `push`, `manifest`). Keep it in version control.
 3. `fleetvuln init --config fleet.toml` prints an `admin` token (give it to the human) and an
-   `agent` token (yours). Create `inventory`-only tokens for push collectors:
-   `fleetvuln token create push-web --scopes inventory --kind system`.
+   `agent` token (yours). Create one `inventory`-only token per push collector, bound to its host:
+   `fleetvuln token create push-web --scopes inventory --kind system --host web-01`.
+   An inventory token reports what it sees on that one host and decides nothing: it cannot choose
+   another host id, set labels/groups/kind, EOL or Ubuntu Pro overrides, or the replace origin. An
+   unbound inventory token binds itself to the first host it reports (a new host, a declared host
+   that never reported, or the same machine-id). Changing a host's `reachability` (ssh target, jump,
+   identity, container runtime) needs the `admin` scope.
 4. Ask the human to set the policy section (thresholds, watchlists, escalation rules). Do not invent
    significance thresholds yourself (R-TRI-3).
 

@@ -119,7 +119,12 @@ def upsert_host_meta(db: Database, h: dict, actor: Actor) -> None:
         old = c.execute("SELECT * FROM hosts WHERE id=?", (hid,)).fetchone()
         labels = h.get("labels", {})
         groups = h.get("groups", [])
-        reach = h.get("reachability", {})
+        reach = h.get("reachability", {}) or {}
+        from .collect import ReachabilityError, validate_reachability
+        try:
+            validate_reachability(reach, hid)
+        except ReachabilityError as e:
+            raise ConfigError(f"host {hid}: {e}")
         facts = loads(old["facts"], {}) if old else {}
         if "eol" in h:
             facts["eol_override"] = bool(h["eol"])

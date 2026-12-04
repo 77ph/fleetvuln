@@ -21,6 +21,9 @@ from ..db import Actor, Database, dumps, loads, now
 USER_AGENT = f"fleetvuln/{__version__} (+self-hosted CVE triage)"
 
 
+MAX_DECOMPRESSED = 1 << 30
+
+
 class FeedError(RuntimeError):
     pass
 
@@ -54,7 +57,10 @@ class Fetcher:
         with self.open(url, headers) as r:
             data = r.read()
         if url.endswith(".gz") and data[:2] == b"\x1f\x8b":
-            data = gzip.decompress(data)
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as g:  # bounded: a hostile mirror cannot gzip-bomb us
+                data = g.read(MAX_DECOMPRESSED + 1)
+            if len(data) > MAX_DECOMPRESSED:
+                raise FeedError(f"{url}: decompressed size exceeds {MAX_DECOMPRESSED >> 20} MiB")
         return data
 
     def download(self, url: str, dest: str) -> str:

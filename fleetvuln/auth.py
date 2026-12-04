@@ -26,7 +26,8 @@ def _hash(tok: str) -> str:
     return hashlib.sha256(tok.encode()).hexdigest()
 
 
-def create_token(db: Database, name: str, scopes: list[str], actor_kind: str, by: Actor) -> str:
+def create_token(db: Database, name: str, scopes: list[str], actor_kind: str, by: Actor,
+                 host: Optional[str] = None) -> str:
     for s in scopes:
         if s not in SCOPES:
             raise ValueError(f"unknown scope '{s}' (valid: {', '.join(SCOPES)})")
@@ -35,9 +36,10 @@ def create_token(db: Database, name: str, scopes: list[str], actor_kind: str, by
     tok = "fv_" + secrets.token_urlsafe(32)
     tid = secrets.token_hex(6)
     with db.tx() as c:
-        c.execute("INSERT INTO tokens(id, name, hash, scopes, actor_kind, created_at) VALUES (?,?,?,?,?,?)",
-                  (tid, name, _hash(tok), ",".join(sorted(scopes)), actor_kind, now()))
-        db.audit(by, "token.create", "token", tid, None, {"name": name, "scopes": scopes, "kind": actor_kind})
+        c.execute("INSERT INTO tokens(id, name, hash, scopes, actor_kind, created_at, bound_host) VALUES (?,?,?,?,?,?,?)",
+                  (tid, name, _hash(tok), ",".join(sorted(scopes)), actor_kind, now(), host or None))
+        db.audit(by, "token.create", "token", tid, None, {"name": name, "scopes": scopes, "kind": actor_kind,
+                                                          "host": host})
     return tok
 
 
@@ -63,7 +65,14 @@ def authenticate(db: Database, tok: Optional[str]) -> Optional[Actor]:
             c.execute("UPDATE tokens SET last_used=? WHERE id=?", (now(), r["id"]))
     except Exception:
         pass
-    return Actor(r["name"], r["actor_kind"], granted, r["id"])
+    return Actor(r["name"], r["actor_kind"], granted, r["id"], r["bound_host"])
+
+
+def bind_token(db: Database, tid: str, host_id: str) -> None:
+    with db.tx() as c:
+        c.execute("UPDATE tokens SET bound_host=? WHERE id=? AND bound_host IS NULL", (host_id, tid))
+        db.audit(Actor("fleetvuln", "system", {"admin"}), "token.bind", "token", tid, None, {"host": host_id},
+                 reason="first inventory submitted with this inventory token")
 
 
 def server_secret(db: Database) -> bytes:

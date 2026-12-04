@@ -1,0 +1,233 @@
+"""Regression tests for the security review: each test is one attack that must stay closed."""
+import http.client
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from test_api import FAKE_DEBIAN_OUTPUT  # noqa: E402
+
+from fleetvuln import auth, config  # noqa: E402
+from fleetvuln.api.server import make_server  # noqa: E402
+from fleetvuln.collect import ReachabilityError, ssh_collect, validate_reachability  # noqa: E402
+from fleetvuln.db import SYSTEM, Database, dumps, redact  # noqa: E402
+from fleetvuln.inventory import InventoryError, parse_collector_output, parse_inventory_text  # noqa: E402
+
+
+class ServerSecurityTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._td = tempfile.TemporaryDirectory()
+        cls.tmp = cls._td.name
+        cls.db = Database(os.path.join(cls.tmp, "fv.db"))
+        config.apply(cls.db, {"feeds": {k: {"enabled": False} for k in ("osv", "nvd", "kev", "local")},
+                              "hosts": [{"id": "victim", "reachability": {"method": "ssh", "target": "victim.example.internal"}}]},
+                     SYSTEM)
+        cls.agent = auth.create_token(cls.db, "agent", ["agent"], "ai", SYSTEM)
+        cls.admin = auth.create_token(cls.db, "admin", ["admin"], "human", SYSTEM)
+        cls.push_a = auth.create_token(cls.db, "push-a", ["inventory"], "system", SYSTEM, host="host-a")
+        cls.push_new = auth.create_token(cls.db, "push-new", ["inventory"], "system", SYSTEM)
+        cls.srv = make_server(cls.db, cls.tmp, "127.0.0.1:0")
+        cls.srv.RequestHandlerClass.timeout = 2
+        cls.port = cls.srv.server_address[1]
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls._td.cleanup()
+
+    def call(self, method, path, body=None, token=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        h = dict(headers or {})
+        if token:
+            h["Authorization"] = f"Bearer {token}"
+        data = body if isinstance(body, (bytes, str)) or body is None else json.dumps(body)
+        c.request(method, path, body=data, headers=h)
+        r = c.getresponse()
+        raw = r.read()
+        c.close()
+        try:
+            return r.status, json.loads(raw)
+        except ValueError:
+            return r.status, raw
+
+    def raw(self, data: bytes, wait=5.0) -> bytes:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=wait)
+        s.sendall(data)
+        out = b""
+        try:
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                out += chunk
+        except socket.timeout:
+            out += b"<timeout>"
+        s.close()
+        return out
+
+    # --- ssh option injection (agent token -> command execution on the server)
+    def test_reachability_option_injection_refused(self):
+        for target in ("-oProxyCommand=touch /tmp/pwn", "x -oProxyCommand=id", "a;id", "$(id)", "a b"):
+            st, res = self.call("PUT", "/api/v1/hosts/evil", {"reachability": {"method": "ssh", "target": target}},
+                                self.admin)
+            self.assertEqual(st, 422, (target, res))
+        st, _ = self.call("PUT", "/api/v1/hosts/evil", {"reachability": {"method": "docker", "runtime": "/bin/sh"}},
+                          self.admin)
+        self.assertEqual(st, 422)
+        # a host id that looks like an option is refused as the implicit ssh target too
+        with self.assertRaises(ReachabilityError):
+            validate_reachability({"method": "ssh"}, "-oProxyCommand=id")
+        with self.assertRaises(ReachabilityError):
+            validate_reachability({"method": "ssh", "target": "h", "jump": "-oProxyCommand=id"})
+
+    def test_reachability_needs_admin(self):
+        st, res = self.call("PUT", "/api/v1/hosts/victim",
+                            {"reachability": {"method": "ssh", "target": "attacker.example.internal"}}, self.agent)
+        self.assertEqual(st, 403, res)
+        st, res = self.call("PUT", "/api/v1/hosts/victim", {"labels": {"role": "db"}}, self.agent)
+        self.assertEqual(st, 200, res)  # labels without reachability remain an agent operation
+
+    def test_ssh_argv_has_double_dash(self):
+        seen = {}
+        import fleetvuln.collect as col
+        orig = col._run
+        col._run = lambda cmd, timeout: seen.setdefault("cmd", cmd) and ""
+        try:
+            ssh_collect({"id": "h1", "reachability": dumps({"method": "ssh", "target": "u@h1.example.internal",
+                                                          "port": 2222})}, {})
+        finally:
+            col._run = orig
+        cmd = seen["cmd"]
+        self.assertEqual(cmd[cmd.index("--") + 1], "u@h1.example.internal")
+
+    # --- inventory tokens: one host, no decisions
+    def test_bound_inventory_token_cannot_overwrite_other_host(self):
+        st, res = self.call("POST", "/api/v1/inventory?host_id=victim", FAKE_DEBIAN_OUTPUT, self.push_a)
+        self.assertEqual(st, 403, res)
+        manifest = {"host": {"id": "victim"}, "os": {"id": "debian", "version_id": "12"}, "components": []}
+        st, res = self.call("POST", "/api/v1/inventory", manifest, self.push_a)
+        self.assertEqual(st, 200, res)
+        self.assertEqual(res["host_id"], "host-a")  # host.id from the body is ignored
+
+    def test_inventory_token_cannot_set_policy_facts(self):
+        manifest = {"host": {"hostname": "fresh.example.internal", "labels": {"exposure": "none"}, "kind": "image"},
+                    "os": {"id": "debian", "version_id": "12"}, "facts": {"eol_override": False, "ubuntu_pro": True},
+                    "origin": "agent", "mode": "replace", "components": []}
+        st, res = self.call("POST", "/api/v1/inventory", manifest, self.push_new)
+        self.assertEqual(st, 200, res)
+        self.assertEqual(res["token_bound_to"], "fresh.example.internal")
+        row = self.db.one("SELECT * FROM hosts WHERE id='fresh.example.internal'")
+        self.assertEqual(json.loads(row["labels"]), {})
+        self.assertEqual(row["kind"], "host")
+        facts = json.loads(row["facts"])
+        self.assertNotIn("eol_override", facts)
+        self.assertNotIn("ubuntu_pro", facts)
+        # now bound: it cannot be reused for another host
+        st, res = self.call("POST", "/api/v1/inventory", {"host": {"hostname": "other.example.internal"},
+                                                          "components": []}, self.push_new)
+        self.assertEqual(st, 200)
+        self.assertEqual(res["host_id"], "fresh.example.internal")
+
+    def test_unbound_token_cannot_claim_reporting_host(self):
+        tok = auth.create_token(self.db, "push-x", ["inventory"], "system", SYSTEM)
+        self.db.conn.execute("UPDATE hosts SET last_inventory_at='2026-01-01T00:00:00Z', machine_id='m1' WHERE id='victim'")
+        self.db.conn.commit()
+        st, res = self.call("POST", "/api/v1/inventory", {"host": {"hostname": "victim", "machine_id": "m2"},
+                                                          "components": []}, tok)
+        self.assertEqual(st, 403, res)
+
+    # --- HTTP layer
+    def test_body_not_read_before_auth(self):
+        out = self.raw(b"POST /api/v1/inventory HTTP/1.1\r\nHost: x\r\nContent-Length: 50000000\r\n\r\n")
+        self.assertRegex(out.split(b"\r\n", 1)[0], rb" (401|413) ")
+
+    def test_bad_content_length(self):
+        for cl in (b"-1", b"abc", b"1e9"):
+            out = self.raw(b"POST /api/v1/cycles HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " +
+                           self.admin.encode() + b"\r\nContent-Length: " + cl + b"\r\n\r\n")
+            self.assertIn(b" 400 ", out.split(b"\r\n", 1)[0], cl)
+
+    def test_slow_client_dropped(self):
+        t0 = time.time()
+        out = self.raw(b"GET /api/v1/health HTTP/1.1\r\nHost: x\r\n", wait=20)
+        self.assertLess(time.time() - t0, 15)
+        self.assertNotIn(b"<timeout>", out)
+
+    def test_json_nesting_bomb_is_400(self):
+        st, res = self.call("POST", "/api/v1/cycles", "[" * 100000, self.agent)
+        self.assertEqual(st, 400, res)
+
+    def test_500_does_not_leak_exception_text(self):
+        st, res = self.call("POST", "/api/v1/import", {"format": "nope"}, self.admin)
+        self.assertNotIn("Traceback", json.dumps(res))
+        if st == 500:
+            self.assertNotIn("nope", json.dumps(res))
+
+    def test_non_numeric_ids_are_4xx(self):
+        st, _ = self.call("POST", "/api/v1/mitigations/abc/retire", {"reason": "x"}, self.agent)
+        self.assertEqual(st, 400)
+
+    def test_login_csrf_refused(self):
+        st, _ = self.call("POST", "/ui/login", "token=" + self.admin,
+                          headers={"Origin": "http://evil.example", "Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 403)
+
+    def test_logout_revokes_session(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request("POST", "/ui/login", body="token=" + self.admin,
+                  headers={"Content-Type": "application/x-www-form-urlencoded"})
+        r = c.getresponse()
+        r.read()
+        cookie = r.getheader("Set-Cookie").split(";", 1)[0]
+        for path, expect in (("/ui", 200), ("/ui/logout", 302), ("/ui", 302)):
+            c.request("GET", path, headers={"Cookie": cookie})
+            r = c.getresponse()
+            r.read()
+            self.assertEqual(r.status, expect, path)
+        c.close()
+
+
+class ParserSecurityTest(unittest.TestCase):
+    def test_manifest_types_validated(self):
+        for bad in ("[]", '{"components": [1]}', '{"components": [{"name": "x"}]}', '{"host": "x"}',
+                    "{" * 50000):
+            with self.assertRaises(InventoryError, msg=bad[:30]):
+                parse_inventory_text(bad)
+
+    def test_control_characters_stripped(self):
+        m = parse_inventory_text(json.dumps({"components": [{"class": "package", "name": "a\r\nSubject: x",
+                                                             "version": "1"}], "warnings": [{}, "w\x00"]}))
+        self.assertNotIn("\n", m["components"][0]["name"])
+        self.assertEqual(m["warnings"], ["w "])
+
+    def test_owner_lookup_is_not_quadratic(self):
+        lines = ["#fleetvuln-inventory 1", "M\tos.id\tdebian", "M\tos.version_id\t12"]
+        lines += [f"P\tdpkg\tpkg{i}\t1.0-1\tamd64\tpkg{i}\t1.0-1" for i in range(20000)]
+        lines += [f"B\tnginx\t/usr/sbin/nginx{i}\tpkg{i}\tnginx version: nginx/1.0.0" for i in range(5000)]
+        t0 = time.time()
+        parse_collector_output("\n".join(lines))
+        self.assertLess(time.time() - t0, 10)
+
+    def test_glibc_regex_linear(self):
+        from fleetvuln.inventory import probe_version
+        t0 = time.time()
+        probe_version({"probe": "glibc", "output": "1" * 1500 + "x", "path": "/usr/bin/ldd", "owner": ""})
+        self.assertLess(time.time() - t0, 0.5)
+
+
+class RedactionTest(unittest.TestCase):
+    def test_webhook_url_redacted(self):
+        r = redact({"notify": {"chat": {"type": "webhook", "url": "https://hooks.example/T0/B0/secretpart"}}})
+        self.assertEqual(r["notify"]["chat"]["url"], "***")
+        self.assertEqual(redact({"url": "env:HOOK"})["url"], "env:HOOK")
+
+
+if __name__ == "__main__":
+    unittest.main()

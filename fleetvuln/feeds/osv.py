@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import urllib.parse
 import zipfile
 from typing import Iterable, Optional
@@ -20,6 +21,8 @@ from .base import FeedError, Source, is_distro_ecosystem, scheme_for_ecosystem
 
 DEFAULT_BASE = "https://osv-vulnerabilities.storage.googleapis.com"
 FULL_RESYNC_THRESHOLD = 4000
+_ECOSYSTEM = re.compile(r"[A-Za-z][A-Za-z0-9 .+_-]{0,40}")  # OSV names: Debian, crates.io, Rocky Linux, ...
+MAX_RECORD_BYTES = 32 << 20
 
 
 def vuln_ids_of(rec: dict) -> list[str]:
@@ -120,11 +123,14 @@ class OSVSource(Source):
             for p in d.get("patterns", []):
                 out.add(p.split(":", 1)[0])
         for r in self.db.q("SELECT DISTINCT ecosystem FROM components WHERE class='ecosystem' AND ecosystem IS NOT NULL"):
-            out.add(r["ecosystem"])
+            if _ECOSYSTEM.fullmatch(r["ecosystem"]):  # inventory is untrusted: no path tricks in feed URLs
+                out.add(r["ecosystem"])
         return sorted(out)
 
     def url(self, eco: str, leaf: str) -> str:
-        return f"{self.base}/{urllib.parse.quote(eco)}/{leaf}"
+        if not _ECOSYSTEM.fullmatch(eco):
+            raise FeedError(f"refusing OSV ecosystem name {eco[:60]!r}")
+        return f"{self.base}/{urllib.parse.quote(eco, safe='')}/{leaf}"
 
     def fleet_patterns(self) -> list[str]:
         """Distro ecosystem patterns used by the fleet (rows for other releases are not stored in full)."""
@@ -172,6 +178,8 @@ class OSVSource(Source):
             with self.db.tx():
                 for nm in names[i:i + batch]:
                     try:
+                        if zf.getinfo(nm).file_size > MAX_RECORD_BYTES:
+                            raise ValueError("record too large")
                         rec = json.loads(zf.read(nm))
                         changed += self.import_record(rec)
                         for a in rec.get("affected") or []:
