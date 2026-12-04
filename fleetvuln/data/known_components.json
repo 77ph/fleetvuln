@@ -35,7 +35,7 @@
   "varnishd":   {"probe": "varnishd -V", "regex": "varnish-([0-9][0-9.]*)", "upstream": "varnish", "cpe": ["varnish-cache:varnish_cache", "varnish_cache_project:varnish_cache"], "names": ["varnish"], "cna": ["varnish cache"]},
   "memcached":  {"probe": "memcached -V", "regex": "memcached\\s+([0-9][0-9.]*)", "cpe": ["memcached:memcached"], "names": ["memcached"], "cna": ["memcached"]},
   "rsync":      {"probe": "rsync --version", "regex": "version\\s+([0-9][0-9.]*)", "cpe": ["samba:rsync", "rsync_project:rsync"], "names": ["rsync"], "cna": ["rsync"]},
-  "xz":         {"probe": "xz --version", "regex": "xz \\(XZ Utils\\)\\s+([0-9][0-9.]*)", "cpe": ["tukaani:xz"], "names": ["xz-utils", "xz"], "cna": ["xz"]},
+  "xz":         {"probe": "xz --version", "regex": "xz \\(XZ Utils\\)\\s+([0-9][0-9A-Za-z.]*)", "cpe": ["tukaani:xz"], "names": ["xz-utils", "xz"], "cna": ["xz"]},
   "glibc":      {"probe": "ldd --version", "regex": "([0-9]+\\.[0-9]+)\\s*$", "cpe": ["gnu:glibc"], "names": ["glibc", "libc6"], "cna": ["glibc"]},
   "zabbix_agentd": {"probe": "zabbix_agentd -V", "regex": "\\(Zabbix\\)\\s+([0-9][0-9.]*)", "upstream": "zabbix", "cpe": ["zabbix:zabbix"], "names": ["zabbix-agent"], "cna": ["zabbix"]},
   "asterisk":   {"probe": "asterisk -V", "regex": "Asterisk\\s+([0-9][0-9.]*)", "cpe": ["sangoma:asterisk", "digium:asterisk"], "names": ["asterisk"], "cna": ["asterisk"]},

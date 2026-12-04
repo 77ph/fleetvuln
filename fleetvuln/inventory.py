@@ -26,6 +26,7 @@ from typing import Any, Optional
 
 from .db import Actor, Database, dumps, loads, now, parse_ts
 from .versions import _tokens as _version_tokens
+from .versions import compare
 
 DATA = os.path.join(os.path.dirname(__file__), "data")
 
@@ -304,7 +305,14 @@ def probe_components(p: dict, packages: Optional[list] = None) -> list[dict]:
         if pkg is not None and version and pv and not _versions_compatible(version, pv):
             same_product = upstream_identity(pkg.get("source_name") or pkg["name"])["upstream"] == ident["upstream"]
             probe = entry.get("probe", p["probe"])
-            if same_product:
+            newer, confident = compare("generic", version, pv)
+            if same_product and not (newer > 0 and confident):
+                # Binary reports an older or incomparable version than its package (pre-release snapshots,
+                # distro-patched builds keeping the original string): packaging, not a rebuild.  The package
+                # verdict, including distro backports, stays authoritative; the mismatch is only reported.
+                pkg.setdefault("extra", {})["binary_version_mismatch"] = {
+                    "path": p["path"], "binary_version": version, "package_upstream": pv}
+            elif same_product:
                 out.append({"class": "source-build", "name": ident["upstream"], "version": version, "path": p["path"],
                             "detection": f"binary self-report '{probe}' says {version}, but owning package "
                                          f"{pkg['name']} is {pkg['version']}: rebuilt or replaced in place",
