@@ -109,6 +109,7 @@ least-privilege tokens (`read`, `inventory`, `agent`, `admin`).
 
 * [docs/pilot.md](docs/pilot.md) — checklist for a first real deployment and how to report problems safely
 * [docs/agent-guide.md](docs/agent-guide.md) — running fleetvuln as an AI operator
+* [AGENTS.md](AGENTS.md) — rules for AI agents contributing code, tests or reviews
 * [docs/legacy-and-heterogeneous.md](docs/legacy-and-heterogeneous.md) — EOL systems, SSH-only hosts, appliances, source builds, air-gapped segments
 * [docs/architecture.md](docs/architecture.md) — data model, correlation rules, extension points
 * [docs/requirements-traceability.md](docs/requirements-traceability.md) — every requirement ID → code → test

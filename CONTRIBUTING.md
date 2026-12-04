@@ -7,6 +7,7 @@
   (`CVE-2099-*`) in `tests/`.
 * Frame issues and pull requests against requirement IDs from `REQUIREMENTS.md` where possible.
 * Run the tests: `cd tests && python3 -m unittest -v` (or `python3 -m pytest tests`).
+* AI coding agents: read [`AGENTS.md`](AGENTS.md) first.
 
 New advisory sources, collectors, correlation strategies and notifiers are plugins — see
 `docs/architecture.md#extension-points`. Distribution knowledge (EOL dates, codenames, ecosystem
