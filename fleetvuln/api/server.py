@@ -567,9 +567,13 @@ def h_findings(app: App, req: Request):
             d.pop("rationale", None)
         if fields:
             d = {k: d[k] for k in fields if k in d}
+        else:
+            for k in ("class", "weak_evidence", "via", "action"):  # derived: only on request, items stay as before
+                d.pop(k, None)
         return d
-    base = ("SELECT f.*, v.kev, v.summary AS vuln_summary, v.cvss_score FROM findings f LEFT JOIN vulns v ON v.id=f.vuln_id"
-            " LEFT JOIN hosts h ON h.id=f.host_id")
+    derived = ", ".join(f"{DIMENSIONS[k]} AS {k}" for k in ("class", "weak_evidence", "via", "action"))
+    base = (f"SELECT f.*, v.kev, v.summary AS vuln_summary, v.cvss_score, {derived}"
+            " FROM findings f LEFT JOIN vulns v ON v.id=f.vuln_id LEFT JOIN hosts h ON h.id=f.host_id")
     order = "f.seq" if req.qint("since_seq") is not None else "f.id"
     if req.qint("since_seq") is not None:
         where.append("f.seq > ?"); params.append(req.qint("since_seq"))

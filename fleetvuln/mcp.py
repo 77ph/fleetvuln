@@ -31,7 +31,7 @@ from urllib.parse import quote
 
 from . import __version__, auth
 from .api.server import ROUTES, APIError, App, Request
-from .db import Database
+from .db import Database, loads
 from .findings import TRANSITIONS
 from .query import DIMENSIONS
 
@@ -53,7 +53,7 @@ States: new -> triaged -> action-decided -> mitigated/remediated -> closed; defe
 S = {"type": "string"}
 I = {"type": "integer"}
 B = {"type": "boolean"}
-LIST = {"type": "string", "description": "comma-separated list"}
+LIST = {"type": ["string", "array"], "items": {"type": "string"}, "description": "comma-separated list or array"}
 STATES = sorted(TRANSITIONS)
 FINDING_FILTERS = {
     "verdict": LIST, "state": LIST, "priority": {**LIST, "description": "P1..P4 or below-threshold, comma list"},
@@ -177,7 +177,8 @@ class Pseudonyms:
     """Stable, keyed pseudonyms for host identities.  Without the server secret they cannot be reversed or
     linked to a host; with database access ``resolve`` maps them back."""
 
-    PATTERN = re.compile(r"\b(host|addr|mid)-[0-9a-f]{8}\b")
+    PATTERN = re.compile(r"\b(host|addr|mid|user)-[0-9a-f]{8}\b")
+    USER_KEYS = ("user", "username", "login")  # local account names, e.g. facts.collector.user
 
     def __init__(self, db: Database):
         self.db = db
@@ -190,7 +191,9 @@ class Pseudonyms:
     def _load(self) -> None:
         fwd: dict[str, str] = {}
         back: dict[str, str] = {}
-        for h in self.db.q("SELECT id, name, machine_id FROM hosts"):
+        for h in self.db.q("SELECT id, name, machine_id, facts FROM hosts"):
+            for u in _account_names(loads(h["facts"], {})):
+                fwd.setdefault(u, self.alias("user", u))
             a = self.alias("host", h["id"])
             back[a] = h["id"]
             fwd[h["id"]] = a
@@ -215,7 +218,16 @@ class Pseudonyms:
         if isinstance(obj, list):
             return [self.scrub(x) for x in obj]
         if isinstance(obj, dict):
-            return {self.scrub(k): (None if k == "reachability" and v else self.scrub(v)) for k, v in obj.items()}
+            out = {}
+            for k, v in obj.items():
+                if k == "reachability" and v:
+                    v = None
+                elif k in self.USER_KEYS and isinstance(v, str) and v:
+                    v = self.alias("user", v)
+                else:
+                    v = self.scrub(v)
+                out[self.scrub(k)] = v
+            return out
         return obj
 
     def unscrub(self, obj: Any) -> Any:
@@ -235,6 +247,23 @@ class Pseudonyms:
             if a == alias:
                 return real
         return None
+
+
+def _account_names(obj: Any, depth: int = 0) -> set:
+    """Values of user/username/login keys anywhere in a host's facts (e.g. the account the collector ran as)."""
+    out: set = set()
+    if depth > 6:
+        return out
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in Pseudonyms.USER_KEYS and isinstance(v, str) and len(v) >= 2:
+                out.add(v)
+            else:
+                out |= _account_names(v, depth + 1)
+    elif isinstance(obj, list):
+        for x in obj:
+            out |= _account_names(x, depth + 1)
+    return out
 
 
 # --------------------------------------------------------------------------- server
@@ -358,6 +387,8 @@ class MCPServer:
 def _qs(v: Any) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
+    if isinstance(v, (list, tuple)):  # list arguments may come as arrays or comma-separated strings
+        return ",".join(_qs(x) for x in v)
     return str(v)
 
 

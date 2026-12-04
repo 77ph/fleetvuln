@@ -14,7 +14,8 @@ from fleetvuln.api.server import ROUTES
 from fleetvuln.cycle import run_cycle
 from fleetvuln.db import SYSTEM
 
-REAL = ("legacy-app", "192.0.2.5", "192.0.2.6", "abc123")
+REAL = ("legacy-app", "192.0.2.5", "192.0.2.6", "abc123", "opsuser")
+INVENTORY = FAKE_DEBIAN_OUTPUT.replace("M\thostname\t", "M\tcollector.user\topsuser\nM\thostname\t", 1)
 
 
 class MCPTest(unittest.TestCase):
@@ -28,7 +29,7 @@ class MCPTest(unittest.TestCase):
                                         "kev": {"enabled": False}, "local": {"enabled": False}},
                               "hosts": [{"id": "legacy-app", "labels": {"exposure": "internet"},
                                          "reachability": {"method": "ssh", "target": "audit@192.0.2.5"}}]}, HUMAN)
-        inventory.ingest(cls.db, inventory.parse_inventory_text(FAKE_DEBIAN_OUTPUT), HUMAN, host_id="legacy-app")
+        inventory.ingest(cls.db, inventory.parse_inventory_text(INVENTORY), HUMAN, host_id="legacy-app")
         run_cycle(cls.db, cls.tmp, feeds=False, log=lambda m: None)
         cls.ro = auth.create_token(cls.db, "mcp-ro", ["read"], "ai", SYSTEM)
         cls.agent = auth.create_token(cls.db, "mcp-agent", ["read", "agent"], "ai", SYSTEM)
@@ -113,9 +114,28 @@ class MCPTest(unittest.TestCase):
         self.assertEqual(mcp.Pseudonyms(self.db).resolve(alias), "legacy-app")
         addr = mcp.Pseudonyms(self.db).alias("addr", "192.0.2.5")
         self.assertEqual(mcp.Pseudonyms(self.db).resolve(addr), "192.0.2.5")
+        user = mcp.Pseudonyms(self.db).alias("user", "opsuser")
+        self.assertIn(user, blob)  # the account the collector ran as
+        self.assertEqual(mcp.Pseudonyms(self.db).resolve(user), "opsuser")
         # opt-out for a local model
         err, h = self.call(self.srv(pseudonymize=False), "list_hosts")
         self.assertIn("legacy-app", json.dumps(h))
+
+    def test_fields_projection(self):
+        s = self.srv()
+        want = {"id", "class", "weak_evidence", "via", "host_id"}
+        for fields in ("id,class,weak_evidence,via,host_id", ["id", "class", "weak_evidence", "via", "host_id"]):
+            err, fl = self.call(s, "list_findings", fields=fields, limit=5)
+            self.assertFalse(err, fl)
+            self.assertTrue(fl["items"])
+            for i in fl["items"]:
+                self.assertEqual(set(i), want)
+                self.assertTrue(i["host_id"].startswith("host-"))
+        err, st = self.call(s, "findings_stats", by=["class", "verdict"])
+        self.assertEqual(st["by"], ["class", "verdict"])
+        # without fields, items keep their usual keys
+        err, fl = self.call(s, "list_findings", limit=1)
+        self.assertNotIn("class", fl["items"][0])
 
     def test_write_tools_need_flag_and_scope(self):
         err, body = self.call(self.srv(), "transition", finding_id=1, state="triaged", reason="x")
