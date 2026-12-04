@@ -22,6 +22,7 @@ doesn't have to discover CLI flags, read 100 KB documents or write SQL.
   to the model provider. So by default:
   - host ids, names and aliases become stable pseudonyms such as `host-1a2b3c4d`;
   - addresses become `addr-…` and machine-ids become `mid-…`;
+  - local account names, such as the account the collector ran as, become `user-…`;
   - reachability details are withheld.
 
   Pseudonyms are keyed with the server's secret. They are stable across calls and sessions, so the agent
@@ -89,8 +90,8 @@ A result larger than 200,000 characters is refused with a hint to narrow the que
 
 ## Limits of pseudonymisation
 
-- Pseudonyms replace the host identities fleetvuln knows: host id, name, collected hostnames and FQDNs,
-  addresses, and machine-id. They do not cover identities it doesn't know about. Examples: a customer
+- Pseudonyms replace the identities fleetvuln knows: host id, name, collected hostnames and FQDNs,
+  addresses, machine-id, and account names in host facts (`user`, `username` and `login` keys). They do not cover identities it doesn't know about. Examples: a customer
   name inside a label value, a path that contains an organisation name, or a banner.
 - Labels are kept, because policy reasoning needs them. Don't put personal or customer names in labels if
   the model must not see them.
