@@ -11,6 +11,10 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: tag matches the package version
+        run: |
+          v=$(python3 -c 'import fleetvuln; print(fleetvuln.__version__)')
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != fleetvuln.__version__ $v"; exit 1; }
       - name: guards
         run: |
           python3 tools/check-supply-chain.py
