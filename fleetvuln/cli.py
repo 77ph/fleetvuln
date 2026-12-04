@@ -311,7 +311,8 @@ def cmd_token(args):
     actor = _human()
     if args.token_cmd == "create":
         tok = auth.create_token(db, args.name, args.scopes.split(","), args.kind, actor, host=args.host)
-        _out(args, {"token": tok, "name": args.name, "scopes": args.scopes, "kind": args.kind, "host": args.host,
+        tid = db.one("SELECT id FROM tokens WHERE hash=?", (auth._hash(tok),))["id"]
+        _out(args, {"token": tok, "id": tid, "name": args.name, "scopes": args.scopes, "kind": args.kind, "host": args.host,
                     "note": "shown once" + ("" if args.host or args.scopes != "inventory" else
                                             "; unbound inventory token: binds to the first NEW host it reports")})
     elif args.token_cmd == "list":
