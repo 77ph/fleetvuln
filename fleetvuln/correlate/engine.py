@@ -488,7 +488,14 @@ class Correlator:
             ident = upstream_identity(c["upstream"] or c["name"])
             words = {w for w in [ident["upstream"], c["name"], *ident["cna"]] if w and len(w) >= 4}
             if words:
-                targets[c["id"]] = re.compile(r"\b(" + "|".join(re.escape(w) for w in sorted(words)) + r")\b", re.I)
+                alt = "|".join(re.escape(w) for w in sorted(words))
+                # the product must be the *subject* of the flaw, not merely mentioned (e.g. as one of the
+                # tools another product can be tricked into running):
+                #   "... in|of|within|affecting <product> ..."  or  "<product> [version] <digit>" /
+                #   "<product> before|through|prior to|up to|<|<= [version] <digit>"
+                targets[c["id"]] = re.compile(
+                    r"\b(?:in|of|within|affect(?:s|ing)?)\s+(?:the\s+)?(" + alt + r")\b"
+                    r"|\b(" + alt + r")\s+(?:(?:before|through|prior\s+to|up\s+to|<=?|versions?)\s+)*v?\d", re.I)
         if not targets:
             return {}
         out: dict[tuple, list] = {}
