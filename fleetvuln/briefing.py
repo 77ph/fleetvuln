@@ -233,3 +233,25 @@ def build(db: Database, since: Optional[int] = None, limit: int = 40) -> dict:
         "policy_drift": drift,
         "hints": hints,
     }
+
+
+COMPACT_UNIT_KEYS = ("priority", "action", "target", "to", "vuln_count", "finding_count", "kev", "max_severity")
+
+
+def compact(b: dict) -> dict:
+    """The briefing without per-item detail: counts, health, and one line per decision unit.  For agents and
+    dashboards that need the state of the fleet, not every finding id (the full briefing can run to 100 KB)."""
+    return {
+        "generated_at": b["generated_at"], "cursor": b["cursor"],
+        "last_cycle": {k: b["last_cycle"].get(k) for k in ("id", "status", "started_at", "finished_at")}
+        if b.get("last_cycle") else None,
+        "summary": b["summary"],
+        "needs_decision": [dict({k: u.get(k) for k in COMPACT_UNIT_KEYS}, host_count=len(u.get("hosts") or []))
+                           for u in b["needs_decision"]],
+        "state_changes": len(b["state_changes"]) if isinstance(b["state_changes"], list) else b["state_changes"],
+        "review_due": len(b["review_due"]), "mitigations_review_due": len(b["mitigations_review_due"]),
+        "escalations": len(b["escalations"]),
+        "coverage_gaps": {k: v for k, v in b["coverage_gaps"].items() if v},
+        "feed_health": b["feed_health"], "policy_drift": b["policy_drift"], "hints": b["hints"],
+        "compact": True,
+    }

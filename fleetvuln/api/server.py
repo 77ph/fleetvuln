@@ -36,6 +36,7 @@ from ..db import Actor, Database, dumps, loads, now, redact
 from ..findings import OPEN_STATES, TRANSITIONS, Findings, LifecycleError, finding_dict
 from ..inventory import InventoryError
 from ..policy import effective_for_host, load_policy, validate_policy
+from ..query import DIMENSIONS, QueryError, finding_stats, finding_where
 
 
 class APIError(Exception):
@@ -234,9 +235,11 @@ def h_openapi(app: App, req: Request):
 # --------------------------------------------------------------------------- briefing / cycles
 
 @route("GET", "/api/v1/briefing", "read", "Consumption-ready per-cycle briefing",
-       params={"since": "change cursor (seq); default: start of the latest cycle", "limit": "max remediation units (40)"})
+       params={"since": "change cursor (seq); default: start of the latest cycle", "limit": "max remediation units (40)",
+               "compact": "bool: counts and one line per decision unit, no per-finding detail"})
 def h_briefing(app: App, req: Request):
-    return 200, briefing.build(app.db, since=req.qint("since"), limit=req.qint("limit", 40))
+    b = briefing.build(app.db, since=req.qint("since"), limit=req.qint("limit", 40))
+    return 200, briefing.compact(b) if req.qbool("compact") else b
 
 
 def _run_cycle_bg(app: App, feeds: bool, collect: bool) -> None:
@@ -541,36 +544,20 @@ def h_explain(app: App, req: Request):
 
 # --------------------------------------------------------------------------- findings
 
-FINDING_FILTERS = {"state": "state", "verdict": "verdict", "priority": "priority", "host": "host_id", "vuln": "vuln_id",
-                   "applicability": "applicability", "strategy": "strategy"}
-
 
 @route("GET", "/api/v1/findings", "read", "Query findings",
        params={"state": "comma list", "verdict": "comma list", "priority": "P1..P4|below-threshold", "host": "",
                "vuln": "", "open": "bool", "kev": "bool", "miss": "bool", "since_seq": "delta cursor",
                "component": "substring of component key", "label": "key:value", "applicability": "", "strategy": "",
-               "full": "bool: include explanation (default true)"})
+               "class": "component class (kernel, package, ...)", "weak_evidence": "unbounded|subsystem-absent|...",
+               "via": "fix source", "action": "remediation action", "severity": "", "effective_severity": "",
+               "summary": "substring of the advisory summary",
+               "full": "bool: include explanation (default true)",
+               "fields": "comma list: return only these keys per item (compact output)"})
 def h_findings(app: App, req: Request):
-    where, params = [], []
-    for qn, col in FINDING_FILTERS.items():
-        vals = req.qlist(qn)
-        if vals:
-            where.append(f"f.{col} IN ({','.join('?' * len(vals))})"); params += vals
-    if req.qbool("open"):
-        where.append(f"f.state IN ({','.join('?' * len(OPEN_STATES))})"); params += list(OPEN_STATES)
-    elif req.qbool("open") is False:
-        where.append(f"f.state NOT IN ({','.join('?' * len(OPEN_STATES))})"); params += list(OPEN_STATES)
-    if req.qbool("miss"):
-        where.append("f.miss=1")
-    if req.qbool("kev") is not None:
-        where.append("COALESCE(v.kev,0)=?"); params.append(int(req.qbool("kev")))
-    if req.q("component"):
-        where.append("f.component_key LIKE ?"); params.append(f"%{req.q('component')}%")
-    for lab in req.qlist("label"):
-        if ":" in lab:
-            k, v = lab.split(":", 1)
-            where.append("json_extract(h.labels, ?) = ?"); params += [f"$.{k}", v]
+    where, params = _finding_filters(req)
     full = req.qbool("full") is not False
+    fields = req.qlist("fields")
 
     def tr(r):
         d = finding_dict(r)
@@ -578,6 +565,8 @@ def h_findings(app: App, req: Request):
         if not full:
             d.pop("explanation", None)
             d.pop("rationale", None)
+        if fields:
+            d = {k: d[k] for k in fields if k in d}
         return d
     base = ("SELECT f.*, v.kev, v.summary AS vuln_summary, v.cvss_score FROM findings f LEFT JOIN vulns v ON v.id=f.vuln_id"
             " LEFT JOIN hosts h ON h.id=f.host_id")
@@ -595,6 +584,24 @@ def h_findings(app: App, req: Request):
     keycol = "seq" if order == "f.seq" else "id"
     return 200, {"items": [tr(r) for r in rows], "count": len(rows),
                  "next_cursor": enc_cursor({"after": rows[-1][keycol]}) if more else None, "seq": app.db.current_seq()}
+
+
+def _finding_filters(req: Request) -> tuple[list, list]:
+    try:
+        return finding_where(req.qlist, req.qbool, req.q)
+    except QueryError as e:
+        raise APIError(400, "invalid_parameter", str(e))
+
+
+@route("GET", "/api/v1/findings/stats", "read", "Grouped finding counts (same filters as /findings)",
+       params={"by": "comma list of up to 4 dimensions: " + ", ".join(DIMENSIONS), "top": "max groups (default 50)",
+               "...": "every /findings filter"})
+def h_finding_stats(app: App, req: Request):
+    where, params = _finding_filters(req)
+    try:
+        return 200, finding_stats(app.db, req.qlist("by"), where, params, top=req.qint("top", 50))
+    except QueryError as e:
+        raise APIError(400, "invalid_parameter", str(e))
 
 
 @route("GET", "/api/v1/findings/{finding_id}", "read", "Finding with explanation, rationale and full audit trail")
