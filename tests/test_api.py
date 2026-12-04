@@ -262,6 +262,7 @@ class CollectorTest(unittest.TestCase):
 
 
 class ConfigTest(unittest.TestCase):
+    @unittest.skipIf(config.tomllib is None, "TOML config needs Python 3.11+")
     def test_example_config_applies_and_roundtrips(self):
         with TempDir() as tmp:
             db = make_db(tmp)

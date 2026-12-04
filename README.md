@@ -1,5 +1,7 @@
 # fleetvuln
 
+[![tests](https://github.com/77ph/fleetvuln/actions/workflows/tests.yml/badge.svg)](https://github.com/77ph/fleetvuln/actions/workflows/tests.yml) · status: 0.1 alpha
+
 **Self-hosted CVE monitoring and triage for heterogeneous, legacy-laden Linux fleets.**
 
 fleetvuln turns the daily firehose of published CVEs into a small, explainable, per-fleet queue of
@@ -51,7 +53,7 @@ accept risk above `P4`.
 ## Quick start
 
 ```sh
-git clone https://github.com/<you>/fleetvuln && cd fleetvuln
+git clone https://github.com/77ph/fleetvuln && cd fleetvuln
 export FLEETVULN_HOME=/var/lib/fleetvuln
 
 python3 -m fleetvuln init --config examples/fleet.toml   # prints an admin (human) and an agent (AI) token once
