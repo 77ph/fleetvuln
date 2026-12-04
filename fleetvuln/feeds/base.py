@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import io
 import os
+import random
 import shutil
 import time
 import urllib.error
@@ -28,11 +29,25 @@ class FeedError(RuntimeError):
     pass
 
 
+def backoff_delay(attempt: int, base: float = 2.0, cap: float = 60.0, retry_after: Optional[str] = None) -> float:
+    """Exponential backoff with full jitter (attempt 0, 1, 2, ...): uniform(0, min(cap, base * 2**attempt)).
+
+    A server's Retry-After (seconds) is honoured as a floor, capped at 5 minutes.
+    """
+    delay = random.uniform(0, min(cap, base * (2 ** attempt)))
+    if retry_after and retry_after.strip().isdigit():
+        delay = max(delay, min(300.0, float(retry_after.strip())))
+    return delay
+
+
 class Fetcher:
-    def __init__(self, timeout: int = 120, retries: int = 3, offline: bool = False):
+    RETRY_HTTP = (408, 425, 429, 500, 502, 503, 504)
+
+    def __init__(self, timeout: int = 120, retries: int = 5, offline: bool = False, sleep=time.sleep):
         self.timeout = timeout
         self.retries = retries
         self.offline = offline
+        self.sleep = sleep  # injectable for tests
 
     def open(self, url: str, headers: Optional[dict] = None):
         if self.offline and not url.startswith("file:"):
@@ -44,14 +59,15 @@ class Fetcher:
                 return urllib.request.urlopen(req, timeout=self.timeout)
             except urllib.error.HTTPError as e:
                 last = e
-                if e.code in (403, 429, 500, 502, 503, 504):
-                    time.sleep(min(30, 6 * (attempt + 1)))
-                    continue
-                raise FeedError(f"{url}: HTTP {e.code}") from e
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                if e.code not in self.RETRY_HTTP:
+                    raise FeedError(f"{url}: HTTP {e.code}") from e
+                if attempt < self.retries - 1:
+                    self.sleep(backoff_delay(attempt, retry_after=e.headers.get("Retry-After") if e.headers else None))
+            except (urllib.error.URLError, OSError) as e:  # DNS, refused, reset, connect timeout
                 last = e
-                time.sleep(3 * (attempt + 1))
-        raise FeedError(f"{url}: {last}")
+                if attempt < self.retries - 1:
+                    self.sleep(backoff_delay(attempt))
+        raise FeedError(f"{url}: {last} ({self.retries} attempts)")
 
     def _read_retrying(self, url: str, consume, headers: Optional[dict] = None):
         """open() retries connecting; a timeout or reset while reading the body is retried here."""
@@ -62,7 +78,7 @@ class Fetcher:
             except OSError as e:  # TimeoutError, ConnectionResetError, ... while reading
                 if attempt == self.retries - 1:
                     raise FeedError(f"{url}: {type(e).__name__} while reading ({self.retries} attempts)") from e
-                time.sleep(5 * (attempt + 1))
+                self.sleep(backoff_delay(attempt))
 
     def get_bytes(self, url: str, headers: Optional[dict] = None) -> bytes:
         data = self._read_retrying(url, lambda r: r.read(), headers)

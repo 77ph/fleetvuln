@@ -287,37 +287,43 @@ class NotifyTest(unittest.TestCase):
 
 
 class FetchRetryTest(unittest.TestCase):
+    class Resp:
+        def __init__(self, fail):
+            self.fail = fail
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, *a):
+            if self.fail:
+                raise TimeoutError("The read operation timed out")
+            return b"ok"
+
     def test_read_timeout_is_retried(self):
         import fleetvuln.feeds.base as base
+        calls, slept = [], []
+        f = base.Fetcher(retries=3, sleep=slept.append)
+        f.open = lambda url, headers=None: (calls.append(1), self.Resp(len(calls) < 2))[1]
+        self.assertEqual(f.get_bytes("https://feed.example/x.json"), b"ok")
+        self.assertEqual(len(slept), 1)
+        calls.clear()
+        f.open = lambda url, headers=None: (calls.append(1), self.Resp(True))[1]
+        with self.assertRaises(base.FeedError):
+            f.get_bytes("https://feed.example/x.json")
+        self.assertEqual(len(calls), 3)
 
-        class Resp:
-            def __init__(self, fail):
-                self.fail = fail
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def read(self, *a):
-                if self.fail:
-                    raise TimeoutError("The read operation timed out")
-                return b"ok"
-        calls = []
-        f = base.Fetcher(retries=3)
-        f.open = lambda url, headers=None: (calls.append(1), Resp(len(calls) < 2))[1]
-        orig = base.time.sleep
-        base.time.sleep = lambda s: None
-        try:
-            self.assertEqual(f.get_bytes("https://feed.example/x.json"), b"ok")
-            calls.clear()
-            f.open = lambda url, headers=None: (calls.append(1), Resp(True))[1]
-            with self.assertRaises(base.FeedError):
-                f.get_bytes("https://feed.example/x.json")
-            self.assertEqual(len(calls), 3)
-        finally:
-            base.time.sleep = orig
+    def test_backoff_is_exponential_jittered_and_capped(self):
+        from fleetvuln.feeds.base import backoff_delay
+        for attempt in range(8):
+            d = [backoff_delay(attempt) for _ in range(200)]
+            self.assertTrue(all(0 <= x <= min(60, 2 * 2 ** attempt) for x in d), attempt)
+        self.assertGreater(max(backoff_delay(5) for _ in range(200)), 8)   # grows
+        self.assertGreater(len({round(backoff_delay(3), 3) for _ in range(50)}), 10)  # jittered
+        self.assertGreaterEqual(backoff_delay(0, retry_after="30"), 30)     # Retry-After is a floor
+        self.assertLessEqual(backoff_delay(0, retry_after="99999"), 300)    # ... capped
 
 
 class RedactionTest(unittest.TestCase):
