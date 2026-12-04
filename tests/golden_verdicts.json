@@ -9,6 +9,15 @@
   "vuln_id": "CVE-2099-0001"
  },
  {
+  "component_key": "package:apk:libssl3:",
+  "fix_version": "3.3.3",
+  "host_id": "alpine",
+  "priority": "P3",
+  "strategy": "upstream",
+  "verdict": "affected",
+  "vuln_id": "CVE-2099-0008"
+ },
+ {
   "component_key": "package:rpm:openssl:",
   "fix_version": "1.0.1g",
   "host_id": "centos6-eol",
