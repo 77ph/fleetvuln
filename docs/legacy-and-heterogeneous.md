@@ -107,8 +107,8 @@ with the owning package:
 | Situation | Result |
 |---|---|
 | versions agree (incl. distro forms like `5.1` vs `5.1.16`, `+really` reverts) | nothing extra: the package is authoritative |
-| same product, binary reports an *older* or incomparable version | **packaging, not a rebuild** (pre-release snapshots, patched builds keeping the original string): the package verdict and its backports stay authoritative; listed as informational `binary-reports-older-version` |
-| same product, binary *confidently newer* | **rebuilt in place**: a source-build component with the binary's version; the package component is marked superseded and no longer produces findings |
+| same product, binary reports an older, incomparable or only patch-level-newer version (same major.minor) | **packaging, not a rebuild** (pre-release snapshots, patched builds keeping the original string, distributions shipping upstream patch levels such as a bash X.Y.N package whose binary reports X.Y.N+2): the package verdict and its backports stay authoritative; listed as informational `binary-version-differs-within-packaging` |
+| same product, binary on a *newer major.minor release line* | **rebuilt in place**: a source-build component with the binary's version; the package component is marked superseded and no longer produces findings |
 | owned by a different product's package (an app shipping its own interpreter) | **bundled copy**: an extra source-build component; the package is still evaluated |
 | build string shows a statically vendored TLS library | **vendored library**: its own source-build component |
 

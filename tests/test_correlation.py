@@ -221,7 +221,7 @@ class TestLegacy(Base):
         inventory.ingest_text(self.db, out, AI, host_id="snap")
         self.assertEqual(self.db.one("SELECT COUNT(*) n FROM components WHERE host_id='snap' AND class='source-build'")["n"], 0)
         kinds = [d["kind"] for d in coverage(self.db)["package_binary_drift"] if d["host"] == "snap"]
-        self.assertEqual(kinds, ["binary-reports-older-version"])
+        self.assertEqual(kinds, ["binary-version-differs-within-packaging"])
 
     def test_rebuild_detected_later_closes_stale_package_findings(self):
         """The package version produced findings; a later collection reveals the binary was rebuilt
@@ -266,6 +266,12 @@ class TestLegacy(Base):
         self.assertEqual([(c["name"], c["version"]) for c in got], [("python", "3.13.11")])
         self.assertEqual(got[0]["extra"]["bundled_in_package"], "vendor-cli")
         self.assertNotIn("superseded_by_binary", app[0].get("extra", {}), "the other product's package stays evaluated")
+        sh = [{"class": "package", "pkg_type": "deb", "name": "bash", "source_name": "bash", "version": "4.9.10-2ubuntu1.3"}]
+        self.assertEqual(probe_components({"probe": "bash", "path": "/bin/bash", "owner": "bash",
+                                           "output": "GNU bash, version 4.9.12(1)-release"}, sh), [],
+                         "distro-shipped upstream patch level (same major.minor) is not a rebuild")
+        self.assertNotIn("superseded_by_binary", sh[0]["extra"])
+        self.assertIn("binary_version_mismatch", sh[0]["extra"])
 
 class TestLifecycle(Base):
     def setUp(self):
