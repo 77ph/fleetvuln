@@ -1,0 +1,119 @@
+[
+ {
+  "component_key": "package:apk:libssl3:",
+  "fix_version": "3.3.2-r1",
+  "host_id": "alpine",
+  "priority": "P3",
+  "strategy": "distro-package",
+  "verdict": "affected",
+  "vuln_id": "CVE-2099-0001"
+ },
+ {
+  "component_key": "package:rpm:openssl:",
+  "fix_version": "1.0.1g",
+  "host_id": "centos6-eol",
+  "priority": "P3",
+  "strategy": "upstream",
+  "verdict": "possibly-affected",
+  "vuln_id": "CVE-2014-99999"
+ },
+ {
+  "component_key": "package:rpm:openssl:",
+  "fix_version": "1.0.2zg",
+  "host_id": "centos6-eol",
+  "priority": "P3",
+  "strategy": "upstream",
+  "verdict": "affected",
+  "vuln_id": "CVE-2099-0001"
+ },
+ {
+  "component_key": "package:rpm:openssl:",
+  "fix_version": "1.0.2zz",
+  "host_id": "centos6-eol",
+  "priority": "P2",
+  "strategy": "upstream",
+  "verdict": "affected",
+  "vuln_id": "CVE-2099-0005"
+ },
+ {
+  "component_key": "kernel:running",
+  "fix_version": "6.1.119",
+  "host_id": "custom-kernel",
+  "priority": "P3",
+  "strategy": "upstream",
+  "verdict": "affected",
+  "vuln_id": "CVE-2099-0004"
+ },
+ {
+  "component_key": "kernel:running",
+  "fix_version": "6.1.119-1",
+  "host_id": "deb12-kernel",
+  "priority": "P3",
+  "strategy": "distro-package",
+  "verdict": "affected",
+  "vuln_id": "CVE-2099-0004"
+ },
+ {
+  "component_key": "package:deb:libssl3:amd64",
+  "fix_version": "3.0.7-1+deb12u5",
+  "host_id": "deb12-unpatched",
+  "priority": "P3",
+  "strategy": "distro-package",
+  "verdict": "affected",
+  "vuln_id": "CVE-2099-0001"
+ },
+ {
+  "component_key": "package:deb:openssh-server:amd64",
+  "fix_version": "1:9.2p1-2+deb12u3",
+  "host_id": "deb12-unpatched",
+  "priority": "P1",
+  "strategy": "distro-package",
+  "verdict": "affected",
+  "vuln_id": "CVE-2099-0002"
+ },
+ {
+  "component_key": "package:deb:zlib1g:amd64",
+  "fix_version": null,
+  "host_id": "deb12-unpatched",
+  "priority": "P4",
+  "strategy": "distro-package",
+  "verdict": "affected",
+  "vuln_id": "CVE-2099-0006"
+ },
+ {
+  "component_key": "package:rpm:openssl:",
+  "fix_version": "1:3.0.7-28.el9_4",
+  "host_id": "rocky-old",
+  "priority": "P3",
+  "strategy": "distro-package",
+  "verdict": "affected",
+  "vuln_id": "CVE-2099-0001"
+ },
+ {
+  "component_key": "source-build::haproxy:/usr/local/sbin/haproxy",
+  "fix_version": null,
+  "host_id": "srcbuilds",
+  "priority": "P4",
+  "strategy": "upstream",
+  "verdict": "possibly-affected",
+  "vuln_id": "CVE-2099-0007"
+ },
+ {
+  "component_key": "source-build::nginx:/opt/nginx/sbin/nginx",
+  "fix_version": "1.27.3",
+  "host_id": "srcbuilds",
+  "priority": "P2",
+  "strategy": "upstream",
+  "verdict": "affected",
+  "vuln_id": "CVE-2099-0003"
+ },
+ {
+  "component_key": "source-build::openssl:/usr/local/ssl",
+  "fix_version": "3.0.8",
+  "host_id": "srcbuilds",
+  "priority": "P3",
+  "strategy": "upstream",
+  "verdict": "affected",
+  "vuln_id": "CVE-2099-0001"
+ }
+]

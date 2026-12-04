@@ -1,0 +1,15 @@
+# Security-critical paths: changes need the owner's review.
+# The collector runs (often via sudo) on every host of a fleet; feeds/correlation decide what is reported.
+*                                  @77ph
+/fleetvuln/collectors/             @77ph
+/fleetvuln/collect.py              @77ph
+/fleetvuln/feeds/                  @77ph
+/fleetvuln/correlate/              @77ph
+/fleetvuln/data/                   @77ph
+/fleetvuln/plugins.py              @77ph
+/fleetvuln/auth.py                 @77ph
+/fleetvuln/api/                    @77ph
+/fleetvuln/notify.py               @77ph
+/tests/golden_verdicts.json        @77ph
+/tools/                            @77ph
+/.github/                          @77ph

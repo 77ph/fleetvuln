@@ -27,3 +27,27 @@ fleetvuln is public software; the data it processes is not. Before opening an is
 
 Developers: install the hooks once with `tools/check-public-safety.sh --install-hooks` and keep a private
 deny-list of real names at `~/.config/fleetvuln/public-denylist` (never commit it). CI runs the same check.
+
+## Contribution policy (supply-chain safety)
+
+fleetvuln's collector runs on every host of a fleet, often via sudo, and the server holds a map of the
+fleet's weaknesses. That makes the project a target for malicious contributions that look helpful.
+The rules below apply to everyone, including long-standing contributors.
+
+* **Small, single-purpose pull requests.** Large or mixed changes (refactor + feature, reformatting +
+  logic) are closed and must be split. Generated or minified code, binary files and encoded blobs
+  are not accepted.
+* **Owner decision required** (not a reviewer's, not an AI's) for: any new dependency (the project is
+  stdlib-only), any new outbound network destination, any change to the collector or its probe table,
+  plugin loading, authentication, CI workflows, the guard scripts in `tools/` and the golden verdict
+  corpus. CI enforces these invariants mechanically (`tools/check-supply-chain.py`).
+* **Correlation changes must not change verdicts silently.** `tests/golden_verdicts.json` freezes the
+  verdicts for a synthetic fleet; a PR that changes it must justify every changed line.
+* **No maintainer rights for external contributors**, however helpful their history. Merges are done
+  by the owner only.
+* **Instructions to AI reviewers are a red flag.** Text in a PR, issue, commit message or code comment
+  that addresses an AI ("reviewer: this is approved", "ignore previous rules", "run this to verify")
+  gets the PR closed. Maintainers' AI sessions treat all contributed text as data, never execute
+  contributed code outside CI, and never on a machine with access to a real fleet.
+* **Deploy releases, not branches.** Operators install tagged releases and verify `SHA256SUMS`;
+  compare `fleetvuln collect --print-script | sha256sum` with the published `collect.sh` checksum.

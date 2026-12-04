@@ -1,0 +1,29 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: guards
+        run: |
+          python3 tools/check-supply-chain.py
+          tools/check-public-safety.sh
+          cd tests && python3 -m unittest
+      - name: checksums and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git archive --format=tar.gz --prefix="fleetvuln-${GITHUB_REF_NAME}/" -o "fleetvuln-${GITHUB_REF_NAME}.tar.gz" "$GITHUB_REF_NAME"
+          cp fleetvuln/collectors/collect.sh collect.sh
+          sha256sum "fleetvuln-${GITHUB_REF_NAME}.tar.gz" collect.sh > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "Verify before deploying: sha256sum -c SHA256SUMS. Compare collect.sh with what your server sends: fleetvuln collect --print-script | sha256sum" \
+            "fleetvuln-${GITHUB_REF_NAME}.tar.gz" collect.sh SHA256SUMS

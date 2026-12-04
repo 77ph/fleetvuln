@@ -26,3 +26,10 @@ Reporting a vulnerability in fleetvuln itself: please open a private security ad
 addresses, machine-ids, inventories, which vulnerabilities affect which of your machines, or names of
 organisations and people. Reproduce problems with synthetic data (`*.example.internal`, RFC 5737 addresses,
 fictitious `CVE-2099-*` fixtures). If a problem cannot be shown without real data, send it privately.
+
+**Supply chain.** The project is stdlib-only (no third-party runtime dependencies). `main` is protected
+(pull requests, required CI, no force-push, rules apply to administrators too); CI actions are pinned to
+commit SHAs and run with read-only permissions; `tools/check-supply-chain.py` mechanically rejects new
+dependencies, new network destinations, dynamic code execution, unsafe collector changes, Trojan-Source
+characters and encoded blobs; a golden verdict corpus guards against silent false negatives. Releases
+publish SHA256 checksums of the source archive and the collector. See CONTRIBUTING for the policy.

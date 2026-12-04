@@ -2,14 +2,24 @@ name: tests
 on:
   push:
   pull_request:
+permissions:
+  contents: read
+
 jobs:
   public-safety:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - run: tools/check-public-safety.sh
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: python3 tools/check-supply-chain.py
+      - name: the guard still catches planted malicious changes
+        run: python3 tests/supply_chain_selftest.py
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -17,8 +27,8 @@ jobs:
       matrix:
         python: ["3.10", "3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python }}
       - name: shells for the collector test
@@ -30,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     container: python:3.9-slim
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: apt-get update -qq && apt-get install -y -qq dash busybox >/dev/null
       - run: cd tests && python -m unittest -v
   collector-legacy:
@@ -40,7 +50,7 @@ jobs:
       matrix:
         image: ["centos:7", "debian:10", "ubuntu:16.04", "alpine:3.12", "rockylinux:9", "busybox:latest"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: run collect.sh inside ${{ matrix.image }}
         run: |
           docker run --rm -i --entrypoint /bin/sh ${{ matrix.image }} -s < fleetvuln/collectors/collect.sh > inv.txt
