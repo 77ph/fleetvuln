@@ -18,8 +18,11 @@ import base64
 import hashlib
 import json
 import re
+import sqlite3
 import ssl
+import sys
 import threading
+import time
 import traceback
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -68,9 +71,12 @@ class Request:
         if v is None or v == "":
             return default
         try:
-            return int(v)
+            n = int(v)
         except ValueError:
             raise APIError(400, "invalid_parameter", f"'{name}' must be an integer")
+        if not -(1 << 62) < n < (1 << 62):
+            raise APIError(400, "invalid_parameter", f"'{name}' is out of range")
+        return n
 
     @property
     def json(self) -> dict:
@@ -80,8 +86,8 @@ class Request:
             else:
                 try:
                     self._json = json.loads(self.body)
-                except ValueError as e:
-                    raise APIError(400, "invalid_json", f"request body is not valid JSON: {e}")
+                except (ValueError, RecursionError) as e:
+                    raise APIError(400, "invalid_json", f"request body is not valid JSON: {str(e)[:120]}")
                 if not isinstance(self._json, dict):
                     raise APIError(400, "invalid_json", "request body must be a JSON object")
         return self._json
@@ -337,13 +343,26 @@ def h_host(app: App, req: Request):
 def h_host_put(app: App, req: Request):
     b = dict(req.json)
     b["id"] = req.params["host_id"]
+    for k, typ in (("name", str), ("kind", str), ("labels", dict), ("groups", list), ("reachability", dict),
+                   ("owner", str)):
+        if k in b and b[k] is not None and not isinstance(b[k], typ):
+            raise APIError(400, "invalid_value", f"'{k}' must be a {typ.__name__}")
+    if b.get("kind") not in (None, "host", "image", "appliance"):
+        raise APIError(400, "invalid_value", "'kind' must be host, image or appliance")
     old = app.db.one("SELECT * FROM hosts WHERE id=?", (b["id"],))
+    if "reachability" in b and "admin" not in req.actor.scopes and \
+            (b["reachability"] or {}) != (loads(old["reachability"], {}) if old else {}):
+        # how the server connects to a host (ssh target, jump host, identity, image) is an operator decision
+        raise APIError(403, "forbidden", "changing reachability requires the 'admin' scope")
     if old:
         for k, col in (("labels", "labels"), ("groups", "groups_"), ("reachability", "reachability")):
             b.setdefault(k, loads(old[col], None))
         b.setdefault("name", old["name"])
         b.setdefault("kind", old["kind"])
-    cfgmod.upsert_host_meta(app.db, b, req.actor)
+    try:
+        cfgmod.upsert_host_meta(app.db, b, req.actor)
+    except cfgmod.ConfigError as e:
+        raise APIError(422, "invalid_host", str(e))
     return 200, host_dict(app.db.one("SELECT * FROM hosts WHERE id=?", (b["id"],)), stale_days=app.stale_days())
 
 
@@ -377,9 +396,35 @@ def h_components(app: App, req: Request):
        body={"_": "text/plain collector output, or application/json manifest {host, os, kernel, components, mode, origin}"})
 def h_inventory(app: App, req: Request):
     text = req.body.decode("utf-8", "replace")
+    actor = req.actor
     try:
-        res = inventory.ingest_text(app.db, text, req.actor, host_id=req.q("host_id"),
-                                    origin=req.q("origin", "collector"))
+        if "agent" in actor.scopes:
+            res = inventory.ingest_text(app.db, text, actor, host_id=req.q("host_id"),
+                                        origin=req.q("origin", "collector"))
+        else:
+            # push collector (inventory-only token): it reports what it sees on ONE host and decides nothing
+            manifest = inventory.restrict_push_manifest(inventory.parse_inventory_text(text))
+            if actor.bound_host:
+                if req.q("host_id") not in (None, "", actor.bound_host):
+                    raise APIError(403, "forbidden", f"this token may only submit inventory for host {actor.bound_host!r}")
+                hid = actor.bound_host
+            else:
+                if req.q("host_id"):
+                    raise APIError(403, "forbidden", "an unbound inventory token cannot choose the host id")
+                hid = inventory.resolve_host_id(app.db, manifest, None)
+                old = app.db.one("SELECT machine_id, last_inventory_at FROM hosts WHERE id=?", (hid,))
+                mid = ((manifest.get("host") or {}).get("machine_id") or "").strip()
+                # an unbound token may claim: a new host, a host the operator declared but that never reported,
+                # or a host whose recorded machine-id it presents (the same machine, e.g. after an upgrade)
+                if old and old["last_inventory_at"] and not (old["machine_id"] and mid == old["machine_id"]):
+                    raise APIError(403, "forbidden",
+                                   f"host {hid!r} already reported with another identity and this token is not bound "
+                                   f"to it; create a host-bound token: fleetvuln token create NAME --scopes inventory "
+                                   f"--host {hid}")
+            res = inventory.ingest(app.db, manifest, actor, host_id=hid, origin="collector", mode="replace")
+            if not actor.bound_host:
+                auth.bind_token(app.db, actor.token_id, hid)
+                res["token_bound_to"] = hid
     except InventoryError as e:
         raise APIError(422, "invalid_inventory", str(e))
     except ValueError as e:
@@ -559,9 +604,16 @@ def h_finding(app: App, req: Request):
     return 200, d
 
 
+def _int_param(req: Request, name: str) -> int:
+    v = req.params[name]
+    if not v.isdigit() or len(v) > 18:
+        raise APIError(400, "invalid_parameter", f"{name} must be an integer")
+    return int(v)
+
+
 def _fid(req: Request) -> int:
     try:
-        return int(req.params["finding_id"])
+        return _int_param(req, "finding_id")
     except ValueError:
         raise APIError(400, "invalid_parameter", "finding id must be an integer")
 
@@ -648,7 +700,7 @@ def h_mit_add(app: App, req: Request):
        body={"reason": "required"})
 def h_mit_retire(app: App, req: Request):
     need(req.json, "reason")
-    m = _lc(app.findings().retire_mitigation, req.actor, int(req.params["mitigation_id"]), req.json["reason"])
+    m = _lc(app.findings().retire_mitigation, req.actor, _int_param(req, "mitigation_id"), req.json["reason"])
     m["scope"] = loads(m["scope"], {})
     return 200, m
 
@@ -670,7 +722,7 @@ def h_esc_add(app: App, req: Request):
 @route("POST", "/api/v1/escalations/{escalation_id}/clear", "agent", "Clear an escalation", body={"reason": "required"})
 def h_esc_clear(app: App, req: Request):
     need(req.json, "reason")
-    return 200, _lc(app.findings().clear_escalation, req.actor, int(req.params["escalation_id"]), req.json["reason"])
+    return 200, _lc(app.findings().clear_escalation, req.actor, _int_param(req, "escalation_id"), req.json["reason"])
 
 
 # --------------------------------------------------------------------------- policy / config
@@ -772,7 +824,10 @@ def h_export(app: App, req: Request):
 @route("POST", "/api/v1/import", "admin", "Import a document produced by /export", body={"_": "export document"})
 def h_import(app: App, req: Request):
     from ..portability import import_all
-    return 200, import_all(app.db, req.json, req.actor)
+    try:
+        return 200, import_all(app.db, req.json, req.actor)
+    except (ValueError, KeyError, TypeError) as e:
+        raise APIError(400, "invalid_import", f"not a valid export document: {type(e).__name__}: {str(e)[:120]}")
 
 
 # --------------------------------------------------------------------------- HTTP plumbing
@@ -781,7 +836,10 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "fleetvuln"
     sys_version = ""
     app: App = None  # type: ignore[assignment]
-    max_body = 64 << 20
+    max_body = 64 << 20          # authenticated requests
+    max_anon_body = 16 << 10     # requests before/without authentication (login form)
+    timeout = 30                 # socket timeout: slow or stalled clients are dropped
+    protocol_version = "HTTP/1.0"
 
     def log_message(self, fmt, *args):  # quieter, no request bodies
         pass
@@ -812,11 +870,20 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, status: int, code: str, message: str, details: Any = None):
         self._send(status, {"error": {"code": code, "message": message, "details": details}})
 
-    def _body(self) -> bytes:
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > self.max_body:
-            raise APIError(413, "too_large", f"request body exceeds {self.max_body >> 20} MiB")
-        return self.rfile.read(n) if n else b""
+    def _body(self, limit: Optional[int] = None) -> bytes:
+        limit = self.max_body if limit is None else limit
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            raise APIError(411, "length_required", "chunked request bodies are not supported; send Content-Length")
+        raw = (self.headers.get("Content-Length") or "0").strip()
+        if not raw.isdigit() or len(raw) > 12:
+            raise APIError(400, "invalid_content_length", "Content-Length must be a non-negative integer")
+        n = int(raw)
+        if n > limit:
+            raise APIError(413, "too_large", f"request body exceeds {max(limit >> 10, 1)} KiB for this request")
+        data = self.rfile.read(n) if n else b""
+        if len(data) != n:
+            raise APIError(400, "short_body", "request body shorter than Content-Length")
+        return data
 
     def _dispatch(self, method: str):
         u = urlsplit(self.path)
@@ -825,7 +892,6 @@ class Handler(BaseHTTPRequestHandler):
             if not path.startswith("/api/"):
                 from ..ui.views import handle_ui
                 return handle_ui(self, method, path, parse_qs(u.query))
-            body = self._body()
             match = None
             allowed = []
             for r in ROUTES:
@@ -849,9 +915,13 @@ class Handler(BaseHTTPRequestHandler):
                     raise APIError(401, "unauthorized", "missing or invalid bearer token")
                 if r["scope"] not in actor.scopes:
                     raise APIError(403, "forbidden", f"scope '{r['scope']}' required", {"granted": sorted(actor.scopes)})
+            # the body is read only after authentication: anonymous clients cannot make the server buffer data
+            body = self._body() if actor else self._body(self.max_anon_body)
             req = Request(method, path, parse_qs(u.query), self.headers, body, params, actor)
             idem = self.headers.get("Idempotency-Key") if method in ("POST", "PUT", "DELETE") and actor else None
-            rh = hashlib.sha256(method.encode() + path.encode() + body).hexdigest()
+            if idem is not None and (len(idem) > 200 or not idem.isprintable()):
+                raise APIError(400, "invalid_idempotency_key", "Idempotency-Key must be printable, at most 200 chars")
+            rh = hashlib.sha256(method.encode() + self.path.encode() + b"\0" + body).hexdigest()
             if idem:
                 prev = self.app.db.one("SELECT * FROM idempotency WHERE key=? AND token_id=?", (idem, actor.token_id))
                 if prev:
@@ -866,9 +936,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send(status, out)
         except APIError as e:
             self._error(e.status, e.code, e.message, e.details)
-        except Exception as e:  # pragma: no cover
+        except (sqlite3.InterfaceError, sqlite3.ProgrammingError, TypeError, KeyError, AttributeError, OverflowError):
+            # a JSON value of the wrong type reached code that expected another one
+            self._error(400, "invalid_value", "a request field has the wrong type or is missing")
+        except Exception:  # pragma: no cover
+            ref = hashlib.sha256(f"{time.time()}{id(self)}".encode()).hexdigest()[:12]
+            print(f"internal error ref={ref}", file=sys.stderr)
             traceback.print_exc()
-            self._error(500, "internal_error", str(e)[:300])
+            self._error(500, "internal_error", "internal error (details are in the server log)", {"ref": ref})
 
     def do_GET(self):
         self._dispatch("GET")
@@ -886,13 +961,38 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """Caps concurrent connections so a flood of (slow) clients cannot exhaust threads and memory."""
+    max_connections = 64
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self._slots = threading.BoundedSemaphore(self.max_connections)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 5\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 def make_server(db: Database, workdir: str, listen: str = "127.0.0.1:8470", ui: bool = True,
                 tls_cert: str = "", tls_key: str = "", max_body_mb: int = 64) -> ThreadingHTTPServer:
     host, _, port = listen.rpartition(":")
     app = App(db, workdir)
     handler = type("BoundHandler", (Handler,), {"app": app, "max_body": max_body_mb << 20})
     handler.ui_enabled = ui  # type: ignore[attr-defined]
-    srv = ThreadingHTTPServer((host.strip("[]") or "127.0.0.1", int(port)), handler)
+    srv = BoundedThreadingHTTPServer((host.strip("[]") or "127.0.0.1", int(port)), handler)
     srv.daemon_threads = True
     if tls_cert:
         ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)

@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS vulns (
 );
 CREATE INDEX IF NOT EXISTS ix_vuln_seq ON vulns(seq);
 CREATE INDEX IF NOT EXISTS ix_vuln_pub ON vulns(published);
+CREATE TABLE IF NOT EXISTS revoked_sessions (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL);
 
 CREATE TABLE IF NOT EXISTS advisories (
   id TEXT PRIMARY KEY,                 -- source-scoped: osv:DSA-5000-1, nvd:CVE-..., local:...
@@ -283,6 +284,10 @@ class Database:
         d = os.path.dirname(os.path.abspath(path))
         os.makedirs(d, exist_ok=True)
         self.conn.executescript(SCHEMA)  # executescript manages its own transaction
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(tokens)")}
+        if "bound_host" not in cols:  # migration: inventory tokens bound to one host
+            self.conn.execute("ALTER TABLE tokens ADD COLUMN bound_host TEXT")
+            self.conn.commit()
         with self.tx() as c:
             c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
             c.execute("INSERT OR IGNORE INTO counter(name, value) VALUES('seq', 0)")
@@ -376,7 +381,8 @@ class Database:
             return ver
 
 
-_SECRET_KEYS = ("password", "secret", "token", "api_key", "apikey", "authorization")
+_SECRET_KEYS = ("password", "secret", "token", "api_key", "apikey", "authorization",
+                "url", "webhook", "username", "identity")  # webhook URLs usually embed their secret
 
 
 def redact(v: Any) -> Any:
@@ -404,14 +410,16 @@ def resolve_secret(v: Optional[str]) -> Optional[str]:
 class Actor:
     """Who did something: a human, the AI agent, or the system itself."""
 
-    __slots__ = ("name", "kind", "scopes", "token_id")
+    __slots__ = ("name", "kind", "scopes", "token_id", "bound_host")
 
-    def __init__(self, name: str, kind: str = "system", scopes: Iterable[str] = (), token_id: str = ""):
+    def __init__(self, name: str, kind: str = "system", scopes: Iterable[str] = (), token_id: str = "",
+                 bound_host: Optional[str] = None):
         assert kind in ("human", "ai", "system"), kind
         self.name = name
         self.kind = kind
         self.scopes = frozenset(scopes)
         self.token_id = token_id
+        self.bound_host = bound_host  # inventory-only tokens: the one host they may write
 
     def __repr__(self) -> str:
         return f"Actor({self.name!r}, {self.kind!r})"

@@ -73,7 +73,9 @@ def dispatch(db: Database, cfg: dict, events: list[dict], log=print) -> dict:
             except Exception as e:
                 status = "failed"
                 failed += 1
-                log(f"notify: {name}: {e}")
+                # never log the exception text: it may quote a resolved secret (webhook URL, file contents)
+                detail = f"HTTP {e.code}" if hasattr(e, "code") else type(e).__name__
+                log(f"notify: {name}: delivery failed ({detail})")
             with db.tx() as c:
                 c.execute("INSERT INTO notifications(dedupe_key, channel, sent_at, status) VALUES(?,?,?,?)"
                           " ON CONFLICT(dedupe_key, channel) DO UPDATE SET sent_at=excluded.sent_at, status=excluded.status",

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import secrets
 import time
 from html import escape
 from typing import Any, Optional
@@ -54,13 +55,15 @@ def _actor(handler) -> Optional[Actor]:
     if not v:
         return None
     try:
-        tid, exp, sig = v.split(".")
+        tid, exp, nonce, sig = v.split(".")
         if int(exp) < time.time():
             return None
-        if not hmac.compare_digest(sig, auth.sign(db, f"{tid}.{exp}")):
+        if not hmac.compare_digest(sig, auth.sign(db, f"{tid}.{exp}.{nonce}")):
             return None
     except ValueError:
         return None
+    if db.one("SELECT 1 FROM revoked_sessions WHERE nonce=?", (nonce,)):
+        return None  # signed out
     r = db.one("SELECT * FROM tokens WHERE id=? AND revoked_at IS NULL", (tid,))
     if r is None:
         return None
@@ -107,6 +110,12 @@ def handle_ui(handler, method: str, path: str, query: dict) -> None:
     if path == "/ui/login":
         return _login(handler, method)
     if path == "/ui/logout":
+        v = _sess_cookie(handler) or ""
+        parts = v.split(".")
+        if len(parts) == 4 and _actor(handler) is not None:
+            with handler.app.db.tx() as c:  # server-side sign-out: the cookie stops working even if replayed
+                c.execute("INSERT OR IGNORE INTO revoked_sessions(nonce, expires) VALUES (?,?)", (parts[2], int(parts[1])))
+                c.execute("DELETE FROM revoked_sessions WHERE expires < ?", (int(time.time()),))
         return handler._send(302, "", "text/plain", {"Location": "/ui/login",
                                                      "Set-Cookie": "fv_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"})
     actor = _actor(handler)
@@ -118,7 +127,7 @@ def handle_ui(handler, method: str, path: str, query: dict) -> None:
         host = handler.headers.get("Host", "")
         if origin and origin.split("://", 1)[-1] != host:
             return handler._error(403, "csrf", "cross-origin form post refused")
-        form = {k: v[0] for k, v in parse_qs(handler._body().decode("utf-8", "replace")).items()}
+        form = {k: v[0] for k, v in parse_qs(handler._body(1 << 20).decode("utf-8", "replace")).items()}
         if not hmac.compare_digest(form.get("csrf", ""), _csrf(handler, actor)):
             return handler._error(403, "csrf", "invalid form token")
     q = {k: v[0] for k, v in query.items()}
@@ -130,7 +139,10 @@ def handle_ui(handler, method: str, path: str, query: dict) -> None:
         elif path.startswith("/ui/hosts/"):
             title, body = host_detail(handler, actor, path[len("/ui/hosts/"):], q, form)
         elif path.startswith("/ui/findings/"):
-            title, body = finding_detail(handler, actor, int(path[len("/ui/findings/"):]), q, form)
+            fid = path[len("/ui/findings/"):]
+            if not fid.isdigit() or len(fid) > 18:
+                return handler._error(404, "not_found", "no such finding")
+            title, body = finding_detail(handler, actor, int(fid), q, form)
         else:
             return handler._error(404, "not_found", "no such page")
     except _Redirect as r:
@@ -146,11 +158,14 @@ class _Redirect(Exception):
 def _login(handler, method: str) -> None:
     err = ""
     if method == "POST":
-        form = {k: v[0] for k, v in parse_qs(handler._body().decode("utf-8", "replace")).items()}
+        origin = handler.headers.get("Origin")
+        if origin and origin.split("://", 1)[-1] != handler.headers.get("Host", ""):
+            return handler._error(403, "csrf", "cross-origin sign-in refused")  # login CSRF
+        form = {k: v[0] for k, v in parse_qs(handler._body(handler.max_anon_body).decode("utf-8", "replace")).items()}
         actor = auth.authenticate(handler.app.db, form.get("token", "").strip())
         if actor and "read" in actor.scopes:
             exp = int(time.time()) + SESSION_TTL
-            val = f"{actor.token_id}.{exp}"
+            val = f"{actor.token_id}.{exp}.{secrets.token_hex(16)}"
             secure = "; Secure" if handler.headers.get("X-Forwarded-Proto") == "https" or getattr(
                 handler.server, "socket", None).__class__.__name__ == "SSLSocket" else ""
             cookie = f"fv_session={val}.{auth.sign(handler.app.db, val)}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL}{secure}"
@@ -239,7 +254,7 @@ def host_detail(handler, actor, hid, q, form):
         ("reboot pending", json.dumps(facts.get("reboot_pending")) if facts.get("reboot_pending") else ""),
         ("labels", json.dumps(loads(h["labels"], {}))), ("groups", ", ".join(loads(h["groups_"], []))),
         ("reachability", json.dumps(loads(h["reachability"], {}))), ("last inventory", h["last_inventory_at"]),
-        ("last collect error", h["last_collect_error"]), ("collector warnings", "; ".join(facts.get("collector_warnings", [])))]])
+        ("last collect error", h["last_collect_error"]), ("collector warnings", "; ".join(map(str, facts.get("collector_warnings") or [])))]])
     sb = table(["class", "name", "version", "path", "identity (cpe)", "detected by"], [
         [e(c["class"]), e(c["name"]), e(c["version"]), e(c["path"]), e(c["cpe"] or "— unidentified"), e(c["detection"])]
         for c in db.q("SELECT * FROM components WHERE host_id=? AND class<>'package' ORDER BY class, name", (hid,))])

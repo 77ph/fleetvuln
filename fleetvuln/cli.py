@@ -225,11 +225,12 @@ def cmd_token(args):
     db = _db(args)
     actor = _human()
     if args.token_cmd == "create":
-        tok = auth.create_token(db, args.name, args.scopes.split(","), args.kind, actor)
-        _out(args, {"token": tok, "name": args.name, "scopes": args.scopes, "kind": args.kind,
-                    "note": "shown once"})
+        tok = auth.create_token(db, args.name, args.scopes.split(","), args.kind, actor, host=args.host)
+        _out(args, {"token": tok, "name": args.name, "scopes": args.scopes, "kind": args.kind, "host": args.host,
+                    "note": "shown once" + ("" if args.host or args.scopes != "inventory" else
+                                            "; unbound inventory token: binds to the first NEW host it reports")})
     elif args.token_cmd == "list":
-        _out(args, [dict(r) for r in db.q("SELECT id, name, scopes, actor_kind, created_at, last_used, revoked_at FROM tokens")])
+        _out(args, [dict(r) for r in db.q("SELECT id, name, scopes, actor_kind, bound_host, created_at, last_used, revoked_at FROM tokens")])
     elif args.token_cmd == "revoke":
         _out(args, {"revoked": auth.revoke_token(db, args.id, actor)})
 
@@ -338,6 +339,7 @@ def main(argv=None):
     x.add_argument("name")
     x.add_argument("--scopes", default="read", help="comma list of read,inventory,agent,admin")
     x.add_argument("--kind", default="ai", choices=["human", "ai", "system"])
+    x.add_argument("--host", default=None, help="inventory tokens: the only host this token may submit for")
     ts.add_parser("list")
     x = ts.add_parser("revoke")
     x.add_argument("id")
