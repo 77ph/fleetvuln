@@ -30,8 +30,12 @@ import sys
 ROOT = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
                       check=True).stdout.strip()
 os.chdir(ROOT)
+# Owner decision (2026-12-04): the API fuzzer must be free to carry any character set (invisible and
+# bidirectional controls, homoglyphs, blobs, raw sockets) -- that is its purpose -- so it is excluded from
+# this guard entirely.  Exactly this one path.
+GUARD_EXEMPT = {"tests/fuzz_api.py"}
 FILES = [f for f in subprocess.run(["git", "ls-files", "-z"], capture_output=True, text=True,
-                                   check=True).stdout.split("\0") if f and os.path.isfile(f)]
+                                   check=True).stdout.split("\0") if f and os.path.isfile(f) and f not in GUARD_EXEMPT]
 problems: list[str] = []
 
 
