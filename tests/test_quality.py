@@ -150,6 +150,92 @@ class StateRaceTest(unittest.TestCase):
             self.assertEqual(db.one("SELECT state FROM findings WHERE id=?", (fid,))["state"], "closed")
 
 
+class NVDResumeTest(unittest.TestCase):
+    def test_interrupted_full_sync_resumes_where_it_stopped(self):
+        import fleetvuln.feeds.nvd as nvd
+        from helpers import nvd_cve
+        pages = [[nvd_cve(f"CVE-2099-{8000 + i}", "test")["vulnerabilities"][0] for i in range(p * 2, p * 2 + 2)]
+                 for p in range(3)]
+        asked = []
+
+        class F:
+            fail_at = 2
+
+            def get_bytes(self, url, headers=None):
+                idx = int(url.split("startIndex=")[1].split("&")[0])
+                asked.append(idx)
+                page = idx // 2
+                if page == self.fail_at:
+                    raise RuntimeError("synthetic outage")
+                return json.dumps({"totalResults": 6, "vulnerabilities": pages[page]}).encode()
+        orig_page, orig_sleep = nvd.PAGE, nvd.time.sleep
+        nvd.PAGE, nvd.time.sleep = 2, (lambda s: None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                db = make_db(tmp)
+                f = F()
+                src = nvd.NVDSource(db, {}, f, tmp)
+                with self.assertRaises(Exception):
+                    src.sync(log=lambda m: None)
+                self.assertEqual(asked, [0, 2, 4])
+                asked.clear()
+                f.fail_at = None
+                res = src.sync(log=lambda m: None)
+                self.assertEqual(asked, [4], "resumed at the failed page, not from index 0")
+                self.assertEqual(res["fetched"], 2)
+                self.assertIsNone(db.one("SELECT value FROM meta WHERE key='nvd_resume'"))
+                self.assertEqual(db.one("SELECT COUNT(*) FROM vulns")[0], 6)
+        finally:
+            nvd.PAGE, nvd.time.sleep = orig_page, orig_sleep
+
+
+class NotifyBackoffTest(unittest.TestCase):
+    def test_failed_delivery_backs_off_and_is_capped(self):
+        import fleetvuln.notify as notify
+        calls = []
+
+        def broken(ch, ev):
+            calls.append(ev["dedupe_key"])
+            raise TimeoutError("blackholed")
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+            import fleetvuln.plugins as plugins
+            orig_notifiers = plugins.notifiers
+            plugins.notifiers = lambda cfg: {"broken": broken}
+            try:
+                cfg = {"notify": {"chat": {"type": "broken", "events": ["escalation"]}}}
+                ev = [{"type": "escalation", "dedupe_key": "esc:1", "title": "t"}]
+                notify.dispatch(db, cfg, ev, log=lambda m: None)
+                notify.dispatch(db, cfg, ev, log=lambda m: None)  # within backoff: not retried
+                self.assertEqual(calls, ["esc:1"])
+                with db.tx() as c:
+                    c.execute("UPDATE notifications SET next_attempt_at='2000-01-01T00:00:00Z', attempts=?",
+                              (notify.MAX_ATTEMPTS - 1,))
+                notify.dispatch(db, cfg, ev, log=lambda m: None)
+                self.assertEqual(db.one("SELECT status FROM notifications")["status"], "abandoned")
+                notify.dispatch(db, cfg, ev, log=lambda m: None)
+                self.assertEqual(len(calls), 2)
+                # time budget: once exceeded, the rest is deferred, not attempted
+                t = iter([0, 0, 10 ** 6, 10 ** 6, 10 ** 6])
+                evs = [{"type": "escalation", "dedupe_key": f"esc:{i}", "title": "t"} for i in range(10, 13)]
+                res = notify.dispatch(db, cfg, evs, log=lambda m: None, clock=lambda: next(t))
+                self.assertEqual(res["deferred"], 2)
+            finally:
+                plugins.notifiers = orig_notifiers
+
+
+class FeedLockTest(unittest.TestCase):
+    def test_concurrent_feed_sync_is_skipped(self):
+        import fcntl
+        from fleetvuln.cycle import sync_feeds
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+            with open(os.path.join(tmp, "feeds.lock"), "a") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                res = sync_feeds(db, {"feeds": {}}, tmp, log=lambda m: None)
+            self.assertIn("skipped", res)
+
+
 class RemediationTargetTest(unittest.TestCase):
     def test_package_scheme_picks_the_real_highest_fix(self):
         from fleetvuln.versions import compare
