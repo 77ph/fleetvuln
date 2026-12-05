@@ -19,7 +19,7 @@ Single process, Python standard library only, one SQLite file (WAL). Modules:
 |---|---|
 | `collectors/collect.sh` | read-only POSIX inventory script |
 | `inventory.py` | parse collector output / manifests, distro resolution, running-kernel derivation, ingestion with per-origin replace |
-| `feeds/` | `osv.py`, `debian_tracker.py`, `nvd.py`, `extra.py` (KEV, EPSS, local); `base.py` = fetcher + normalized store with per-CVE merge |
+| `feeds/` | `osv.py`, `debian_tracker.py`, `redhat_vex.py` (+ `openpgp.py`, stdlib signature check), `nvd.py`, `extra.py` (KEV, EPSS, local); `base.py` = fetcher + normalized store with per-CVE merge |
 | `versions.py` | dpkg, rpm (incl. `~`/`^`), apk, generic-upstream comparison with confidence |
 | `correlate/engine.py` | candidate lookup + strategies (`distro-package`, `upstream`, `ecosystem`, plugins) → `Evaluation` |
 | `correlate/runner.py` | full per-host passes after inventory changes, delta passes for changed vulns |
@@ -65,6 +65,12 @@ Distribution triage (`distro_notes`) grades a distro-package `affected` verdict 
 explanation (`distro_note`): `not-affected` → `not-affected`; `undetermined` → `possibly-affected`;
 `no-dsa`/`ignored`/`postponed` keep the verdict and cap the effective severity (`distro_no_dsa_cap`);
 `end-of-life` is shown without a cap.
+
+Vendor statements (`affected` rows of kind `vendor`, ecosystem `RHEL:<major>`, from Red Hat CSAF/VEX) apply to
+RHEL-family hosts of that major release when the host's own distribution has no row for the package and CVE:
+not affected → `not-affected`; under investigation → `possibly-affected`; affected, fix deferred, will not
+fix, out of support scope → `affected` with `no-fix-available` (fix deferred and will not fix capped by
+`distro_no_dsa_cap`). On a rebuild (Rocky, Alma, …) the confidence is `medium`.
 
 Grading: in-range + confident + bounded → `affected`; unbounded range, platform-conditional CPE,
 low-confidence ordering, description match, or no distro statement (pre-EOL) → `possibly-affected`;

@@ -29,6 +29,7 @@ CONFIG_SECTIONS = ("server", "feeds", "collect", "notify", "plugins")
 DEFAULTS: dict = {
     "server": {"listen": "127.0.0.1:8470", "ui": True, "tls_cert": "", "tls_key": "", "max_body_mb": 64},
     "feeds": {"osv": {"enabled": True, "ecosystems": ["auto"]}, "debian-tracker": {"enabled": True},
+              "redhat-vex": {"enabled": True},
               "nvd": {"enabled": True},
               "kev": {"enabled": True}, "epss": {"enabled": False}, "local": {"enabled": True, "paths": []},
               "offline": False},

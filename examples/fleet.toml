@@ -20,6 +20,12 @@ ecosystems = ["auto"]          # derived from inventory: Debian, Ubuntu, Alpine,
 enabled = true                 # Debian security team's per-release triage (no-dsa, ignored, undetermined, ...)
 # url = "file:///srv/mirror/debian-cve-list"   # air-gapped: a copy of the tracker's data/CVE/list
 
+[feeds.redhat-vex]
+enabled = true                 # Red Hat's per-release statements for the RHEL family; first load by the admin:
+                               #   zstd -dc csaf_vex_<date>.tar.zst | fleetvuln feeds import redhat-vex -
+# base_url = "file:///srv/mirror/vex"   # air-gapped mirror (documents with their .asc files)
+# key_file = "/etc/fleetvuln/redhat-97f5eac4.asc"   # pinned key on disk instead of downloading it
+
 [feeds.nvd]
 enabled = true                 # optional key via env FLEETVULN_NVD_API_KEY (only raises the rate limit)
 

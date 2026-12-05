@@ -55,6 +55,14 @@ def coverage(db: Database) -> dict:
                 out["feeds_never_synced"].append({"feed": name, "status": st["status"] if st else "never run",
                                                   "impact": "source builds / EOL fallback / KEV priority incomplete"
                                                   if name == "nvd" else "known-exploited prioritisation unavailable"})
+    if (feeds_cfg.get("redhat-vex") or {}).get("enabled", True):
+        from .feeds.redhat_vex import BOOTSTRAP_HINT, RHEL_COMPATIBLE
+        st = db.one("SELECT last_success, status FROM feed_state WHERE source='redhat-vex'")
+        if (st is None or not st["last_success"]) and db.one(
+                f"SELECT 1 FROM hosts WHERE os_id IN ({','.join('?' * len(RHEL_COMPATIBLE))}) LIMIT 1", RHEL_COMPATIBLE):
+            out["feeds_never_synced"].append({"feed": "redhat-vex", "status": st["status"] if st else "never run",
+                                              "impact": "unfixed and won't-fix CVEs on RHEL-family hosts are not shown",
+                                              "hint": BOOTSTRAP_HINT})
     for h in db.q("SELECT * FROM hosts ORDER BY id"):
         if not h["last_inventory_at"]:
             out["never_inventoried"].append(h["id"])

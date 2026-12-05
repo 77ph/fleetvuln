@@ -137,6 +137,10 @@ def cmd_feeds(args):
             res = NVDSource(db, {}, f, _home(args)).import_dir(args.path, _log(args))
         elif args.source == "kev":
             res = KEVSource(db, {}, f, _home(args)).import_data(json.load(open(args.path, encoding="utf-8")))
+        elif args.source == "redhat-vex":
+            from .feeds.redhat_vex import RedHatVEXSource
+            res = RedHatVEXSource(db, {}, f, _home(args)).import_archive(
+                args.path, _log(args), stream=sys.stdin.buffer if args.path == "-" else None)
         else:
             raise SystemExit(f"unknown source {args.source}")
         _out(args, res)
@@ -397,8 +401,9 @@ def main(argv=None):
     x.add_argument("names", nargs="*")
     x.add_argument("--full", action="store_true")
     fs.add_parser("status")
-    x = fs.add_parser("import", help="offline import (air-gapped): osv <zip|dir|file>, nvd <dir|file>, kev <file>")
-    x.add_argument("source", choices=["osv", "nvd", "kev"])
+    x = fs.add_parser("import", help="offline import (air-gapped): osv <zip|dir|file>, nvd <dir|file>, kev <file>, "
+                       "redhat-vex <tar|dir|-> (bootstrap; '-' reads the decompressed tar from stdin)")
+    x.add_argument("source", choices=["osv", "nvd", "kev", "redhat-vex"])
     x.add_argument("path")
     s.set_defaults(fn=cmd_feeds)
 
