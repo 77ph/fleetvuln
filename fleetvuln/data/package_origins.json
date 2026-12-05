@@ -1,0 +1,28 @@
+{
+  "_comment": "Where an installed package comes from (issue #45). A package that is not the distribution's build is not judged by the distribution's advisories: it is compared with upstream data instead. Classification is conservative: a deb is third-party only on positive evidence (a vendor address or a vendor marker in the version), because Debian maintainers often use personal addresses. An rpm is third-party when its Vendor is set and is not the distribution's.",
+  "deb": {
+    "distribution_domains": ["lists.ubuntu.com", "ubuntu.com", "canonical.com", "debian.org", "lists.debian.org",
+                             "packages.debian.org", "tracker.debian.org", "lists.alioth.debian.org",
+                             "alioth-lists.debian.net", "release.debian.org"],
+    "vendor_domains": {"nodesource.com": "NodeSource", "docker.com": "Docker", "chromium.org": "Google Chrome",
+                       "microsoft.com": "Microsoft", "mongodb.com": "MongoDB", "elastic.co": "Elastic",
+                       "grafana.com": "Grafana Labs", "hashicorp.com": "HashiCorp", "influxdata.com": "InfluxData",
+                       "nginx.com": "NGINX", "oss.oracle.com": "Oracle", "lists.mariadb.org": "MariaDB",
+                       "percona.com": "Percona", "zabbix.com": "Zabbix", "gitlab.com": "GitLab"},
+    "version_markers": {"nodesource": "NodeSource", "pgdg": "PostgreSQL (PGDG)", "deb.sury.org": "deb.sury.org",
+                        "~ppa": "a Launchpad PPA", "+maria~": "MariaDB"}
+  },
+  "rpm": {
+    "distribution_vendors": {
+      "rhel": ["Red Hat"],
+      "rocky": ["Rocky", "Red Hat"],
+      "almalinux": ["AlmaLinux", "Red Hat"],
+      "centos": ["CentOS", "Red Hat"],
+      "ol": ["Oracle America", "Red Hat"],
+      "scientific": ["Scientific Linux", "Fermi", "Red Hat"],
+      "fedora": ["Fedora Project"],
+      "amzn": ["Amazon"],
+      "sles": ["SUSE"], "sled": ["SUSE"], "opensuse-leap": ["SUSE", "openSUSE"], "opensuse-tumbleweed": ["openSUSE", "SUSE"]
+    }
+  }
+}

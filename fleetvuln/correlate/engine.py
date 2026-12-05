@@ -29,9 +29,46 @@ from ..versions import compare, in_range
 
 # Bump when matching/evaluation logic changes in a way that can change existing findings: the next cycle then
 # re-evaluates every host once (data-table changes are detected automatically, see cycle.rules_fingerprint).
-RULES_VERSION = 3  # 2: distribution triage notes (Debian tracker); 3: vendor statements (Red Hat VEX)
+RULES_VERSION = 4  # 2: distribution triage notes (Debian tracker); 3: vendor statements (Red Hat VEX);
+#                   4: package origin (third-party packages are not judged by the distribution), snap stubs
 
 KERNEL_SUBSYSTEMS = _load_data("kernel_subsystems.json")["subsystems"]
+ORIGINS = _load_data("package_origins.json")
+_SNAP_STUB = re.compile(r"^\d+snap\d+$")  # Ubuntu transitional debs that only install the snap: '1snap1'
+
+
+def package_origin(comp, os_id: str) -> Optional[str]:
+    """Who built an installed package, when it is not the distribution: a label such as 'NodeSource'.
+
+    None means the distribution (or no evidence otherwise): its advisories apply as before.
+    """
+    if comp["class"] != "package":
+        return None
+    extra = loads(comp["extra"], {}) or {}
+    if comp["pkg_type"] == "deb":
+        cfg = ORIGINS["deb"]
+        version = comp["version"] or ""
+        for marker, label in cfg["version_markers"].items():
+            if marker in version:
+                return label
+        m = re.search(r"@([A-Za-z0-9.-]+)>?\s*$", extra.get("maintainer") or "")
+        if m:
+            dom = m.group(1).lower()
+            for d, label in cfg["vendor_domains"].items():
+                if dom == d or dom.endswith("." + d):
+                    return label
+        return None
+    if comp["pkg_type"] == "rpm":
+        vendor = (extra.get("vendor") or "").strip()
+        ours = ORIGINS["rpm"]["distribution_vendors"].get(os_id or "")
+        if vendor and ours is not None and not any(vendor.startswith(v) for v in ours):
+            return vendor[:80]
+    return None
+
+
+def is_snap_stub(comp) -> bool:
+    return comp["class"] == "package" and comp["pkg_type"] == "deb" and \
+        bool(_SNAP_STUB.match(upstream_version(comp["version"] or "", "deb")))
 for _s in KERNEL_SUBSYSTEMS:
     _s["_re"] = [re.compile(p, re.I) for p in _s["patterns"]]
 
@@ -289,7 +326,8 @@ class Correlator:
 
         cls = comp["class"]
         is_pkg = cls == "package" or (cls == "kernel" and comp["pkg_type"])
-        if is_pkg:
+        third_party = is_pkg and package_origin(comp, ctx.host["os_id"] or "") is not None
+        if is_pkg and not third_party:
             ecos = ctx.ecosystems
             if ecos:
                 names = self.distro_names(comp)
@@ -303,7 +341,8 @@ class Correlator:
         # packages fall back to upstream data only when their distro feed has synced (and lacks a statement);
         # before the first sync that would only produce noise -- it is reported as a coverage gap instead
         if cls in ("source-build", "firmware") or (cls == "kernel" and not comp["pkg_type"]) or (
-                is_pkg and comp["upstream"] in KNOWN and not ctx.awaiting):
+                is_pkg and comp["upstream"] in KNOWN and not ctx.awaiting) or (
+                third_party and self.has_upstream_identity(comp)):
             cpes, cna = self.upstream_keys(comp)
             if cpes:
                 add("upstream", self._rows(f"a.kind='upstream' AND a.package IN ({','.join('?' * len(cpes))})", cpes, vuln_ids))
@@ -327,6 +366,14 @@ class Correlator:
             pass
         elif cls == "ecosystem":
             ev = self._eval_ecosystem(comp, vid, rows.get("ecosystem", []))
+        elif cls == "package" and is_snap_stub(comp):
+            ev = Evaluation(vid, NOT_AFFECTED, "distro-package", "high",
+                            "transitional package: it only installs the snap and carries no code of its own")
+            ev.checks.append({"check": "installed package", "result": f"{comp['name']} {comp['version']}",
+                              "evidence": "version marks a snap transitional package"})
+            ev.notes.append("the software is in the snap of the same name, which the inventory does not cover")
+        elif cls == "package" and package_origin(comp, ctx.host["os_id"] or "") is not None:
+            ev = self._eval_third_party(ctx, comp, vid, rows, package_origin(comp, ctx.host["os_id"] or ""))
         elif cls == "package" or (cls == "kernel" and comp["pkg_type"]):
             ev = self._eval_distro(ctx, comp, vid, rows)
         else:
@@ -460,6 +507,22 @@ class Correlator:
         if not ctx.ecosystems:
             up.notes.append("no distribution advisory feed covers this OS release; upstream comparison only")
         return up
+
+    def _eval_third_party(self, ctx: HostContext, comp, vid: str, rows: dict, origin: str) -> Evaluation:
+        """A package built by someone other than the distribution (#45): the distribution's fixed-in data does
+        not describe it, in either direction. It is compared with upstream data, like a source build."""
+        version = upstream_version(comp["version"] or "", comp["pkg_type"])
+        ev = self._eval_upstream(ctx, comp, vid, rows, origin="third-party-package", version=version)
+        ev.checks.insert(0, {"check": "package origin", "result": f"not the distribution's build: {origin}",
+                             "evidence": f"{comp['name']} {comp['version']}"})
+        ev.notes.append(f"package from {origin}, not from the distribution: the distribution's advisories do not "
+                        "apply to it; compared with upstream version ranges")
+        if ev.verdict == AFFECTED:
+            ev.confidence = "medium" if ev.confidence == "high" else ev.confidence
+            ev.remediation = {"action": "upgrade-package", "package": comp["name"],
+                              "note": f"update it from {origin}'s repository; the distribution's updates do not "
+                                      "replace it"}
+        return ev
 
     def _eval_vendor(self, ctx: HostContext, comp, ev: Evaluation, vrows: list) -> Evaluation:
         """The vendor's per-release statement (Red Hat CSAF/VEX), used when the host's distribution has none.
