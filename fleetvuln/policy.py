@@ -13,6 +13,8 @@ must *all* hold:
   groups: [str] (any)           component_class: str | [str]
   min_epss: 0.0-1.0             eol: true|false
   watched: true|false           hosts: [host ids]
+  min_distro_priority / max_distro_priority: low|medium|high|critical -- the host's distribution's own
+      rating (Ubuntu priority, Debian urgency, Red Hat impact); never holds when the distribution has not rated it
 """
 from __future__ import annotations
 
@@ -38,6 +40,9 @@ DEFAULT_POLICY: dict = {
         "unbounded_match_cap": "low",        # matched only by a CPE without any version bounds ... (null: off)
         "unbounded_match_min_age_years": 5,  # ... on a vulnerability published more than N years ago
         "kernel_subsystem_absent_cap": "low",  # kernel flaw in a subsystem newer than the running kernel (null: off)
+        "distro_rating_max_steps": 1,        # effective severity at most N steps above the distribution's own rating
+                                             # (Ubuntu priority, Debian urgency, Red Hat impact); KEV and watched
+                                             # findings are exempt (null: off)
         "priority_rules": [
             {"if": {"kev": True, "verdict": ["affected", "possibly-affected"]}, "priority": "P1"},
             {"if": {"min_severity": "critical", "labels": {"exposure": "internet"}}, "priority": "P1"},
@@ -146,12 +151,37 @@ def cond_holds(cond: dict, ctx: dict) -> bool:
         elif k == "watched":
             if bool(ctx.get("watched")) != bool(v):
                 return False
+        elif k in ("min_distro_priority", "max_distro_priority"):
+            dp = ctx.get("distro_priority")
+            if dp is None:  # the distribution has not rated it: the condition does not hold
+                return False
+            if (k == "min_distro_priority" and sev_rank(dp) < sev_rank(v)) or \
+                    (k == "max_distro_priority" and sev_rank(dp) > sev_rank(v)):
+                return False
         else:
             return False  # unknown keys never match: fail closed, visible in policy check
     return True
 
 
-def finding_context(host, comp, vuln, verdict: str, effective_severity: str, eff: dict) -> dict:
+# the distribution's own rating, on the severity scale (Ubuntu priority, Debian urgency, Red Hat impact)
+DISTRO_RATING_SEVERITY = {"negligible": "low", "unimportant": "low", "low": "low", "medium": "medium",
+                          "moderate": "medium", "high": "high", "important": "high", "critical": "critical"}
+# hosts whose distribution's rating is kept in vulns.distro_priority (the others come with the evaluation)
+DISTRO_PRIORITY_KEY = {"ubuntu": "Ubuntu", "rhel": "Red Hat", "rocky": "Red Hat", "almalinux": "Red Hat",
+                       "centos": "Red Hat", "ol": "Red Hat", "scientific": "Red Hat"}
+
+
+def distro_rating_severity(host, vuln, rating: Optional[str]) -> Optional[str]:
+    """The host's distribution's rating of this vulnerability, as a severity; None if it has none."""
+    r = (rating or "").lower().rstrip("*").strip()
+    if not r and vuln is not None:
+        key = DISTRO_PRIORITY_KEY.get(host["os_id"] or "")
+        r = str((loads(vuln["distro_priority"], {}) or {}).get(key) or "").lower() if key else ""
+    return DISTRO_RATING_SEVERITY.get(r)
+
+
+def finding_context(host, comp, vuln, verdict: str, effective_severity: str, eff: dict,
+                    distro_priority: Optional[str] = None) -> dict:
     sev = effective_severity
     if sev in (None, "unknown"):
         sev = eff.get("unknown_severity_as", "medium")
@@ -159,7 +189,8 @@ def finding_context(host, comp, vuln, verdict: str, effective_severity: str, eff
             "labels": loads(host["labels"], {}) or {}, "groups": loads(host["groups_"], []) or [],
             "host_id": host["id"], "component_class": comp["class"] if comp is not None else None,
             "epss": vuln["epss"] if vuln is not None else None, "eol": bool(host["eol"]),
-            "watched": is_watched(eff, comp, vuln["id"] if vuln is not None else "")}
+            "watched": is_watched(eff, comp, vuln["id"] if vuln is not None else ""),
+            "distro_priority": distro_priority}
 
 
 def priority(eff: dict, ctx: dict) -> str:
@@ -180,7 +211,8 @@ def escalation_rules(eff: dict, ctx: dict) -> list[str]:
 def validate_policy(p: dict) -> list[str]:
     """Return a list of problems (empty == valid)."""
     errs = []
-    known = {"kev", "min_severity", "verdict", "labels", "groups", "hosts", "component_class", "min_epss", "eol", "watched"}
+    known = {"kev", "min_severity", "verdict", "labels", "groups", "hosts", "component_class", "min_epss", "eol", "watched",
+             "min_distro_priority", "max_distro_priority"}
     sev = {"low", "medium", "high", "critical", "none", "unknown"}
     if not isinstance(p, dict):
         return ["policy must be an object"]
@@ -191,11 +223,17 @@ def validate_policy(p: dict) -> list[str]:
     def check_block(where: str, blk: dict):
         if "min_severity" in blk and blk["min_severity"] not in sev:
             errs.append(f"{where}.min_severity: invalid '{blk['min_severity']}'")
+        steps = blk.get("distro_rating_max_steps")
+        if steps is not None and (isinstance(steps, bool) or not isinstance(steps, int) or not 0 <= steps <= 3):
+            errs.append(f"{where}.distro_rating_max_steps: an integer 0-3, or null")
         for listname in ("priority_rules", "escalate"):
             for i, r in enumerate(blk.get(listname) or []):
                 for k in (r.get("if") or {}):
                     if k not in known:
                         errs.append(f"{where}.{listname}[{i}]: unknown condition '{k}'")
+                for k in ("min_distro_priority", "max_distro_priority"):
+                    if k in (r.get("if") or {}) and (r.get("if") or {})[k] not in ("low", "medium", "high", "critical"):
+                        errs.append(f"{where}.{listname}[{i}]: {k} must be low|medium|high|critical")
                 if listname == "priority_rules" and r.get("priority") not in ("P1", "P2", "P3", "P4"):
                     errs.append(f"{where}.{listname}[{i}]: priority must be P1..P4")
 

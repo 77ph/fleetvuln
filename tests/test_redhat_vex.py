@@ -170,6 +170,11 @@ class CorrelationTest(unittest.TestCase):
             p["defaults"]["vendor_low_impact_cap"] = None
             db.set_config("policy", p, HUMAN)
             runner.correlate(db, log=lambda m: None)
+            # still one step above Red Hat's 'Low' by the general rule (distro_rating_max_steps)
+            self.assertEqual(findings(db, "rocky9")["CVE-2099-7009"]["effective_severity"], "medium")
+            p["defaults"]["distro_rating_max_steps"] = None
+            db.set_config("policy", p, HUMAN)
+            runner.correlate(db, log=lambda m: None)
             self.assertEqual(findings(db, "rocky9")["CVE-2099-7009"]["effective_severity"], "critical")
 
 
