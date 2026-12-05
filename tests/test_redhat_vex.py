@@ -22,7 +22,7 @@ from fleetvuln.feeds.osv import OSVSource
 CRIT = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 
 
-def csaf(cve, statuses, remediations=(), flags=(), modified="2099-02-01T00:00:00+00:00"):
+def csaf(cve, statuses, remediations=(), flags=(), modified="2099-02-01T00:00:00+00:00", impact="Important"):
     ids = [p for ps in statuses.values() for p in ps]
     return {"document": {"aggregate_severity": {"text": "Important"},
                          "tracking": {"id": cve, "current_release_date": modified}},
@@ -32,7 +32,7 @@ def csaf(cve, statuses, remediations=(), flags=(), modified="2099-02-01T00:00:00
                 "product_status": statuses,
                 "remediations": [{"category": c, "details": d, "product_ids": p} for c, d, p in remediations],
                 "flags": [{"label": lab, "product_ids": p} for lab, p in flags],
-                "threats": [{"category": "impact", "details": "Important", "product_ids": ids}],
+                "threats": [{"category": "impact", "details": impact, "product_ids": ids}],
                 "scores": [{"cvss_v3": {"vectorString": CRIT}, "products": ids}]}]}
 
 
@@ -62,10 +62,13 @@ DOCS = [
     # a module without a source entry: binaries are used
     csaf("CVE-2099-7008", {"known_affected": [P(9, "libtheta-devel::libtheta:1")]},
          [("none_available", "Affected", [P(9, "libtheta-devel::libtheta:1")])]),
+    # rated Low by Red Hat: capped by vendor_low_impact_cap
+    csaf("CVE-2099-7009", {"known_affected": [P(9, "libiota.src")]},
+         [("none_available", "Affected", [P(9, "libiota.src")])], impact="Low"),
 ]
 PKGS = [rpm("libalpha", "1.0-1.el9"), rpm("libbeta", "2.0-1.el9"), rpm("libgamma", "3.0-1.el9"),
         rpm("libdelta", "4.0-1.el9"), rpm("libeps", "5.0-1.el9"), rpm("libzeta", "6.0-1.el9"),
-        rpm("libeta", "7.0-2.el9"), rpm("libtheta-devel", "8.0-1.el9", source="libtheta")]
+        rpm("libeta", "7.0-2.el9"), rpm("libtheta-devel", "8.0-1.el9", source="libtheta"), rpm("libiota", "9.0-1.el9")]
 
 
 def host(db, hid, os_id, version):
@@ -122,7 +125,7 @@ class CorrelationTest(unittest.TestCase):
         o.mark_families_synced()
         src = rv.RedHatVEXSource(db, {}, Fetcher(offline=True), tmp)
         res = src.import_archive(tar_of(DOCS, os.path.join(tmp, "vex.tar")), log=lambda m: None)
-        self.assertEqual((res["documents"], res["errors"]), (9, 1))
+        self.assertEqual((res["documents"], res["errors"]), (10, 1))
         self.assertEqual(res["cursor"], "2099-01-31T00:00:00")
         runner.correlate(db, log=lambda m: None)
         return db
@@ -140,6 +143,8 @@ class CorrelationTest(unittest.TestCase):
             self.assertNotIn("CVE-2099-7005", f)                                                # not affected
             self.assertEqual(got["CVE-2099-7006"], ("affected", "critical", "affected"))
             self.assertNotIn("CVE-2099-7007", f)  # Rocky's own advisory says fixed: it wins
+            self.assertEqual(got["CVE-2099-7009"], ("affected", "low", "affected"))  # Red Hat rates it Low
+            self.assertIn("vendor_low_impact_cap", f["CVE-2099-7009"]["explanation"])
             self.assertEqual(got["CVE-2099-7008"][0], "affected")
             rem = json.loads(f["CVE-2099-7001"]["remediation"])
             self.assertEqual(rem["vendor_mitigation"], "Disable the frobnicator module.")
@@ -154,6 +159,18 @@ class CorrelationTest(unittest.TestCase):
             from fleetvuln.query import finding_stats
             st = finding_stats(db, ["distro_status"], ["f.host_id=?"], ["rocky9"])
             self.assertEqual({g["distro_status"]: g["count"] for g in st["groups"]}.get("fix-deferred"), 1)
+
+
+    def test_low_impact_cap_can_be_turned_off(self):
+        from fleetvuln import policy
+        from helpers import HUMAN
+        with TempDir() as tmp:
+            db = self.build(tmp)
+            p = policy.load_policy(db)
+            p["defaults"]["vendor_low_impact_cap"] = None
+            db.set_config("policy", p, HUMAN)
+            runner.correlate(db, log=lambda m: None)
+            self.assertEqual(findings(db, "rocky9")["CVE-2099-7009"]["effective_severity"], "critical")
 
 
 class DeltaTest(unittest.TestCase):

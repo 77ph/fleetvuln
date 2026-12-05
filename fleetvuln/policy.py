@@ -34,6 +34,7 @@ DEFAULT_POLICY: dict = {
         "distro_negligible_cap": "low",      # Debian 'unimportant' / Ubuntu 'negligible' -> effective severity cap (null: off)
         "distro_no_dsa_cap": "medium",       # no fix planned by the distribution: Debian no-dsa / ignored / postponed,
                                              # Red Hat will-not-fix / fix-deferred -> effective severity cap (null: off)
+        "vendor_low_impact_cap": "low",      # the vendor rates the issue Low (Red Hat VEX impact) -> cap (null: off)
         "unbounded_match_cap": "low",        # matched only by a CPE without any version bounds ... (null: off)
         "unbounded_match_min_age_years": 5,  # ... on a vulnerability published more than N years ago
         "kernel_subsystem_absent_cap": "low",  # kernel flaw in a subsystem newer than the running kernel (null: off)

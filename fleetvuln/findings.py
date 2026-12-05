@@ -149,6 +149,12 @@ class Findings:
             eff_sev = dcap
             expl["notes"] = expl["notes"] + [f"distribution triage '{dstat}': effective severity capped at '{dcap}' "
                                              f"by policy (distro_no_dsa_cap)"]
+        vcap = eff.get("vendor_low_impact_cap")
+        if vcap and (ev.distro_note or {}).get("source") == "redhat-vex" and (ev.distro_rating or "") == "low" and \
+                sev_rank(eff_sev) > sev_rank(vcap):
+            eff_sev = vcap
+            expl["notes"] = expl["notes"] + [f"the vendor rates this issue 'Low': effective severity capped at '{vcap}' "
+                                             f"by policy (vendor_low_impact_cap)"]
         ucap, uage = eff.get("unbounded_match_cap"), eff.get("unbounded_match_min_age_years")
         if ucap and uage is not None and ev.weak_evidence == "unbounded" and vuln is not None and \
                 _older_than_years(vuln["published"], float(uage)) and sev_rank(eff_sev) > sev_rank(ucap):
@@ -470,7 +476,8 @@ class Findings:
             comp = self.db.one("SELECT * FROM components WHERE id=?", (f["cid"],))
             expl = loads(f["explanation"], {})
             notes = [n for n in expl.get("notes", []) if "distro_negligible_cap" not in n and "unbounded_match_cap" not in n
-                     and "kernel_subsystem_absent_cap" not in n and "distro_no_dsa_cap" not in n]
+                     and "kernel_subsystem_absent_cap" not in n and "distro_no_dsa_cap" not in n
+                     and "vendor_low_impact_cap" not in n]
             ev = Evaluation(f["vuln_id"], f["verdict"], f["strategy"], expl.get("confidence", "high"), expl.get("rule", ""),
                             expl.get("checks", []), expl.get("evidence", []), notes, f["fix_version"],
                             loads(f["remediation"]), expl.get("basis_verdict"), expl.get("distro_rating"),

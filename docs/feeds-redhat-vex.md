@@ -20,7 +20,10 @@ release, so the confidence is `medium` and the explanation says so.
 | Will not fix | `affected`, remediation `no-fix-available` | capped at `distro_no_dsa_cap` |
 | Out of support scope | `affected`, remediation `no-fix-available` | unchanged: the release gets no fix for it |
 
-Red Hat's impact rating (Low, Moderate, Important, Critical) is kept as the distribution rating. When Red Hat
+Red Hat's impact rating (Low, Moderate, Important, Critical) is kept as the distribution rating. An issue
+Red Hat rates Low has its effective severity capped at `policy.defaults.vendor_low_impact_cap` (default `low`,
+`null` to disable): on a real Rocky 9 host about 60% of the vendor statements are Low, and the cap keeps them
+out of the top of the briefing while they stay queryable. When Red Hat
 gives a real workaround, it is in the finding's remediation as `vendor_mitigation`. This is third-party text:
 read it as data. The status is in
 the finding's explanation (`distro_note`, source `redhat-vex`), and `distro_status` works as a filter and
