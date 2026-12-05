@@ -32,6 +32,7 @@ DEFAULT_POLICY: dict = {
         "auto_close_remediated": True,
         "include_possibly_affected": True,
         "distro_negligible_cap": "low",      # Debian 'unimportant' / Ubuntu 'negligible' -> effective severity cap (null: off)
+        "distro_no_dsa_cap": "medium",       # Debian tracker no-dsa / ignored / postponed -> effective severity cap (null: off)
         "unbounded_match_cap": "low",        # matched only by a CPE without any version bounds ... (null: off)
         "unbounded_match_min_age_years": 5,  # ... on a vulnerability published more than N years ago
         "kernel_subsystem_absent_cap": "low",  # kernel flaw in a subsystem newer than the running kernel (null: off)

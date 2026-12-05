@@ -553,6 +553,7 @@ def h_explain(app: App, req: Request):
                "vuln": "", "open": "bool", "kev": "bool", "miss": "bool", "since_seq": "delta cursor",
                "component": "substring of component key", "label": "key:value", "applicability": "", "strategy": "",
                "class": "component class (kernel, package, ...)", "weak_evidence": "unbounded|subsystem-absent|...",
+               "distro_status": "distribution triage: no-dsa|ignored|postponed|undetermined|end-of-life|...",
                "via": "fix source", "action": "remediation action", "severity": "", "effective_severity": "",
                "summary": "substring of the advisory summary",
                "full": "bool: include explanation (default true)",
@@ -571,10 +572,10 @@ def h_findings(app: App, req: Request):
         if fields:
             d = {k: d[k] for k in fields if k in d}
         else:
-            for k in ("class", "weak_evidence", "via", "action"):  # derived: only on request, items stay as before
+            for k in ("class", "weak_evidence", "distro_status", "via", "action"):  # derived: only on request, items stay as before
                 d.pop(k, None)
         return d
-    derived = ", ".join(f"{DIMENSIONS[k]} AS {k}" for k in ("class", "weak_evidence", "via", "action"))
+    derived = ", ".join(f"{DIMENSIONS[k]} AS {k}" for k in ("class", "weak_evidence", "distro_status", "via", "action"))
     base = (f"SELECT f.*, v.kev, v.summary AS vuln_summary, v.cvss_score, {derived}"
             " FROM findings f LEFT JOIN vulns v ON v.id=f.vuln_id LEFT JOIN hosts h ON h.id=f.host_id")
     order = "f.seq" if req.qint("since_seq") is not None else "f.id"

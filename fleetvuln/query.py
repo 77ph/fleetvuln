@@ -2,8 +2,8 @@
 
 Every dimension maps to a fixed SQL expression from an allow-list: user input selects dimensions and binds
 values, it never becomes SQL text.  Derived dimensions spare callers from joining or parsing JSON themselves:
-``class`` is the component class (prefix of the component key), ``weak_evidence`` and ``via``/``action`` come
-from the explanation and remediation documents, ``kev`` from the advisory.
+``class`` is the component class (prefix of the component key), ``weak_evidence``, ``distro_status`` (the
+distribution's triage, e.g. no-dsa) and ``via``/``action`` come from the explanation and remediation documents, ``kev`` from the advisory.
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ DIMENSIONS = {
     "class": "CASE WHEN instr(f.component_key, ':') > 0"
              " THEN substr(f.component_key, 1, instr(f.component_key, ':') - 1) ELSE f.component_key END",
     "weak_evidence": "COALESCE(json_extract(f.explanation, '$.weak_evidence'), '')",
+    "distro_status": "COALESCE(json_extract(f.explanation, '$.distro_note.status'), '')",
     "via": "COALESCE(json_extract(f.remediation, '$.via'), '')",
     "action": "COALESCE(json_extract(f.remediation, '$.action'), '')",
     "kev": "COALESCE(v.kev, 0)",
@@ -33,7 +34,7 @@ DIMENSIONS = {
 }
 # dimensions usable as exact-match filters (comma list = any of)
 FILTERS = ("verdict", "state", "priority", "strategy", "severity", "effective_severity", "applicability",
-           "host", "vuln", "class", "weak_evidence", "via", "action")
+           "host", "vuln", "class", "weak_evidence", "distro_status", "via", "action")
 FROM = "FROM findings f LEFT JOIN vulns v ON v.id=f.vuln_id LEFT JOIN hosts h ON h.id=f.host_id"
 MAX_GROUPS = 1000
 _LABEL_KEY = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")

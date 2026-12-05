@@ -143,6 +143,12 @@ class Findings:
             eff_sev = cap
             expl["notes"] = expl["notes"] + [f"distribution rates this '{ev.distro_rating}': effective severity capped "
                                              f"at '{cap}' by policy (distro_negligible_cap)"]
+        dcap = eff.get("distro_no_dsa_cap")
+        dstat = (ev.distro_note or {}).get("status")
+        if dcap and dstat in ("no-dsa", "ignored", "postponed") and sev_rank(eff_sev) > sev_rank(dcap):
+            eff_sev = dcap
+            expl["notes"] = expl["notes"] + [f"distribution triage '{dstat}': effective severity capped at '{dcap}' "
+                                             f"by policy (distro_no_dsa_cap)"]
         ucap, uage = eff.get("unbounded_match_cap"), eff.get("unbounded_match_min_age_years")
         if ucap and uage is not None and ev.weak_evidence == "unbounded" and vuln is not None and \
                 _older_than_years(vuln["published"], float(uage)) and sev_rank(eff_sev) > sev_rank(ucap):
@@ -464,11 +470,11 @@ class Findings:
             comp = self.db.one("SELECT * FROM components WHERE id=?", (f["cid"],))
             expl = loads(f["explanation"], {})
             notes = [n for n in expl.get("notes", []) if "distro_negligible_cap" not in n and "unbounded_match_cap" not in n
-                     and "kernel_subsystem_absent_cap" not in n]
+                     and "kernel_subsystem_absent_cap" not in n and "distro_no_dsa_cap" not in n]
             ev = Evaluation(f["vuln_id"], f["verdict"], f["strategy"], expl.get("confidence", "high"), expl.get("rule", ""),
                             expl.get("checks", []), expl.get("evidence", []), notes, f["fix_version"],
                             loads(f["remediation"]), expl.get("basis_verdict"), expl.get("distro_rating"),
-                            expl.get("weak_evidence"))
+                            expl.get("weak_evidence"), expl.get("distro_note"))
             if self.apply_evaluation(host, comp, ev, actor):
                 n += 1
         return n

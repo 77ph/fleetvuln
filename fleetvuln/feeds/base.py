@@ -9,7 +9,6 @@ import hashlib
 import io
 import os
 import random
-import shutil
 import tempfile
 import time
 import urllib.error
@@ -28,6 +27,10 @@ MAX_DECOMPRESSED = 1 << 30
 
 class FeedError(RuntimeError):
     pass
+
+
+class NotModified(FeedError):
+    """A conditional request (If-None-Match) found the resource unchanged."""
 
 
 def backoff_delay(attempt: int, base: float = 2.0, cap: float = 60.0, retry_after: Optional[str] = None) -> float:
@@ -69,6 +72,9 @@ class Fetcher:
                 return urllib.request.urlopen(req, timeout=self.timeout)
             except urllib.error.HTTPError as e:
                 last = e
+                if e.code == 304:
+                    e.close()
+                    raise NotModified(f"{url}: not modified") from e
                 if e.code not in self.RETRY_HTTP:
                     raise FeedError(f"{url}: HTTP {e.code}") from e
                 if attempt < self.retries - 1:
@@ -100,15 +106,37 @@ class Fetcher:
                 raise FeedError(f"{url}: decompressed size exceeds {MAX_DECOMPRESSED >> 20} MiB")
         return data
 
-    def download(self, url: str, dest: str) -> str:
+    def download(self, url: str, dest: str, headers: Optional[dict] = None, accept_gzip: bool = False,
+                 info: Optional[dict] = None) -> str:
+        """Fetch ``url`` into ``dest`` atomically.  ``info`` (optional) receives the response's ``etag``.
+
+        ``accept_gzip`` asks for gzip transfer encoding and decodes it while writing (bounded, like get_bytes).
+        Raises NotModified when ``headers`` carry If-None-Match and the server says 304.
+        """
         fd, tmp = tempfile.mkstemp(prefix=os.path.basename(dest) + ".", suffix=".part", dir=os.path.dirname(dest) or ".")
         os.close(fd)
+        hdrs = dict(headers or {})
+        if accept_gzip:
+            hdrs["Accept-Encoding"] = "gzip"
+        info = info if info is not None else {}
 
         def consume(r):
+            info["etag"] = r.headers.get("ETag", "") if getattr(r, "headers", None) else ""
+            gz = accept_gzip and getattr(r, "headers", None) is not None and \
+                (r.headers.get("Content-Encoding") or "").lower() == "gzip"
+            src = gzip.GzipFile(fileobj=r) if gz else r
+            n = 0
             with open(tmp, "wb") as f:  # rewritten from the start on every attempt
-                shutil.copyfileobj(r, f, 1 << 20)
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    n += len(chunk)
+                    if gz and n > MAX_DECOMPRESSED:  # a hostile mirror cannot gzip-bomb us
+                        raise FeedError(f"{url}: decompressed size exceeds {MAX_DECOMPRESSED >> 20} MiB")
+                    f.write(chunk)
         try:
-            self._read_retrying(url, consume)
+            self._read_retrying(url, consume, hdrs)
             os.replace(tmp, dest)  # atomic: readers see the old or the new file, never a partial one
         finally:
             if os.path.exists(tmp):

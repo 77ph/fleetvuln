@@ -19,7 +19,7 @@ Single process, Python standard library only, one SQLite file (WAL). Modules:
 |---|---|
 | `collectors/collect.sh` | read-only POSIX inventory script |
 | `inventory.py` | parse collector output / manifests, distro resolution, running-kernel derivation, ingestion with per-origin replace |
-| `feeds/` | `osv.py`, `nvd.py`, `extra.py` (KEV, EPSS, local); `base.py` = fetcher + normalized store with per-CVE merge |
+| `feeds/` | `osv.py`, `debian_tracker.py`, `nvd.py`, `extra.py` (KEV, EPSS, local); `base.py` = fetcher + normalized store with per-CVE merge |
 | `versions.py` | dpkg, rpm (incl. `~`/`^`), apk, generic-upstream comparison with confidence |
 | `correlate/engine.py` | candidate lookup + strategies (`distro-package`, `upstream`, `ecosystem`, plugins) → `Evaluation` |
 | `correlate/runner.py` | full per-host passes after inventory changes, delta passes for changed vulns |
@@ -39,6 +39,7 @@ Single process, Python standard library only, one SQLite file (WAL). Modules:
 * `vulns` — one logical record per CVE (or source id when no CVE exists), merged across sources with attribution
 * `advisories`, `advisory_vulns`, `affected` — per-source statements: ecosystem, package, scheme, ranges, explicit versions, status
 * `distro_presence` — which distro releases a tracker lists a package for (rows for releases absent from the fleet are not stored in full)
+* `distro_notes` — a distribution security team's per-release triage of a CVE for a source package (Debian tracker: `no-dsa`, `ignored`, `postponed`, `not-affected`, `end-of-life`, `undetermined`, urgency `unimportant`) with its reason
 * `findings` — verdict, explanation (JSON), remediation, state, applicability, rationale, priority, severities, mitigations, miss
 * `mitigations`, `escalations`, `notifications` (dedupe), `config`, `tokens`, `idempotency`, `cycles`
 * `audit` — append-only (UPDATE/DELETE refused by triggers)
@@ -59,6 +60,11 @@ kernel (custom)        upstream           NVD linux:linux_kernel                
 source-build/firmware  upstream           NVD CPE → CNA ranges → description      generic (+confidence)
 ecosystem              ecosystem          OSV ecosystem rows                      per ecosystem
 ```
+
+Distribution triage (`distro_notes`) grades a distro-package `affected` verdict and is always shown in the
+explanation (`distro_note`): `not-affected` → `not-affected`; `undetermined` → `possibly-affected`;
+`no-dsa`/`ignored`/`postponed` keep the verdict and cap the effective severity (`distro_no_dsa_cap`);
+`end-of-life` is shown without a cap.
 
 Grading: in-range + confident + bounded → `affected`; unbounded range, platform-conditional CPE,
 low-confidence ordering, description match, or no distro statement (pre-EOL) → `possibly-affected`;
