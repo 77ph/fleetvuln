@@ -442,3 +442,39 @@ class BriefingLimitsTest(unittest.TestCase):
             with self.assertRaises(APIError) as cm:  # handled: the unit is gone
                 h_briefing_unit(app, req("GET", {"unit": [big["unit"]]}))
             self.assertEqual(cm.exception.status, 404)
+
+
+class AgentAnswersTest(unittest.TestCase):
+    """Issues #42/#43: hyphenated dimensions; explain tells an unknown id from a known one that does not apply."""
+
+    def test_hyphenated_dimensions(self):
+        from fleetvuln.query import parse_dimensions
+        self.assertEqual(parse_dimensions(["distro-status", "weak_evidence", "effective-severity"]),
+                         ["distro_status", "weak_evidence", "effective_severity"])
+
+    def test_explain_unknown_vs_not_applicable(self):
+        from helpers import AI
+        from fleetvuln import inventory
+        from fleetvuln.api.server import App, Request, h_explain
+        from fleetvuln.db import SYSTEM
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+            inventory.ingest(db, {"host": {"hostname": "syn-1", "machine_id": "mid-syn-1"},
+                                  "os": {"id": "debian", "version_id": "12"},
+                                  "components": [{"class": "package", "pkg_type": "deb", "name": "libfoo",
+                                                  "version": "1.0-1", "source_name": "libfoo",
+                                                  "source_version": "1.0-1", "arch": "amd64"}]}, SYSTEM, host_id="syn-1")
+            src = OSVSource(db, {}, None, tmp)
+            src.import_record(osv("DSA-T-1", ["CVE-2099-3001"], [aff("Debian:12", "libother", "1.0-2")]))
+            src.mark_families_synced()
+            app = App(db, tmp)
+
+            def explain(vid):
+                return h_explain(app, Request("GET", "/", {"host": ["syn-1"], "vuln": [vid]}, {}, b"", {}, AI))[1]
+            known = explain("CVE-2099-3001")      # known, names another package
+            self.assertTrue(known["known"])
+            self.assertIn("no component of this host is named", known["summary"])
+            unknown = explain("CVE-2099-3999")    # no feed has it
+            self.assertFalse(unknown["known"])
+            self.assertIn("unknown vulnerability id", unknown["summary"])
+            self.assertIn("osv:Debian", [f["source"] for f in unknown["feeds"]])

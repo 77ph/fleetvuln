@@ -79,6 +79,7 @@ def parse_dimensions(by: list) -> list:
         raise QueryError("give at least one dimension to group by")
     if len(by) > 4:
         raise QueryError("at most 4 group-by dimensions")
+    by = [d.replace("-", "_") if isinstance(d, str) else d for d in by]  # the filter flags spell them with '-'
     bad = [d for d in by if d not in DIMENSIONS]
     if bad:
         raise QueryError(f"unknown dimension {bad[0][:40]!r}; one of: {', '.join(DIMENSIONS)}")

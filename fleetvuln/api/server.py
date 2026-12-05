@@ -553,11 +553,22 @@ def h_explain(app: App, req: Request):
     out = [{"component": comp_dict(comp), "explanation": ev.explanation(), "remediation": ev.remediation}
            for comp, _, ev in iter_evaluations(corr, ctx, comps, {vid}, req.q("component"))]
     existing = [finding_dict(r) for r in app.db.q("SELECT * FROM findings WHERE host_id=? AND vuln_id=?", (host["id"], vid))]
-    return 200, {"host": host["id"], "vuln": vid, "advisory_coverage": {"ecosystems": ctx.ecosystems, "eol": ctx.eol,
-                                                                        "stale": ctx.stale},
-                 "evaluations": out, "findings": existing,
-                 "summary": ("no component of this host is named by any advisory for this vulnerability"
-                             if not out else f"{len(out)} component(s) evaluated")}
+    known = bool(out or existing) or app.db.one("SELECT 1 FROM vulns WHERE id=?", (vid,)) is not None or \
+        app.db.one("SELECT 1 FROM advisory_vulns WHERE vuln_id=? LIMIT 1", (vid,)) is not None
+    res = {"host": host["id"], "vuln": vid, "known": known,
+           "advisory_coverage": {"ecosystems": ctx.ecosystems, "eol": ctx.eol, "stale": ctx.stale},
+           "evaluations": out, "findings": existing}
+    if out:
+        res["summary"] = f"{len(out)} component(s) evaluated"
+    elif known:
+        res["summary"] = "no component of this host is named by any advisory for this vulnerability"
+    else:
+        # "clear" and "no data" call for different next steps: a typo or a feed gap must not read as a clean bill
+        res["summary"] = ("unknown vulnerability id: no synced feed has a record of it. Check the id, and whether "
+                          "the feeds below cover it and are current")
+        res["feeds"] = [{"source": r["source"], "status": r["status"], "last_success": r["last_success"]}
+                        for r in app.db.q("SELECT source, status, last_success FROM feed_state ORDER BY source")]
+    return 200, res
 
 
 # --------------------------------------------------------------------------- findings
