@@ -47,7 +47,8 @@ def sync_feeds(db: Database, cfg: dict, workdir: str, only: Optional[list] = Non
 
 def _sync_feeds_locked(db: Database, cfg: dict, workdir: str, only: Optional[list], full: bool, log) -> dict:
     feeds_cfg = cfg["feeds"]
-    fetcher = Fetcher(offline=bool(feeds_cfg.get("offline")))
+    fetcher = Fetcher(offline=bool(feeds_cfg.get("offline")),
+                      allow_redirect_hosts=[h for h in feeds_cfg.get("allow_redirect_hosts") or [] if isinstance(h, str)])
     results: dict = {}
     for name, cls in plugins.sources(cfg).items():
         scfg = feeds_cfg.get(name, {}) or {}

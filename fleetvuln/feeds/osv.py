@@ -17,7 +17,7 @@ import zipfile
 from typing import Iterable, Optional
 
 from ..db import Database, dumps, now
-from .base import FeedError, Source, is_distro_ecosystem, scheme_for_ecosystem
+from .base import FeedError, Source, is_distro_ecosystem, scheme_for_ecosystem, shrinks
 
 DEFAULT_BASE = "https://osv-vulnerabilities.storage.googleapis.com"
 FULL_RESYNC_THRESHOLD = 4000
@@ -226,8 +226,13 @@ class OSVSource(Source):
                 if cursor and not self.cfg.get("store_all_releases") and set(pats) - set(prev):
                     log(f"osv: {eco}: fleet now has {sorted(set(pats) - set(prev))}: full re-import")
                     cursor = None
-                res = self._sync_eco(eco, cursor, log)
+                prev_full = (json.loads(st.get("stats") or "{}") or {}).get("full_records")
+                res = self._sync_eco(eco, cursor, log, prev_full=prev_full, force=full)
+                res.setdefault("full_records", prev_full)
                 res["patterns"] = pats
+                if self.store.stale:
+                    log(f"osv: {eco}: {self.store.stale} records older than the stored version skipped (no rollback)")
+                    res["stale_skipped"], self.store.stale = self.store.stale, 0
                 self.save_state(key, cursor=res.pop("cursor"), last_success=now(), status="ok", error=None, stats=res)
                 stats[eco] = res
             except Exception as e:  # degrade per ecosystem, never fail the cycle
@@ -236,7 +241,8 @@ class OSVSource(Source):
                 log(f"osv: {eco}: {e}")
         return stats
 
-    def _sync_eco(self, eco: str, cursor: Optional[str], log) -> dict:
+    def _sync_eco(self, eco: str, cursor: Optional[str], log, prev_full: Optional[int] = None,
+                  force: bool = False) -> dict:
         csv = self.fetcher.get_bytes(self.url(eco, "modified_id.csv")).decode("utf-8", "replace")
         lines = [ln.split(",", 1) for ln in csv.splitlines() if "," in ln]
         newest = lines[0][0] if lines else (cursor or now())
@@ -269,7 +275,14 @@ class OSVSource(Source):
         dest = os.path.join(self.workdir, f"osv-{eco.replace(' ', '_').replace('/', '_')}.zip")
         log(f"osv: {eco}: downloading full export")
         self.fetcher.download(self.url(eco, "all.zip"), dest)
+        with zipfile.ZipFile(dest) as zf:
+            count = sum(1 for x in zf.namelist() if x.endswith(".json"))
+        if not force and shrinks(count, prev_full):
+            os.remove(dest)
+            raise FeedError(f"{eco}: the export has {count} records, the last one {prev_full}; refusing a drop of more "
+                            f"than half (truncated or tampered export?). If it is real: fleetvuln feeds sync --full osv")
         res = self.import_zip(dest, log)
+        res["full_records"] = count
         try:
             os.remove(dest)
         except OSError:

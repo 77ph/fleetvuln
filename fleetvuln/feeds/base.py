@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Iterable, Optional
 
@@ -41,11 +42,37 @@ def backoff_delay(attempt: int, base: float = 2.0, cap: float = 60.0, retry_afte
     return delay
 
 
+class _RedirectPolicy(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to the same host (or an explicitly allowed one), and never from https to http.
+
+    The feed allow-list names the hosts fleetvuln talks to; an unrestricted redirect would let a compromised or
+    misconfigured endpoint send it (and request headers such as an API key) anywhere, or downgrade TLS.
+    """
+
+    def __init__(self, allow_hosts=()):
+        super().__init__()
+        self.allow_hosts = {h.lower() for h in allow_hosts}
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        problem = None
+        if old.scheme == "https" and new.scheme != "https":
+            problem = "downgrades https"
+        elif (new.hostname or "").lower() != (old.hostname or "").lower() and \
+                (new.hostname or "").lower() not in self.allow_hosts:
+            problem = f"leaves {old.hostname} for {new.hostname} (feeds.allow_redirect_hosts)"
+        if problem:
+            fp.close()
+            raise FeedError(f"{req.full_url}: refusing a redirect that {problem}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class Fetcher:
     RETRY_HTTP = (408, 425, 429, 500, 502, 503, 504)
 
     def __init__(self, timeout: int = 60, retries: int = 5, offline: bool = False, sleep=time.sleep,
-                 deadline: float = 300.0, clock=time.monotonic):
+                 deadline: float = 300.0, clock=time.monotonic, allow_redirect_hosts=()):
+        self.opener = urllib.request.build_opener(_RedirectPolicy(allow_redirect_hosts))
         self.timeout = timeout
         self.retries = retries
         self.offline = offline
@@ -66,7 +93,7 @@ class Fetcher:
                 break
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
-                return urllib.request.urlopen(req, timeout=self.timeout)
+                return self.opener.open(req, timeout=self.timeout)
             except urllib.error.HTTPError as e:
                 last = e
                 if e.code not in self.RETRY_HTTP:
@@ -177,6 +204,19 @@ def is_distro_ecosystem(eco: str) -> bool:
     return eco.split(":", 1)[0] in DISTRO_PREFIXES
 
 
+def _older(new: Optional[str], stored: Optional[str]) -> bool:
+    """True when ``new`` is an earlier modification time than ``stored`` (ISO 8601, compared to the second)."""
+    if not new or not stored:
+        return False
+    return new.replace(" ", "T")[:19] < stored.replace(" ", "T")[:19]
+
+
+def shrinks(new: int, old: Optional[int], limit: float = 0.5, minimum: int = 100) -> bool:
+    """Plausibility: would ``new`` records replace ``old`` with less than ``limit`` of them?  Real advisory data
+    grows; a sudden drop is a truncated download or a broken or tampered mirror."""
+    return bool(old) and old >= minimum and new < old * limit
+
+
 class Store:
     """Writes normalized advisory data; merges per-CVE across sources."""
 
@@ -184,6 +224,7 @@ class Store:
 
     def __init__(self, db: Database):
         self.db = db
+        self.stale = 0  # records older than the stored version of the same advisory: skipped (no rollback)
 
     def advisory_digest(self, payload: Any) -> str:
         return hashlib.sha256(dumps(payload).encode()).hexdigest()[:32]
@@ -198,8 +239,12 @@ class Store:
         digest = self.advisory_digest(digest_payload if digest_payload is not None
                                       else [vuln_ids, affected_rows, vuln_fields, withdrawn])
         with self.db.tx() as c:
-            old = c.execute("SELECT digest FROM advisories WHERE id=?", (adv_id,)).fetchone()
+            old = c.execute("SELECT digest, modified FROM advisories WHERE id=?", (adv_id,)).fetchone()
             if old and old["digest"] == digest:
+                return False
+            if old and source != "local" and _older(modified, old["modified"]):
+                # a replayed or stale copy (old mirror, old export) must not roll back a newer statement
+                self.stale += 1
                 return False
             c.execute("INSERT INTO advisories(id, source, modified, withdrawn, digest) VALUES(?,?,?,?,?)"
                       " ON CONFLICT(id) DO UPDATE SET modified=excluded.modified, withdrawn=excluded.withdrawn,"

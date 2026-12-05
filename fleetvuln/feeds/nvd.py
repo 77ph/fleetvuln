@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
 
 from ..db import dumps, loads, now, parse_ts
-from .base import Source
+from .base import FeedError, Source, shrinks
 
 API = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 PAGE = 2000
@@ -199,6 +199,13 @@ class NVDSource(Source):
                     if ws:
                         q.update(lastModStartDate=ws, lastModEndDate=we)
                     data = json.loads(self.fetcher.get_bytes(base + "?" + urllib.parse.urlencode(q), headers))
+                    if ws is None and idx == 0 and not full:
+                        stored = self.db.one("SELECT COUNT(*) AS n FROM advisories WHERE source='nvd'"
+                                             " AND withdrawn IS NULL")["n"]
+                        if shrinks(int(data.get("totalResults") or 0), stored, minimum=1000):
+                            raise FeedError(f"nvd: the API reports {data.get('totalResults')} CVEs, {stored} are stored; "
+                                            "refusing a drop of more than half (broken or tampered endpoint?). "
+                                            "If it is real: fleetvuln feeds sync --full nvd")
                     got = len(data.get("vulnerabilities") or [])
                     changed += self.import_page(data)
                     total += got
@@ -213,8 +220,11 @@ class NVDSource(Source):
         except Exception as e:
             self.save_state(status="error", error=str(e)[:500])
             raise
+        stats = {"fetched": total, "changed": changed}
+        if self.store.stale:
+            stats["stale_skipped"] = self.store.stale  # older than the stored version: no rollback
         self.save_state(cursor=started.strftime("%Y-%m-%dT%H:%M:%SZ"), last_success=now(), status="ok", error=None,
-                        stats={"fetched": total, "changed": changed})
+                        stats=stats)
         with self.db.tx() as c:
             c.execute("DELETE FROM meta WHERE key='nvd_resume'")
         return {"fetched": total, "changed": changed}
