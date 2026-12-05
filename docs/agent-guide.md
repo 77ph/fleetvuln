@@ -149,6 +149,9 @@ GET /api/v1/audit?object_type=finding&object_id=123
 GET /api/v1/changes?since=<cursor>                         # ids of everything changed
 ```
 
+`explain` answers "are we affected by X?". Check `known` first: `false` means no synced feed has the id (a
+typo, or a gap in the feeds listed under `feeds`). That is "no data", not "clear". Say so to the human.
+
 ### Keep your context small
 
 Prefer counts and compact forms to full documents. The full briefing can run to 100 KB on a large fleet.
