@@ -195,6 +195,9 @@ def cmd_briefing(args):
         lines.append(f"  {u['priority']:<4} {u['action']:<28} {str(u['target']):<24} -> {u['to'] or '?':<26} "
                      f"{u['vuln_count']:>4} vulns  {len(u['hosts'])} host(s): {', '.join(u['hosts'][:5])}"
                      + ("  KEV" if u["kev"] else ""))
+    for name, t in (b.get("truncated") or {}).items():
+        lines.append(f"  ... {t['total'] - t['listed']} more {name.replace('_', ' ')} not listed"
+                     + (" (--limit 0: all)" if name == "needs_decision" else f" ({t['more']})"))
     gaps = {k: v for k, v in b["coverage_gaps"].items() if v}
     if gaps:
         lines += ["", "coverage gaps: " + ", ".join(f"{k}={v}" for k, v in gaps.items())]
@@ -422,7 +425,7 @@ def main(argv=None):
 
     s = sub.add_parser("briefing", help="show the briefing")
     s.add_argument("--since", type=int)
-    s.add_argument("--limit", type=int, default=40)
+    s.add_argument("--limit", type=int, default=40, help="remediation units listed (0: all)")
     s.add_argument("--compact", action="store_true", help="with --json: counts and one line per decision unit")
     s.set_defaults(fn=cmd_briefing)
 

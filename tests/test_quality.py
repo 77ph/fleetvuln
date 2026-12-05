@@ -379,3 +379,66 @@ class RemediationTargetTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BriefingLimitsTest(unittest.TestCase):
+    """Issues #36/#37: counts are totals, every cut list says so, and a whole unit can be moved by its id."""
+
+    def test_totals_markers_and_unit_transition(self):
+        from helpers import AI
+        from fleetvuln import briefing, inventory
+        from fleetvuln.api.server import App, Request, h_briefing_unit, h_bulk_transition
+        from fleetvuln.correlate import runner
+        from fleetvuln.db import SYSTEM
+        from fleetvuln.findings import Findings
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+            comps = [{"class": "package", "pkg_type": "deb", "name": "libmany", "version": "1.0-1",
+                      "source_name": "libmany", "source_version": "1.0-1", "arch": "amd64"}]
+            comps += [{"class": "package", "pkg_type": "deb", "name": f"libone{i}", "version": "1.0-1",
+                       "source_name": f"libone{i}", "source_version": "1.0-1", "arch": "amd64"} for i in range(45)]
+            inventory.ingest(db, {"host": {"hostname": "syn-1", "machine_id": "mid-syn-1"},
+                                  "os": {"id": "debian", "version_id": "12"}, "components": comps}, SYSTEM,
+                             host_id="syn-1")
+            src = OSVSource(db, {}, None, tmp)
+            crit = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+            for i in range(250):  # one unit: 250 findings
+                src.import_record(osv(f"DSA-T-{i}", [f"CVE-2099-{1000 + i}"], [aff("Debian:12", "libmany", "1.0-2")],
+                                      severity=crit))
+            for i in range(45):   # 45 more units
+                src.import_record(osv(f"DSA-U-{i}", [f"CVE-2099-{2000 + i}"], [aff("Debian:12", f"libone{i}", "1.0-2")],
+                                      severity=crit))
+            src.mark_families_synced()
+            runner.correlate(db, log=lambda m: None)
+            fs = Findings(db)
+            for i in range(60):
+                fs.raise_escalation(AI, f"question {i}", "synthetic")
+            b = briefing.build(db, since=0)
+            self.assertEqual(b["summary"]["open_escalations"], 60)                       # #36: the real count
+            self.assertEqual(b["truncated"]["escalations"], {"listed": 50, "total": 60, "more": "GET /api/v1/escalations"})
+            self.assertEqual(b["summary"]["needs_decision"], 46)
+            self.assertEqual((b["truncated"]["needs_decision"]["listed"], b["truncated"]["needs_decision"]["total"]),
+                             (40, 46))
+            self.assertEqual(len(briefing.build(db, since=0, limit=0)["needs_decision"]), 46)  # limit 0: all
+            big = next(u for u in b["needs_decision"] if u["target"] == "libmany")
+            self.assertEqual((big["finding_count"], len(big["finding_ids"]), big["finding_ids_truncated"]),
+                             (250, 200, True))
+            self.assertTrue(any("finding_ids_truncated" in h for h in b["hints"]))
+            self.assertIn("truncated", briefing.compact(b))
+            app = App(db, tmp)
+
+            def req(method, query=None, body=None):
+                return Request(method, "/", query or {}, {}, json.dumps(body).encode() if body else b"", {}, AI)
+            st, ids = h_briefing_unit(app, req("GET", {"unit": [big["unit"]]}))
+            self.assertEqual((st, ids["finding_count"], len(ids["finding_ids"])), (200, 250, 250))
+            st, res = h_bulk_transition(app, req("POST", body={"unit": big["unit"], "state": "deferred",
+                                                               "reason": "waiting for the vendor",
+                                                               "review_at": "2099-12-31"}))
+            self.assertEqual((st, len(res["ok"]), res["failed"]), (200, 250, {}))
+            after = briefing.build(db, since=0)
+            self.assertNotIn("libmany", [u["target"] for u in after["needs_decision"]])
+            self.assertEqual(after["truncated"]["needs_decision"]["total"], 45)
+            from fleetvuln.api.server import APIError
+            with self.assertRaises(APIError) as cm:  # handled: the unit is gone
+                h_briefing_unit(app, req("GET", {"unit": [big["unit"]]}))
+            self.assertEqual(cm.exception.status, 404)
