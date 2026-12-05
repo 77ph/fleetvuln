@@ -44,13 +44,17 @@ Authorization: Bearer <agent token>
 | field | use |
 |---|---|
 | `cursor.next` | store it; pass as `?since=` next time (or use `GET /changes?since=`) |
-| `needs_decision[]` | **remediation units**: one action (`upgrade-package`, `rebuild-or-upgrade-upstream`, `reboot`, `no-fix-available`, `upgrade-or-replace`, `investigate`) on one target, with all affected hosts, vulns and `finding_ids` |
+| `needs_decision[]` | **remediation units**: one action (`upgrade-package`, `rebuild-or-upgrade-upstream`, `reboot`, `no-fix-available`, `upgrade-or-replace`, `investigate`) on one target, with all affected hosts, vulns and `finding_ids`. Each unit has a `unit` id. A unit lists at most 200 `finding_ids` and 25 `vulns`; `finding_count` and `vuln_count` are the totals, and `finding_ids_truncated` says the list is partial |
 | `state_changes[]` | what the system did on its own (remediated after an upgrade, reopened on regression, verdict changes) |
 | `review_due[]` | deferred / accepted-risk findings past their review date |
 | `escalations[]` | open escalations (policy-raised or yours) |
 | `coverage_gaps` | why a "clear" might not be trustworthy: stale/missing inventory, failing collectors, OSes without advisory data, unidentified components |
 | `feed_health[]` | stale or failing sources |
 | `policy_drift` | the live policy differs from the last applied config file |
+| `truncated` | every list cut below its total: `{"listed": n, "total": N, "more": "<how to get the rest>"}`. The `summary` counts are always totals |
+
+Lists are cut to keep the briefing small (40 units by default; `?limit=0` lists all). Never treat a listed
+part as the whole: check `truncated`, and `finding_ids_truncated` on each unit.
 
 ## 3. Triage: show your work
 
@@ -73,8 +77,10 @@ POST /api/v1/findings/123/triage
 }
 ```
 
-`next_state` may be `triaged` (default), `action-decided`, `deferred`, … Use
-`POST /api/v1/findings/transition` with `ids` from a remediation unit to move a whole unit at once.
+`next_state` may be `triaged` (default), `action-decided`, `deferred`, … To move a whole unit at once, use
+`POST /api/v1/findings/transition` with `{"unit": "<unit>", "state": …, "reason": …}`: the server resolves
+every finding of the unit, not only the 200 listed. `GET /api/v1/briefing/unit?unit=<unit>` lists them all.
+`ids` (at most 5000 per call) still works for a hand-picked set.
 
 Rules enforced by the server (you get a structured `409/422/403` if you break them):
 

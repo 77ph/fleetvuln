@@ -107,6 +107,8 @@ def route(method: str, pattern: str, scope: Optional[str], summary: str, **doc):
     return deco
 
 
+MAX_UNIT_IDS = 50000  # a unit moved by its id: a kernel unit can hold thousands of findings
+
 # --------------------------------------------------------------------------- helpers
 
 def enc_cursor(d: dict) -> str:
@@ -235,11 +237,24 @@ def h_openapi(app: App, req: Request):
 # --------------------------------------------------------------------------- briefing / cycles
 
 @route("GET", "/api/v1/briefing", "read", "Consumption-ready per-cycle briefing",
-       params={"since": "change cursor (seq); default: start of the latest cycle", "limit": "max remediation units (40)",
+       params={"since": "change cursor (seq); default: start of the latest cycle",
+               "limit": "max remediation units (40; 0: all). Cut lists are named in 'truncated'",
                "compact": "bool: counts and one line per decision unit, no per-finding detail"})
 def h_briefing(app: App, req: Request):
     b = briefing.build(app.db, since=req.qint("since"), limit=req.qint("limit", 40))
     return 200, briefing.compact(b) if req.qbool("compact") else b
+
+
+@route("GET", "/api/v1/briefing/unit", "read", "Every finding id of one remediation unit (the briefing lists 200)",
+       params={"unit": "the unit's 'unit' value from the briefing"})
+def h_briefing_unit(app: App, req: Request):
+    unit = req.q("unit")
+    if not unit:
+        raise APIError(400, "missing_parameter", "'unit' is required")
+    ids = briefing.unit_finding_ids(app.db, unit)
+    if ids is None:
+        raise APIError(404, "not_found", "no open remediation unit with this id (it may have been handled)")
+    return 200, {"unit": unit, "finding_count": len(ids), "finding_ids": ids}
 
 
 def _run_cycle_bg(app: App, feeds: bool, collect: bool) -> None:
@@ -674,16 +689,29 @@ def h_transition(app: App, req: Request):
 
 
 @route("POST", "/api/v1/findings/transition", "agent", "Bulk state change (e.g. a whole remediation unit)",
-       body={"ids": "[finding ids]", "state": "", "reason": "", "review_at": ""})
+       body={"ids": "[finding ids]", "unit": "instead of ids: every finding of a briefing unit", "state": "",
+             "reason": "", "review_at": ""})
 def h_bulk_transition(app: App, req: Request):
     b = req.json
-    need(b, "ids", "state", "reason")
-    if len(b["ids"]) > 5000:
-        raise APIError(422, "too_many", "at most 5000 ids per call")
-    fs = app.findings()
-    ok, failed = [], {}
+    need(b, "state", "reason")
+    if ("ids" in b) == ("unit" in b):
+        raise APIError(400, "invalid_value", "give exactly one of 'ids' or 'unit'")
+    if "unit" in b:
+        if not isinstance(b["unit"], str) or not b["unit"]:
+            raise APIError(400, "invalid_value", "'unit' must be a unit id from the briefing")
+        ids = briefing.unit_finding_ids(app.db, b["unit"])
+        if ids is None:
+            raise APIError(404, "not_found", "no open remediation unit with this id (it may have been handled)")
+        b = dict(b, ids=ids)
+        cap = MAX_UNIT_IDS
+    else:
+        cap = 5000
     if not isinstance(b["ids"], list):
         raise APIError(400, "invalid_value", "'ids' must be a list of finding ids")
+    if len(b["ids"]) > cap:
+        raise APIError(422, "too_many", f"at most {cap} ids per call")
+    fs = app.findings()
+    ok, failed = [], {}
     for fid in b["ids"]:
         if isinstance(fid, bool) or not (isinstance(fid, int) or (isinstance(fid, str) and fid.isdigit() and len(fid) <= 18)):
             failed[str(fid)[:40]] = {"code": "invalid_id", "message": "finding id must be an integer"}

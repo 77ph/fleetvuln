@@ -135,6 +135,30 @@ def _unit_key(f, rem: Optional[dict] = None, comp: Optional[dict] = None) -> tup
             f["component_key"].split(":")[1] if f["component_key"].startswith("package:") else "")  # deb/rpm/apk
 
 
+UNIT_IDS_LISTED = 200   # finding ids carried by a unit in the briefing (the rest: by its "unit" id)
+UNIT_VULNS_LISTED = 25
+LIST_LIMIT = 50          # escalations, review_due
+
+
+def unit_id(key: tuple) -> str:
+    """A stable name for a remediation unit: action|target|unknown-marker|package type."""
+    return "|".join("" if x is None else str(x) for x in key)
+
+
+def _needs_rows(db: Database) -> list:
+    # only the columns units need: the explanation JSON of every open finding is not loaded (fleet scale)
+    return db.q("SELECT f.id, f.host_id, f.vuln_id, f.verdict, f.priority, f.severity, f.remediation,"
+                " f.component_key, json_extract(f.explanation, '$.component') AS comp, v.kev"
+                " FROM findings f LEFT JOIN vulns v ON v.id=f.vuln_id"
+                " WHERE f.state='new' AND f.priority<>'below-threshold' ORDER BY f.id")
+
+
+def unit_finding_ids(db: Database, unit: str) -> Optional[list]:
+    """All finding ids of a remediation unit as the briefing forms it now; None if there is no such unit."""
+    ids = [f["id"] for f in _needs_rows(db) if unit_id(_unit_key(f)) == unit]
+    return ids or None
+
+
 def remediation_units(rows: list, limit: Optional[int] = 40, totals: Optional[dict] = None) -> list[dict]:
     units: dict[tuple, dict] = {}
     for f in rows:
@@ -143,7 +167,7 @@ def remediation_units(rows: list, limit: Optional[int] = 40, totals: Optional[di
         k = _unit_key(f, rem, comp)
         u = units.get(k)
         if u is None:
-            u = units[k] = {"action": k[0], "target": k[1], "to": None, "pkg_type": k[3] or None, "note": rem.get("note"),
+            u = units[k] = {"unit": unit_id(k), "action": k[0], "target": k[1], "to": None, "pkg_type": k[3] or None, "note": rem.get("note"),
                             "via": rem.get("via"), "priority": f["priority"], "kev": False, "max_severity": "unknown",
                             "verdicts": set(), "hosts": set(), "vulns": set(), "finding_ids": [],
                             "component_class": comp.get("class"), "paths": set()}
@@ -165,9 +189,12 @@ def remediation_units(rows: list, limit: Optional[int] = 40, totals: Optional[di
             u["kev"] = True
     out = []
     for u in units.values():
-        out.append({**u, "hosts": sorted(u["hosts"]), "vulns": sorted(u["vulns"])[:25], "vuln_count": len(u["vulns"]),
-                    "verdicts": sorted(u["verdicts"]), "paths": sorted(u["paths"])[:10],
-                    "finding_ids": u["finding_ids"][:200], "finding_count": len(u["finding_ids"])})
+        out.append({**u, "hosts": sorted(u["hosts"]), "vulns": sorted(u["vulns"])[:UNIT_VULNS_LISTED],
+                    "vuln_count": len(u["vulns"]), "verdicts": sorted(u["verdicts"]), "paths": sorted(u["paths"])[:10],
+                    "finding_ids": u["finding_ids"][:UNIT_IDS_LISTED], "finding_count": len(u["finding_ids"]),
+                    # explicit: an agent must not take the listed ids for the whole unit
+                    "finding_ids_truncated": len(u["finding_ids"]) > UNIT_IDS_LISTED,
+                    "vulns_truncated": len(u["vulns"]) > UNIT_VULNS_LISTED})
     out.sort(key=lambda u: (PRIO_ORDER.get(u["priority"], 9), not u["kev"], -sev_rank(u["max_severity"]), -u["vuln_count"]))
     if totals is not None:
         totals["units"] = len(out)
@@ -184,11 +211,7 @@ def build(db: Database, since: Optional[int] = None, limit: int = 40) -> dict:
         r = db.one("SELECT to_seq FROM cycles WHERE status='ok' AND to_seq IS NOT NULL ORDER BY id DESC LIMIT 1 OFFSET 1")
         since = r["to_seq"] if r else 0
     open_ph = ",".join("?" * len(OPEN_STATES))
-    # only the columns units need: the explanation JSON of every open finding is not loaded (fleet scale)
-    needs = db.q("SELECT f.id, f.host_id, f.vuln_id, f.verdict, f.priority, f.severity, f.remediation,"
-                 " f.component_key, json_extract(f.explanation, '$.component') AS comp, v.kev"
-                 " FROM findings f LEFT JOIN vulns v ON v.id=f.vuln_id"
-                 " WHERE f.state='new' AND f.priority<>'below-threshold' ORDER BY f.id")
+    needs = _needs_rows(db)
     unit_totals: dict = {}
     units = remediation_units(needs, None, unit_totals)
     counts = {}
@@ -198,18 +221,38 @@ def build(db: Database, since: Optional[int] = None, limit: int = 40) -> dict:
     states = {r["state"]: r["n"] for r in db.q("SELECT state, COUNT(*) n FROM findings GROUP BY state")}
     new_since = db.one("SELECT COUNT(*) FROM findings WHERE created_seq>?", (since,))[0]
     changes = []
-    for a in db.q("SELECT * FROM audit WHERE cseq>? AND actor_kind='system' AND object_type='finding'"
-                  " AND action IN ('finding.reopen','finding.verdict','finding.state') ORDER BY seq DESC LIMIT 60", (since,)):
+    change_where = ("FROM audit WHERE cseq>? AND actor_kind='system' AND object_type='finding'"
+                    " AND action IN ('finding.reopen','finding.verdict','finding.state')")
+    changes_total = db.one(f"SELECT COUNT(*) {change_where}", (since,))[0]
+    for a in db.q(f"SELECT * {change_where} ORDER BY seq DESC LIMIT 60", (since,)):
         changes.append({"finding_id": int(a["object_id"]), "action": a["action"], "from": loads(a["before"]),
                         "to": loads(a["after"]), "reason": a["reason"], "ts": a["ts"]})
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     review_due = [{"finding_id": r["id"], "state": r["state"], "review_at": r["review_at"], "vuln": r["vuln_id"],
                    "host": r["host_id"], "reason": r["state_reason"]}
                   for r in db.q("SELECT * FROM findings WHERE state IN ('deferred','accepted-risk') AND review_at<=?"
-                                " ORDER BY review_at LIMIT 50", (today,))]
+                                f" ORDER BY review_at LIMIT {LIST_LIMIT}", (today,))]
+    review_total = db.one("SELECT COUNT(*) FROM findings WHERE state IN ('deferred','accepted-risk') AND review_at<=?",
+                          (today,))[0]
     mit_due = [{"mitigation_id": r["id"], "title": r["title"], "review_at": r["review_at"]}
                for r in db.q("SELECT * FROM mitigations WHERE active=1 AND review_at IS NOT NULL AND review_at<=?", (today,))]
-    esc = [dict(r) for r in db.q("SELECT * FROM escalations WHERE state='open' ORDER BY id DESC LIMIT 50")]
+    esc = [dict(r) for r in db.q(f"SELECT * FROM escalations WHERE state='open' ORDER BY id DESC LIMIT {LIST_LIMIT}")]
+    esc_total = db.one("SELECT COUNT(*) FROM escalations WHERE state='open'")[0]
+    listed = units[:limit] if limit and limit > 0 else units  # limit <= 0: every unit
+    # every list cut below its total says so here: {"listed": n, "total": N, "more": how to get the rest}
+    truncated = {}
+    if len(listed) < len(units):
+        truncated["needs_decision"] = {"listed": len(listed), "total": len(units),
+                                       "more": "GET /api/v1/briefing?limit=N (limit=0: all units)"}
+    if esc_total > len(esc):
+        truncated["escalations"] = {"listed": len(esc), "total": esc_total, "more": "GET /api/v1/escalations"}
+    if review_total > len(review_due):
+        truncated["review_due"] = {"listed": len(review_due), "total": review_total,
+                                   "more": "GET /api/v1/findings?state=deferred,accepted-risk"}
+    if changes_total > len(changes):
+        truncated["state_changes"] = {"listed": len(changes), "total": changes_total,
+                                      "more": "GET /api/v1/changes?since=<cursor.since>"}
+    big = [u["unit"] for u in listed if u["finding_ids_truncated"]]
     misses = db.one("SELECT COUNT(*) FROM findings WHERE miss=1")[0]
     cov = coverage(db)
     cov_summary = {k: (len(v) if isinstance(v, (list, dict)) else v) for k, v in cov.items()}
@@ -217,6 +260,12 @@ def build(db: Database, since: Optional[int] = None, limit: int = 40) -> dict:
     hints = []
     if needs:
         hints.append("triage needs_decision units: POST /api/v1/findings/{id}/triage with rationale.checks")
+    if big:
+        hints.append(f"{len(big)} unit(s) list only part of their finding_ids (finding_ids_truncated): move a whole unit "
+                     "with POST /api/v1/findings/transition {\"unit\": <unit>, ...}, or list it with "
+                     "GET /api/v1/briefing/unit?unit=<unit>")
+    if truncated:
+        hints.append("some lists are cut: see 'truncated' for the totals and how to get the rest")
     if review_due:
         hints.append("review_due findings passed their review date: re-triage or extend with a reason")
     if cov_summary["stale_inventory"] or cov_summary["never_inventoried"] or cov_summary["collect_errors"]:
@@ -229,9 +278,10 @@ def build(db: Database, since: Optional[int] = None, limit: int = 40) -> dict:
         "summary": {"open_by_priority": counts, "by_state": states, "new_findings_since_cursor": new_since,
                     # decisions, not rows: one kernel upgrade with thousands of CVEs is one decision
                     "needs_decision": unit_totals["units"], "needs_decision_by_priority": unit_totals["units_by_priority"],
-                    "needs_decision_findings": len(needs), "open_escalations": len(esc), "review_due": len(review_due),
+                    "needs_decision_findings": len(needs), "open_escalations": esc_total, "review_due": review_total,
                     "misses_recorded": misses, "hosts": db.one("SELECT COUNT(*) FROM hosts")[0]},
-        "needs_decision": units[:limit],
+        "needs_decision": listed,
+        "truncated": truncated,
         "state_changes": changes,
         "review_due": review_due,
         "mitigations_review_due": mit_due,
@@ -243,7 +293,7 @@ def build(db: Database, since: Optional[int] = None, limit: int = 40) -> dict:
     }
 
 
-COMPACT_UNIT_KEYS = ("priority", "action", "target", "to", "vuln_count", "finding_count", "kev", "max_severity")
+COMPACT_UNIT_KEYS = ("unit", "priority", "action", "target", "to", "vuln_count", "finding_count", "kev", "max_severity")
 
 
 def compact(b: dict) -> dict:
@@ -258,7 +308,7 @@ def compact(b: dict) -> dict:
                            for u in b["needs_decision"]],
         "state_changes": len(b["state_changes"]) if isinstance(b["state_changes"], list) else b["state_changes"],
         "review_due": len(b["review_due"]), "mitigations_review_due": len(b["mitigations_review_due"]),
-        "escalations": len(b["escalations"]),
+        "escalations": len(b["escalations"]), "truncated": b.get("truncated", {}),
         "coverage_gaps": {k: v for k, v in b["coverage_gaps"].items() if v},
         "feed_health": b["feed_health"], "policy_drift": b["policy_drift"], "hints": b["hints"],
         "compact": True,
