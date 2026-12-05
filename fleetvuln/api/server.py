@@ -717,11 +717,13 @@ def h_bulk_transition(app: App, req: Request):
             failed[str(fid)[:40]] = {"code": "invalid_id", "message": "finding id must be an integer"}
             continue
         try:
-            fs.transition(req.actor, int(fid), b["state"], b["reason"], b.get("review_at"), bool(b.get("force")))
+            fs.transition(req.actor, int(fid), b["state"], b["reason"], b.get("review_at"), bool(b.get("force")),
+                          answer=False)
             ok.append(fid)
         except LifecycleError as e:
             failed[str(fid)] = {"code": e.code, "message": str(e)}
-    return 200, {"ok": ok, "failed": failed}
+    answered = fs.answer_escalations(req.actor) if ok else 0  # once for the batch, not per finding
+    return 200, {"ok": ok, "failed": failed, "escalations_answered": answered}
 
 
 @route("POST", "/api/v1/findings/{finding_id}/reopen", "agent", "Reopen; miss=true flags an earlier wrong decision",

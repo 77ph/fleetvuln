@@ -27,6 +27,7 @@ from .policy import (effective_for_host, escalation_rules, finding_context, host
 
 STATES = ("new", "triaged", "action-decided", "mitigated", "remediated", "closed", "accepted-risk", "deferred")
 OPEN_STATES = ("new", "triaged", "action-decided", "mitigated", "deferred", "accepted-risk")
+PENDING_STATES = ("new", "triaged", "action-decided")  # a decision is still owed
 TRANSITIONS = {
     "new": {"triaged", "action-decided", "mitigated", "remediated", "accepted-risk", "deferred"},
     "triaged": {"action-decided", "mitigated", "remediated", "accepted-risk", "deferred", "closed"},
@@ -253,21 +254,94 @@ class Findings:
         return n
 
     # ------------------------------------------------------------------ escalation
+    # A policy escalation hands a decision to a human, so there is one per decision: per remediation unit on a
+    # host (action + target, as the briefing groups them) and rule, not one per finding (#40). It is answered
+    # when none of its findings waits for a decision any more, and reopened when a new one arrives.
+    @staticmethod
+    def _unit_of(f) -> tuple:
+        from .briefing import _unit_key  # briefing imports this module
+        return _unit_key(f)
+
     def _maybe_escalate(self, c, fid: int, host, eff: dict, ctx: dict) -> None:
-        f = c.execute("SELECT state FROM findings WHERE id=?", (fid,)).fetchone()
-        if f["state"] not in ("new", "triaged", "action-decided"):
+        f = c.execute("SELECT * FROM findings WHERE id=?", (fid,)).fetchone()
+        if f["state"] not in PENDING_STATES:
             return
-        for rule in escalation_rules(eff, ctx):
-            key = f"finding:{fid}:{rule}"
-            if c.execute("SELECT 1 FROM escalations WHERE dedupe_key=?", (key,)).fetchone():
+        rules = escalation_rules(eff, ctx)
+        if not rules:
+            return
+        unit = self._unit_of(f)
+        uname = "|".join("" if x is None else str(x) for x in unit)
+        for rule in rules:
+            if c.execute("SELECT 1 FROM escalations WHERE dedupe_key=? AND state='open'",
+                         (f"finding:{fid}:{rule}",)).fetchone():
+                continue  # raised per finding before this change and still open
+            key = f"unit:{host['id']}|{uname}:{rule}"
+            r = c.execute("SELECT * FROM escalations WHERE dedupe_key=?", (key,)).fetchone()
+            if r is not None and r["state"] == "open":
                 continue
-            fr = c.execute("SELECT vuln_id, component_key FROM findings WHERE id=?", (fid,)).fetchone()
             seq = self.db.next_seq()
-            cur = c.execute("INSERT INTO escalations(finding_id, subject, reason, rule, raised_by, created_at, dedupe_key, seq)"
-                            " VALUES (?,?,?,?,?,?,?,?)",
-                            (fid, f"{fr['vuln_id']} on {host['id']} ({fr['component_key']})",
-                             f"policy rule '{rule}' matched", rule, SYSTEM.name, now(), key, seq))
-            self.db.audit(SYSTEM, "escalation.raise", "escalation", cur.lastrowid, None, {"finding": fid, "rule": rule})
+            if r is not None:  # answered earlier; a finding of the unit waits for a decision again
+                reason = (f"policy rule '{rule}' matched; reopened: {f['vuln_id']} (finding {fid}) needs a decision "
+                          f"after the unit was answered ({r['clear_reason'] or ''})")[:1000]
+                c.execute("UPDATE escalations SET state='open', reason=?, cleared_at=NULL, cleared_by=NULL,"
+                          " clear_reason=NULL, reopens=reopens+1, seq=? WHERE id=?", (reason, seq, r["id"]))
+                self.db.audit(SYSTEM, "escalation.reopen", "escalation", r["id"], {"state": "cleared"},
+                              {"state": "open", "finding": fid}, reason)
+                continue
+            subject = f"{unit[0]} {unit[1] or f['component_key']} on {host['id']}"
+            cur = c.execute("INSERT INTO escalations(finding_id, subject, reason, rule, raised_by, created_at,"
+                            " dedupe_key, seq, scope) VALUES (?,?,?,?,?,?,?,?,?)",
+                            (fid, subject, f"policy rule '{rule}' matched", rule, SYSTEM.name, now(), key, seq,
+                             dumps({"host": host["id"], "unit": uname})))
+            self.db.audit(SYSTEM, "escalation.raise", "escalation", cur.lastrowid, None,
+                          {"finding": fid, "rule": rule, "unit": uname})
+
+    def escalation_findings(self, esc, rows: Optional[list] = None) -> list:
+        """The findings an escalation is about: its unit on its host, or its one finding (older escalations)."""
+        scope = loads(esc["scope"], None) if "scope" in esc.keys() else None
+        if not scope:
+            return [r for r in (rows if rows is not None else
+                                self.db.q("SELECT * FROM findings WHERE id=?", (esc["finding_id"],)))
+                    if r["id"] == esc["finding_id"]]
+        if rows is None:
+            rows = self.db.q("SELECT * FROM findings WHERE host_id=?", (scope.get("host"),))
+        return [r for r in rows if r["host_id"] == scope.get("host")
+                and "|".join("" if x is None else str(x) for x in self._unit_of(r)) == scope.get("unit")]
+
+    def answer_escalations(self, actor: Actor = SYSTEM, host_ids: Optional[set] = None) -> int:
+        """Clear policy escalations none of whose findings waits for a decision; carry the decision over."""
+        open_esc = [e for e in self.db.q("SELECT * FROM escalations WHERE state='open' AND rule IS NOT NULL")
+                    if host_ids is None or (loads(e["scope"], {}) or {}).get("host") in host_ids
+                    or (not e["scope"] and e["finding_id"] is not None)]
+        if not open_esc:
+            return 0
+        by_host: dict = {}
+        n = 0
+        for e in open_esc:
+            scope = loads(e["scope"], None)
+            if scope:
+                h = scope.get("host")
+                if h not in by_host:
+                    by_host[h] = self.db.q("SELECT * FROM findings WHERE host_id=?", (h,))
+                members = self.escalation_findings(e, by_host[h])
+            else:
+                members = self.escalation_findings(e)
+                if host_ids is not None and members and members[0]["host_id"] not in host_ids:
+                    continue
+            if any(m["state"] in PENDING_STATES for m in members):
+                continue
+            if members:
+                states: dict = {}
+                for m in members:
+                    states[m["state"]] = states.get(m["state"], 0) + 1
+                last = max(members, key=lambda m: m["updated_at"] or "")
+                reason = (f"answered: {len(members)} finding(s) " + ", ".join(f"{v} {k}" for k, v in sorted(states.items()))
+                          + (f"; last decision: {last['state_reason']}" if last["state_reason"] else ""))[:1000]
+            else:
+                reason = "answered: the findings are gone (component removed or advisory withdrawn)"
+            self.clear_escalation(actor, e["id"], reason)
+            n += 1
+        return n
 
     def raise_escalation(self, actor: Actor, subject: str, reason: str, finding_id: Optional[int] = None,
                          dedupe_key: Optional[str] = None) -> dict:
@@ -338,7 +412,8 @@ class Findings:
         return (datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%d")
 
     def transition(self, actor: Actor, fid: int, to: str, reason: str, review_at: Optional[str] = None,
-                   force: bool = False) -> dict:
+                   force: bool = False, answer: bool = True) -> dict:
+        """``answer=False``: the caller answers escalations once after a batch (bulk transitions)."""
         if to not in STATES:
             raise LifecycleError("invalid_state", f"unknown state '{to}'", {"allowed": STATES})
         if not reason or not reason.strip():
@@ -369,6 +444,8 @@ class Findings:
                 raise LifecycleError("conflict", f"finding {fid} changed to '{cur_state}' meanwhile; re-read and retry",
                                      {"expected": f["state"], "actual": cur_state})
             self._set_state(c, fid, f["state"], to, actor, reason + (" [forced]" if force and to not in allowed else ""), ra)
+        if answer:
+            self.answer_escalations(actor, {f["host_id"]})
         return finding_dict(self.get(fid))
 
     def _ai_may_accept(self, f) -> bool:
@@ -411,6 +488,7 @@ class Findings:
                 host = self.db.one("SELECT * FROM hosts WHERE id=?", (f["host_id"],))
                 ra = self._review_date(target, None, host) if target in NEEDS_REVIEW_DATE else None
                 self._set_state(c, fid, f["state"], target, actor, reason or rationale["conclusion"], ra)
+        self.answer_escalations(actor, {f["host_id"]})
         return finding_dict(self.get(fid))
 
     def reopen(self, actor: Actor, fid: int, reason: str, miss: bool = False) -> dict:
@@ -484,4 +562,5 @@ class Findings:
                             expl.get("weak_evidence"), expl.get("distro_note"))
             if self.apply_evaluation(host, comp, ev, actor):
                 n += 1
+        self.answer_escalations(actor)  # a mitigation may have answered a whole unit
         return n

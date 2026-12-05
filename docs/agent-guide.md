@@ -133,8 +133,13 @@ briefing and kept with the original rationale for lessons learned. Do not hide t
 ## 7. Escalate per policy
 
 Policy rules raise escalations automatically (e.g. KEV + affected, critical on internet-facing
-hosts). Raise your own when a decision is the human's: `POST /api/v1/escalations {subject, reason,
-finding_id}`. Clear them with a reason once handled.
+hosts). A policy escalation is one decision: one per remediation unit on a host (action + target) and rule,
+not one per finding. Its `scope` names the host and unit. It is answered by itself, with the decision
+carried into `clear_reason`, once none of its findings waits for a decision any more (all deferred,
+accepted, mitigated, remediated or closed). It reopens when a new finding of the unit needs a decision.
+
+Raise your own when a decision is the human's: `POST /api/v1/escalations {subject, reason,
+finding_id}`. Clear them with a reason once handled; these are never answered automatically.
 
 ## 8. Useful queries
 
