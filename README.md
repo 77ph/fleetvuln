@@ -111,6 +111,7 @@ least-privilege tokens (`read`, `inventory`, `agent`, `admin`).
 * [docs/agent-guide.md](docs/agent-guide.md) — running fleetvuln as an AI operator
 * [docs/mcp.md](docs/mcp.md) — `fleetvuln mcp`: typed tools for AI agents (MCP), pseudonymised by default
 * [AGENTS.md](AGENTS.md) — rules for AI agents contributing code, tests or reviews
+* [ROADMAP.md](ROADMAP.md) — where the project is going, and what is out of scope
 * [docs/legacy-and-heterogeneous.md](docs/legacy-and-heterogeneous.md) — EOL systems, SSH-only hosts, appliances, source builds, air-gapped segments
 * [docs/architecture.md](docs/architecture.md) — data model, correlation rules, extension points
 * [docs/requirements-traceability.md](docs/requirements-traceability.md) — every requirement ID → code → test
