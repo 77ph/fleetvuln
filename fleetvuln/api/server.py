@@ -432,7 +432,10 @@ def h_inventory(app: App, req: Request):
                                         origin=req.q("origin", "collector"))
         else:
             # push collector (inventory-only token): it reports what it sees on ONE host and decides nothing
-            manifest = inventory.restrict_push_manifest(inventory.parse_inventory_text(text))
+            parsed = inventory.parse_inventory_text(text)
+            # an SBOM and the collector describe the same host side by side: neither may replace the other
+            push_origin = "sbom" if str(parsed.get("origin", "")).startswith("sbom:") else "collector"
+            manifest = inventory.restrict_push_manifest(parsed)
             if actor.bound_host:
                 if req.q("host_id") not in (None, "", actor.bound_host):
                     raise APIError(403, "forbidden", f"this token may only submit inventory for host {actor.bound_host!r}")
@@ -448,7 +451,7 @@ def h_inventory(app: App, req: Request):
                     raise APIError(403, "forbidden",
                                    f"host {hid!r} has already reported and this token is not bound to it; create a "
                                    f"host-bound token: fleetvuln token create NAME --scopes inventory --host {hid}")
-            res = inventory.ingest(app.db, manifest, actor, host_id=hid, origin="collector", mode="replace")
+            res = inventory.ingest(app.db, manifest, actor, host_id=hid, origin=push_origin, mode="replace")
             if not actor.bound_host:
                 auth.bind_token(app.db, actor.token_id, hid)
                 res["token_bound_to"] = hid
