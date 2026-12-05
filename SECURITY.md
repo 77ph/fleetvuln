@@ -31,6 +31,9 @@ Hardened defaults:
   has no admin tools. Host identities are pseudonymised by default, because tool results reach the model
   provider. See `docs/mcp.md` for what pseudonyms do not cover;
 * no telemetry; feed plugins only GET public data from configured URLs (`feeds.offline = true` forbids even that).
+  Most feeds publish no signatures, so their data is trusted through TLS to the publisher's host. Redirects stay
+  on that host and never downgrade to http. Truncated, replayed or rolled-back data is refused. See
+  `docs/feed-authenticity.md` for each source, what it offers and what risk remains;
 
 Not built in (use the reverse proxy): rate limiting and login throttling.
 

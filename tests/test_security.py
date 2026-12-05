@@ -366,5 +366,170 @@ class RedactionTest(unittest.TestCase):
         self.assertEqual(redact({"url": "env:HOOK"})["url"], "env:HOOK")
 
 
+class FeedIntegrityTest(unittest.TestCase):
+    """Feed data without signatures: redirects, rollback, truncation and replay must not change stored data."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = self._td.name
+        self.db = Database(os.path.join(self.tmp, "fv.db"))
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def serve(self, handler):
+        import http.server
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
+
+    def test_redirects_stay_on_host_and_never_downgrade(self):
+        import http.server
+        import urllib.request
+        from fleetvuln.feeds.base import FeedError, Fetcher, _RedirectPolicy
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/same":
+                    self.send_response(302)
+                    self.send_header("Location", "/data")
+                elif self.path == "/away":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://localhost:{self.server.server_address[1]}/data")
+                else:
+                    self.send_response(200)
+                self.end_headers()
+                if self.path == "/data":
+                    self.wfile.write(b"ok")
+
+            def log_message(self, *a):
+                pass
+        port = self.serve(H)
+        f = Fetcher(retries=1)
+        self.assertEqual(f.get_bytes(f"http://127.0.0.1:{port}/same"), b"ok")
+        with self.assertRaises(FeedError) as cm:
+            f.get_bytes(f"http://127.0.0.1:{port}/away")
+        self.assertIn("allow_redirect_hosts", str(cm.exception))
+        self.assertEqual(Fetcher(retries=1, allow_redirect_hosts=["localhost"]).get_bytes(
+            f"http://127.0.0.1:{port}/away"), b"ok")
+
+        class FP:
+            def close(self):
+                pass
+        req = urllib.request.Request("https://feeds.example.internal/a")
+        with self.assertRaises(FeedError) as cm:
+            _RedirectPolicy().redirect_request(req, FP(), 302, "Found", {}, "http://feeds.example.internal/a")
+        self.assertIn("downgrades https", str(cm.exception))
+
+    def test_older_advisory_does_not_roll_back_a_newer_one(self):
+        from fleetvuln.feeds.base import Store
+        st = Store(self.db)
+        row = [{"kind": "distro", "ecosystem": "Debian:12", "package": "p", "scheme": "dpkg",
+                "ranges": [{"introduced": "0", "fixed": "1.2-1"}]}]
+        st.put_advisory("osv:X-1", "osv", "2099-02-01T00:00:00Z", ["CVE-2099-0301"], row, {})
+        unfixed = [dict(row[0], ranges=[{"introduced": "0"}])]
+        self.assertFalse(st.put_advisory("osv:X-1", "osv", "2099-01-01T00:00:00.123Z", ["CVE-2099-0301"], unfixed, {}))
+        self.assertEqual(st.stale, 1)
+        self.assertIn("fixed", self.db.one("SELECT ranges FROM affected WHERE advisory_id='osv:X-1'")["ranges"])
+        self.assertTrue(st.put_advisory("osv:X-1", "osv", "2099-03-01T00:00:00Z", ["CVE-2099-0301"], unfixed, {}))
+        # operator-written local advisories are theirs to edit
+        st.put_advisory("local:Y", "local", "2099-02-01T00:00:00Z", ["CVE-2099-0302"], row, {})
+        self.assertTrue(st.put_advisory("local:Y", "local", "2099-01-01T00:00:00Z", ["CVE-2099-0302"], unfixed, {}))
+
+    def test_truncated_osv_export_is_refused_unless_full(self):
+        from helpers import build_osv_mirror
+        from fleetvuln.feeds.base import Fetcher
+        from fleetvuln.feeds.osv import OSVSource
+        base = build_osv_mirror(os.path.join(self.tmp, "mirror"))
+        src = OSVSource(self.db, {"base_url": base, "ecosystems": ["Debian"]}, Fetcher(offline=True), self.tmp)
+        src.save_state("osv:Debian", stats={"full_records": 5000})  # the previous export was much larger
+        res = src.sync(log=lambda m: None)
+        self.assertIn("error", res["Debian"])
+        self.assertIn("truncated", src.state("osv:Debian")["error"])
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM advisories")["n"], 0)  # nothing applied
+        res = src.sync(full=True, log=lambda m: None)
+        self.assertNotIn("error", res["Debian"])
+        self.assertGreater(res["Debian"]["full_records"], 0)
+
+    def test_nvd_full_sync_with_far_fewer_cves_is_refused(self):
+        import http.server
+        from fleetvuln.feeds.base import FeedError, Fetcher
+        from fleetvuln.feeds.nvd import NVDSource
+        with self.db.tx() as c:
+            for i in range(1500):
+                c.execute("INSERT INTO advisories(id, source, modified, digest) VALUES (?, 'nvd', '2099', 'd')",
+                          (f"nvd:CVE-2099-{10000 + i}",))
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"totalResults": 3, "vulnerabilities": []}).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        port = self.serve(H)
+        src = NVDSource(self.db, {"api_url": f"http://127.0.0.1:{port}/cves"}, Fetcher(retries=1), self.tmp)
+        with self.assertRaises(FeedError):
+            src.sync(log=lambda m: None)
+        self.assertEqual(src.state()["status"], "error")
+
+    def test_kev_catalog_checks(self):
+        from fleetvuln.feeds.base import FeedError, Fetcher
+        from fleetvuln.feeds.extra import KEVSource
+        k = KEVSource(self.db, {}, Fetcher(offline=True), self.tmp)
+        cat = {"dateReleased": "2099-02-01T00:00:00Z",
+               "vulnerabilities": [{"cveID": f"CVE-2099-{2000 + i}"} for i in range(200)]}
+        k.import_data(dict(cat, count=200))
+        with self.assertRaises(FeedError):  # count does not match the list: truncated or edited
+            k.import_data(dict(cat, count=201))
+        short = dict(cat, vulnerabilities=cat["vulnerabilities"][:150])
+        with self.assertRaises(FeedError):  # 50 known-exploited entries would silently disappear
+            k.import_data(short)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM vulns WHERE kev=1")["n"], 200)
+        self.assertEqual(k.import_data(short, force=True)["removed"], 50)
+        with self.assertRaises(FeedError):
+            k.import_data({"vulnerabilities": []})
+        # replay: an older catalog than the one applied
+        path = os.path.join(self.tmp, "kev.json")
+        for released, ok in (("2099-03-01T00:00:00Z", True), ("2099-01-01T00:00:00Z", False)):
+            with open(path, "w") as fh:
+                json.dump(dict(short, dateReleased=released), fh)
+            k2 = KEVSource(self.db, {"url": "file://" + path}, Fetcher(offline=True), self.tmp)
+            if ok:
+                k2.sync(log=lambda m: None)
+            else:
+                with self.assertRaises(FeedError):
+                    k2.sync(log=lambda m: None)
+                k2.sync(full=True, log=lambda m: None)  # deliberately accepted
+
+    def test_epss_file_checks(self):
+        from fleetvuln.feeds.base import FeedError, Fetcher
+        from fleetvuln.feeds.extra import EPSSSource
+        with self.db.tx() as c:
+            for i in range(3):
+                c.execute("INSERT INTO vulns(id, first_seen, seq) VALUES (?, '2099', 1)", (f"CVE-2099-{3000 + i}",))
+        e = EPSSSource(self.db, {}, Fetcher(offline=True), self.tmp)
+
+        def text(date, rows):
+            return f"#model_version:v1,score_date:{date}\ncve,epss,percentile\n" + "".join(
+                f"{c},{v},0.5\n" for c, v in rows)
+        res = e.import_text(text("2099-02-01T00:00:00Z", [("CVE-2099-3000", "0.5"), ("CVE-2099-3001", "7"),
+                                                           ("CVE-2099-3002", "nan?"), ("x", "0.1")]))
+        self.assertEqual((res["updated"], res["invalid"]), (1, 3))
+        self.assertIsNone(self.db.one("SELECT epss FROM vulns WHERE id='CVE-2099-3001'")["epss"])
+        e.save_state(cursor=res["score_date"], stats={"rows": 20000})
+        with self.assertRaises(FeedError):  # replay of an older file
+            e.import_text(text("2099-01-01T00:00:00Z", [("CVE-2099-3000", "0.9")]))
+        with self.assertRaises(FeedError):  # 1 row where 20000 were
+            e.import_text(text("2099-03-01T00:00:00Z", [("CVE-2099-3000", "0.9")]))
+        self.assertEqual(self.db.one("SELECT epss FROM vulns WHERE id='CVE-2099-3000'")["epss"], 0.5)
+        e.import_text(text("2099-03-01T00:00:00Z", [("CVE-2099-3000", "0.9")]), force=True)
+        self.assertEqual(self.db.one("SELECT epss FROM vulns WHERE id='CVE-2099-3000'")["epss"], 0.9)
+
+
 if __name__ == "__main__":
     unittest.main()
