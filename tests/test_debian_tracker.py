@@ -187,6 +187,28 @@ class CorrelationTest(unittest.TestCase):
             src = dt.DebianTrackerSource(db, {"url": "file:///nonexistent"}, Fetcher(offline=True), tmp)
             self.assertIn("skipped", src.sync(log=lambda m: None))
 
+    def test_truncated_file_is_refused_unless_full(self):
+        with TempDir() as tmp:
+            db, src, path = build(tmp)
+            src.sync(log=lambda m: None)
+            stored = db.one("SELECT COUNT(*) n FROM distro_notes")["n"]
+            old = dt.SHRINK_MIN_ROWS
+            dt.SHRINK_MIN_ROWS = 2
+            try:
+                with open(path, "w") as fh:
+                    fh.write(TRACKER.split("CVE-2099-9103")[0])  # a truncated download
+                with self.assertRaises(FeedError) as cm:
+                    src.sync(log=lambda m: None)
+                self.assertIn("--full", str(cm.exception))
+                self.assertEqual(db.one("SELECT COUNT(*) n FROM distro_notes")["n"], stored)  # nothing applied
+                st = src.state()
+                self.assertEqual(st["status"], "error")
+                self.assertIn("truncated", st["error"])
+                res = src.sync(full=True, log=lambda m: None)  # the admin accepts it deliberately
+                self.assertLess(res["rows"], stored)
+            finally:
+                dt.SHRINK_MIN_ROWS = old
+
     def test_row_cap(self):
         with TempDir() as tmp:
             db, src, _ = build(tmp)

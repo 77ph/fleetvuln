@@ -40,6 +40,10 @@ URGENCIES = ("unimportant", "low", "medium", "high")
 MAX_LINE = 4096
 MAX_ROWS = 2_000_000
 MAX_REASON = 300
+# plausibility: a file that would drop more than this share of the stored notes is refused (truncated download,
+# a broken or tampered mirror); `feeds sync --full debian-tracker` accepts it deliberately
+SHRINK_LIMIT = 0.5
+SHRINK_MIN_ROWS = 1000
 
 _HEADER = re.compile(r"^(CVE-\d{4}-\d{4,7})(?:\s|$)")
 _ANNOTATION = re.compile(r"^\s+(?:\[([a-z][a-z-]{1,20})\]\s+)?-\s+([a-z0-9][a-z0-9+.-]{0,99})(?:\s+(.*))?$")
@@ -149,9 +153,15 @@ class DebianTrackerSource(Source):
         if not self.fleet_has_debian() and not self.cfg.get("always"):
             log("debian-tracker: no Debian-family hosts in the inventory; nothing to do")
             return {"skipped": "no Debian-family hosts"}
-        st = self.state()
-        prev = json.loads(st.get("stats") or "{}") or {}
         self.save_state(last_run=now(), status="running")
+        try:
+            return self._sync(full, log)
+        except Exception as e:  # recorded for `feeds status`; the cycle degrades and the circuit breaker backs off
+            self.save_state(status="error", error=str(e)[:500])
+            raise
+
+    def _sync(self, full: bool, log) -> dict:
+        prev = json.loads(self.state().get("stats") or "{}") or {}
         dest = os.path.join(self.workdir, "debian-cve-list")
         headers = {} if full or not prev.get("etag") else {"If-None-Match": prev["etag"]}
         info: dict = {}
@@ -163,7 +173,7 @@ class DebianTrackerSource(Source):
             return {"mode": "unchanged", "rows": prev.get("rows")}
         try:
             with open(dest, encoding="utf-8", errors="replace") as f:
-                res = self.import_rows(parse(f), log)
+                res = self.import_rows(parse(f), log, force=full)
         finally:
             try:
                 os.remove(dest)
@@ -173,8 +183,12 @@ class DebianTrackerSource(Source):
         self.save_state(last_success=now(), status="ok", error=None, stats=res)
         return res
 
-    def import_rows(self, rows: Iterable[tuple], log=print) -> dict:
-        """Replace this source's notes; mark vulnerabilities whose notes changed so the next cycle re-evaluates them."""
+    def import_rows(self, rows: Iterable[tuple], log=print, force: bool = False) -> dict:
+        """Replace this source's notes; mark vulnerabilities whose notes changed so the next cycle re-evaluates them.
+
+        Refuses (unless ``force``) a file that would drop more than half of the stored notes: the tracker only
+        grows, so that is a truncated download or a broken or tampered mirror, not a real change.
+        """
         new: dict = {}
         for r in rows:
             if len(new) >= MAX_ROWS:
@@ -183,6 +197,10 @@ class DebianTrackerSource(Source):
         with self.db.tx() as c:
             old = {(r["ecosystem"], r["package"], r["vuln_id"]): (r["status"], r["reason"], r["urgency"])
                    for r in c.execute("SELECT * FROM distro_notes WHERE source=?", (self.name,))}
+            if not force and len(old) >= SHRINK_MIN_ROWS and len(new) < len(old) * SHRINK_LIMIT:
+                raise FeedError(f"debian-tracker: the file has {len(new)} notes, the stored data {len(old)}; refusing "
+                                f"to drop more than {int((1 - SHRINK_LIMIT) * 100)}% (truncated or tampered file?). "
+                                f"If the change is real: fleetvuln feeds sync --full debian-tracker")
             changed = {k for k in new.keys() | old.keys() if new.get(k) != old.get(k)}
             for k in changed:
                 if k in new:
