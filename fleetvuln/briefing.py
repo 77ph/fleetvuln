@@ -21,6 +21,28 @@ from .versions import compare
 PRIO_ORDER = {"P1": 0, "P2": 1, "P3": 2, "P4": 3, "below-threshold": 9}
 
 
+def _third_party_packages(db: Database, corr, out: list) -> None:
+    """Packages another vendor built (#45): the distribution's advisories are not applied to them, so say which
+    ones, and whether any upstream data can judge them instead."""
+    from .correlate.engine import ORIGINS, package_origin
+    conds, params = [], []
+    for marker in ORIGINS["deb"]["version_markers"]:
+        conds.append("(c.pkg_type='deb' AND c.version LIKE ?)"); params.append(f"%{marker}%")
+    for dom in ORIGINS["deb"]["vendor_domains"]:
+        conds.append("(c.pkg_type='deb' AND c.extra LIKE ?)"); params.append(f"%{dom}%")
+    conds.append("(c.pkg_type='rpm' AND c.extra LIKE '%\"vendor\"%')")
+    for r in db.q("SELECT c.*, h.os_id FROM components c JOIN hosts h ON h.id=c.host_id WHERE c.class='package' AND ("
+                  + " OR ".join(conds) + ") ORDER BY c.host_id, c.name", params):
+        origin = package_origin(r, r["os_id"] or "")
+        if origin:
+            out.append({"host": r["host_id"], "package": r["name"], "version": r["version"], "origin": origin,
+                        "upstream_data": corr.has_upstream_identity(r),
+                        "hint": "judged by upstream version ranges, not by the distribution's advisories"
+                        if corr.has_upstream_identity(r) else
+                        "no upstream identity known: no vulnerability data applies to it (declare a component or "
+                        "a CPE to cover it)"})
+
+
 def coverage(db: Database) -> dict:
     pol = load_policy(db)
     stale_days = int(pol["defaults"].get("stale_inventory_days", 7))
@@ -29,7 +51,9 @@ def coverage(db: Database) -> dict:
     out: dict = {"stale_inventory": [], "never_inventoried": [], "collect_errors": [], "no_distro_feed": [],
                  "eol_hosts": [], "unidentified_components": [], "versionless_components": [],
                  "unknown_findings": 0, "unchecked_packages_on_uncovered_hosts": {}, "collector_warnings": {},
-                 "reboot_pending": [], "duplicate_machine_ids": [], "awaiting_distro_feed": [], "feeds_never_synced": [], "package_binary_drift": []}
+                 "reboot_pending": [], "duplicate_machine_ids": [], "awaiting_distro_feed": [], "feeds_never_synced": [], "package_binary_drift": [],
+                 "third_party_packages": []}
+    _third_party_packages(db, corr, out["third_party_packages"])
     for r in db.q("SELECT host_id, name, version, path, extra FROM components WHERE class='source-build'"):
         ex = loads(r["extra"], {})
         if ex.get("drift_from_package") or ex.get("embedded_in") or ex.get("bundled_in_package"):

@@ -8,7 +8,9 @@
 #
 # Output: line-oriented, tab-separated records parsed by the fleetvuln server.
 #   M <key> <value>                           meta / facts
-#   P <deb|rpm|apk> <name> <version> <source> <arch> [epoch]
+#   P deb <name> <version> <source> <arch> <maintainer>
+#   P rpm <name> <version> <source> <arch> <epoch> <vendor>
+#   P apk <name> <version> <origin> <arch>
 #   B <probe> <path> <owner|-> <output>       binary probe (owner '-' = unowned)
 #   C <name> <version> <path> <cpe> <detection> <class>   declared component
 #   L <ecosystem> <name> <version> <path>     language package
@@ -107,13 +109,13 @@ fi
 PKG=""
 if have dpkg-query; then
     PKG=dpkg
-    dpkg-query -W -f='${Status}\t${Package}\t${Version}\t${Source}\t${Architecture}\n' 2>/dev/null |
-        awk -F'\t' '$1 ~ / installed$/ {printf "P\tdeb\t%s\t%s\t%s\t%s\n", $2, $3, $4, $5}' ||
+    dpkg-query -W -f='${Status}\t${Package}\t${Version}\t${Source}\t${Architecture}\t${Maintainer}\n' 2>/dev/null |
+        awk -F'\t' '$1 ~ / installed$/ {printf "P\tdeb\t%s\t%s\t%s\t%s\t%s\n", $2, $3, $4, $5, $6}' ||
         warn "dpkg-query failed"
 fi
 if have rpm && [ -z "$PKG" -o -d /var/lib/rpm ] && rpm -q rpm >/dev/null 2>&1; then
     [ -z "$PKG" ] && PKG=rpm
-    rpm -qa --qf 'P\trpm\t%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\t%{ARCH}\t%{EPOCH}\n' 2>/dev/null |
+    rpm -qa --qf 'P\trpm\t%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\t%{ARCH}\t%{EPOCH}\t%{VENDOR}\n' 2>/dev/null |
         grep -v "^P${TAB}rpm${TAB}gpg-pubkey${TAB}" || warn "rpm query failed"
 fi
 if [ -r /lib/apk/db/installed ]; then

@@ -61,6 +61,30 @@ Before a distribution's feed has synced for the first time, packages on that OS 
 upstream-checked (that would flood the queue with noise); the host appears under
 `coverage_gaps.awaiting_distro_feed` instead.
 
+### Packages the distribution did not build
+
+A package installed from a vendor's own repository (for example `nodejs` from NodeSource, Docker, a PPA, an
+rpm with another Vendor) can share its name with the distribution's package, but it is a different build,
+often of a different upstream branch. The distribution's fixed-in data does not describe it, in either
+direction. The collector reports each deb's `Maintainer` and each rpm's `Vendor`, and fleetvuln classifies
+the origin with `fleetvuln/data/package_origins.json`:
+
+* **rpm:** a Vendor that is set and is not the distribution's (e.g. not "Rocky Enterprise Software
+  Foundation" on Rocky) means a third-party build;
+* **deb:** only positive evidence counts, because Debian maintainers often use personal addresses: a
+  known vendor address (`@nodesource.com`, `@docker.com`, …) or a vendor marker in the version
+  (`nodesource`, `pgdg`, `~ppa`, `deb.sury.org`, …). Anything else is treated as the distribution's.
+
+A third-party package is compared with **upstream** version ranges, like a source build, with confidence
+`medium` and a note that names the origin. The remediation is an update from the vendor's repository. Each
+such package is listed under `coverage_gaps.third_party_packages`, with `upstream_data: false` when no
+upstream identity is known and so no vulnerability data applies to it.
+
+Ubuntu's transitional debs that only install a snap (version `1snap1`, e.g. `chromium-browser`, `firefox`)
+carry no code: they are `not-affected`, with that reason in `explain`. The snap itself is not inventoried.
+
+Inventory from a collector older than 0.1.5 has no Maintainer or Vendor: only the version markers apply.
+
 ## Source builds
 
 A component of class `source-build` (or `firmware`) is compared with upstream applicability data

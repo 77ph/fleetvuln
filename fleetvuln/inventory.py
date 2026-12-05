@@ -170,11 +170,15 @@ def parse_collector_output(text: str) -> dict:
                     m = re.match(r"^\s*(\S+)(?:\s+\((.+)\))?", src or "")
                     c["source_name"] = m.group(1) if m else name
                     c["source_version"] = (m.group(2) if m and m.group(2) else ver)
+                    if len(f) > 6 and f[6].strip():  # collectors since 0.1.5: where the package comes from (#45)
+                        c["extra"] = {"maintainer": f[6].strip()[:200]}
                 elif ptype == "rpm":
                     sn, sv = _parse_rpm_source(src)
                     c["source_name"], c["source_version"] = sn or name, sv or ver
                     if ":" not in ver and len(f) > 6 and f[6] not in ("", "(none)", "0"):
                         c["version"] = f"{f[6]}:{ver}"
+                    if len(f) > 7 and f[7].strip() not in ("", "(none)"):
+                        c["extra"] = {"vendor": f[7].strip()[:200]}
                 elif ptype == "apk":
                     c["source_name"] = src or name
                     c["source_version"] = ver
