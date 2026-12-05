@@ -305,6 +305,11 @@ class Database:
         if "bound_host" not in cols:  # migration: inventory tokens bound to one host
             self.conn.execute("ALTER TABLE tokens ADD COLUMN bound_host TEXT")
             self.conn.commit()
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(escalations)")}
+        if "scope" not in cols:  # migration: policy escalations per remediation unit, reopened on new findings
+            self.conn.execute("ALTER TABLE escalations ADD COLUMN scope TEXT")
+            self.conn.execute("ALTER TABLE escalations ADD COLUMN reopens INTEGER NOT NULL DEFAULT 0")
+            self.conn.commit()
         with self.tx() as c:
             c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
             c.execute("INSERT OR IGNORE INTO counter(name, value) VALUES('seq', 0)")

@@ -105,4 +105,10 @@ def correlate(db: Database, since_seq: Optional[int] = None, host_ids: Optional[
         total["hosts"] += 1
         for k, v in st.items():
             total[k] = total.get(k, 0) + v
+    try:  # remediated or withdrawn findings may have answered an escalation
+        answered = findings.answer_escalations(SYSTEM, {h["id"] for h in hosts})
+        if answered:
+            total["escalations_answered"] = answered
+    except Exception as e:  # never fail the run on it
+        log(f"correlate: answering escalations: {e}")
     return total

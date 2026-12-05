@@ -178,7 +178,9 @@ def run_cycle(db: Database, workdir: str, feeds: bool = True, collect: bool = Fa
                        dumps(stats), dumps(errors), cid))
         db.audit(SYSTEM, "cycle.run", "cycle", cid, None, {"status": status, "from_seq": since, "to_seq": to_seq})
         brief = briefing.build(db, since=since or 0)
-        events = [{"type": "escalation", "dedupe_key": f"escalation:{e['id']}", "title": e["subject"],
+        events = [{"type": "escalation", "title": e["subject"],
+                   # a reopened escalation is news again
+                   "dedupe_key": f"escalation:{e['id']}" + (f":{e['reopens']}" if e.get("reopens") else ""),
                    "text": f"{e['subject']}\nreason: {e['reason']}\nraised by: {e['raised_by']}", "escalation": e}
                   for e in brief["escalations"]]
         if brief["summary"]["needs_decision"] and status == "ok":
