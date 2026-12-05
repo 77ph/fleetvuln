@@ -198,3 +198,18 @@ note, and `distro_status` works as a filter and group-by dimension:
 For the RHEL family the same role is played by Red Hat's VEX statements (fix deferred, will not fix, out of
 support scope, not affected), used when the host's own distribution has no statement: see
 [feeds-redhat-vex.md](feeds-redhat-vex.md).
+
+## The distribution's own rating
+
+CVSS rates a flaw in the abstract; the distribution rates it for its build and configuration. The two
+often disagree: Ubuntu rates many CVEs `medium` that NVD scores `critical`. By default the effective
+severity is at most **one step above** the distribution's rating
+(`policy.defaults.distro_rating_max_steps`, `1`; `0` = never above it; `null` turns it off). The rating is
+Ubuntu's priority, Debian's urgency or Red Hat's impact: `negligible`/`unimportant` count as `low`,
+`moderate` as `medium`, `important` as `high`. A finding in KEV or on the watchlist is not capped. The
+cap is noted in the explanation, and a finding the distribution has not rated keeps its CVSS severity.
+
+Priority and escalation rules can also use the rating directly: `min_distro_priority` and
+`max_distro_priority` (`low|medium|high|critical`), for example
+`{"if": {"max_distro_priority": "low"}, "priority": "P4"}`. Neither holds when the distribution has not
+rated the CVE.

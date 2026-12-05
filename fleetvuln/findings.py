@@ -23,7 +23,8 @@ from typing import Any, Optional
 
 from .cvss import sev_rank
 from .db import Actor, Database, SYSTEM, dumps, loads, now
-from .policy import (effective_for_host, escalation_rules, finding_context, host_matches, load_policy, priority)
+from .policy import (distro_rating_severity, effective_for_host, escalation_rules, finding_context, host_matches,
+                     is_watched, load_policy, priority)
 
 STATES = ("new", "triaged", "action-decided", "mitigated", "remediated", "closed", "accepted-risk", "deferred")
 OPEN_STATES = ("new", "triaged", "action-decided", "mitigated", "deferred", "accepted-risk")
@@ -169,7 +170,17 @@ class Findings:
             expl["notes"] = expl["notes"] + [
                 f"flaw is in a kernel subsystem the running kernel predates: effective severity capped at '{kcap}' "
                 f"by policy (kernel_subsystem_absent_cap)"]
-        ctx = finding_context(host, comp, vuln, ev.verdict, eff_sev, eff)
+        dsev = distro_rating_severity(host, vuln, ev.distro_rating)
+        steps = eff.get("distro_rating_max_steps")
+        if steps is not None and dsev and not (vuln is not None and vuln["kev"]) and \
+                not is_watched(eff, comp, ev.vuln_id):
+            ceiling = ["low", "medium", "high", "critical"][min(3, sev_rank(dsev) - 1 + int(steps))]
+            if sev_rank(eff_sev) > sev_rank(ceiling):
+                eff_sev = ceiling
+                expl["notes"] = expl["notes"] + [
+                    f"the distribution rates this '{dsev}': effective severity capped at '{ceiling}' "
+                    f"({steps} step(s) above it) by policy (distro_rating_max_steps); KEV or the watchlist lift it"]
+        ctx = finding_context(host, comp, vuln, ev.verdict, eff_sev, eff, dsev)
         prio = priority(eff, ctx) if ev.verdict != "not-affected" else "below-threshold"
         ts = now()
         with self.db.tx() as c:
@@ -555,7 +566,7 @@ class Findings:
             expl = loads(f["explanation"], {})
             notes = [n for n in expl.get("notes", []) if "distro_negligible_cap" not in n and "unbounded_match_cap" not in n
                      and "kernel_subsystem_absent_cap" not in n and "distro_no_dsa_cap" not in n
-                     and "vendor_low_impact_cap" not in n]
+                     and "vendor_low_impact_cap" not in n and "distro_rating_max_steps" not in n]
             ev = Evaluation(f["vuln_id"], f["verdict"], f["strategy"], expl.get("confidence", "high"), expl.get("rule", ""),
                             expl.get("checks", []), expl.get("evidence", []), notes, f["fix_version"],
                             loads(f["remediation"]), expl.get("basis_verdict"), expl.get("distro_rating"),
