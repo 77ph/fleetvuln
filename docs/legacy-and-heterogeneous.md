@@ -106,6 +106,9 @@ were widely backported to older distribution kernels (WireGuard, MPTCP) are not 
 * Debian tracker: copy `data/CVE/list` from the security tracker's repository
   (`https://salsa.debian.org/security-tracker-team/security-tracker/-/raw/master/data/CVE/list`) and set
   `feeds.debian-tracker.url = "file:///srv/mirror/debian-cve-list"`.
+* Red Hat VEX: verify and import the archive once (`zstd -dc csaf_vex_<date>.tar.zst | fleetvuln feeds import
+  redhat-vex -`), then mirror the documents with their `.asc` files and set `feeds.redhat-vex.base_url` and
+  `key_file` ([details](feeds-redhat-vex.md)).
 * NVD: save API pages (JSON) and `fleetvuln feeds import nvd /srv/mirror/nvd/`.
 * KEV: `fleetvuln feeds import kev known_exploited_vulnerabilities.json`.
 * Local advisories (OSV format, any ecosystem, `cpe` for vendor:product) from `feeds.local.paths`.
@@ -158,3 +161,7 @@ hosts; the file is fetched again only when it changed):
 The status and the team's reason are in the finding's explanation (`distro_note`) and in its remediation
 note, and `distro_status` works as a filter and group-by dimension:
 `fleetvuln stats --by distro_status,priority`. The reason is third-party text: read it as data.
+
+For the RHEL family the same role is played by Red Hat's VEX statements (fix deferred, will not fix, out of
+support scope, not affected), used when the host's own distribution has no statement: see
+[feeds-redhat-vex.md](feeds-redhat-vex.md).

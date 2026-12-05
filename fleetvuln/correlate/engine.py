@@ -29,7 +29,7 @@ from ..versions import compare, in_range
 
 # Bump when matching/evaluation logic changes in a way that can change existing findings: the next cycle then
 # re-evaluates every host once (data-table changes are detected automatically, see cycle.rules_fingerprint).
-RULES_VERSION = 2  # 2: distribution triage notes (Debian tracker) grade distro verdicts
+RULES_VERSION = 3  # 2: distribution triage notes (Debian tracker); 3: vendor statements (Red Hat VEX)
 
 KERNEL_SUBSYSTEMS = _load_data("kernel_subsystems.json")["subsystems"]
 for _s in KERNEL_SUBSYSTEMS:
@@ -46,7 +46,16 @@ NOTE_MEANING = {
     "end-of-life": "the package no longer receives security support in this release",
     "undetermined": "the security team has not yet determined whether this release is affected",
     "not-affected": "the security team states this release is not affected",
+    # vendor statements (Red Hat CSAF/VEX)
+    "affected": "the vendor lists this release as affected and has no fix yet",
+    "fix-deferred": "the vendor has deferred the fix; it may come with a later update",
+    "will-not-fix": "the vendor decided not to fix this in this release",
+    "out-of-support": "the issue is outside the vendor's support scope for this release",
+    "under-investigation": "the vendor is still investigating whether this release is affected",
 }
+_VENDOR_RANK = {"affected": 5, "fix-deferred": 5, "will-not-fix": 4, "out-of-support": 4, "under-investigation": 3,
+                "not-affected": 1}
+VENDOR_RELEASES = {"rhel", "rocky", "almalinux", "centos", "ol", "scientific"}  # Red Hat VEX applies (RHEL major)
 
 
 @dataclass
@@ -93,6 +102,7 @@ class HostContext:
     stale: bool
     families: list              # distro family prefixes, e.g. ['Debian']
     awaiting: list = field(default_factory=list)   # families whose advisory feed never synced
+    vendor: list = field(default_factory=list)     # vendor statement ecosystems, e.g. ['RHEL:9'] for Rocky 9
 
     @property
     def scheme(self) -> str:
@@ -149,9 +159,14 @@ class Correlator:
         ecos = [e for e in ecos if e in known]
         fams = sorted({p.split(":", 1)[0] for p in patterns})
         awaiting = [f for f in fams if not self._family_synced(f)]
+        vendor = []
+        major = re.match(r"(\d{1,2})", host["os_version"] or "")
+        if (host["os_id"] or "") in VENDOR_RELEASES and major:
+            vendor.append(f"RHEL:{major.group(1)}")
         return HostContext(host=host, ecosystems=ecos, lineage=d.get("lineage"), pkg=d.get("pkg"),
                            eol=None if host["eol"] is None else bool(host["eol"]), eol_date=d.get("eol_date"),
-                           stale=host_is_stale(host, self.stale_days), families=fams, awaiting=awaiting)
+                           stale=host_is_stale(host, self.stale_days), families=fams, awaiting=awaiting,
+                           vendor=vendor)
 
     def _family_synced(self, fam: str) -> bool:
         if fam not in self._synced:
@@ -280,6 +295,11 @@ class Correlator:
                 names = self.distro_names(comp)
                 ph_e, ph_n = ",".join("?" * len(ecos)), ",".join("?" * len(names))
                 add("distro", self._rows(f"a.ecosystem IN ({ph_e}) AND a.package IN ({ph_n})", [*ecos, *names], vuln_ids))
+            if ctx.vendor:
+                names = self.distro_names(comp)
+                add("vendor", self._rows(f"a.kind='vendor' AND a.ecosystem IN ({','.join('?' * len(ctx.vendor))})"
+                                         f" AND a.package IN ({','.join('?' * len(names))})",
+                                         [*ctx.vendor, *names], vuln_ids))
         # packages fall back to upstream data only when their distro feed has synced (and lacks a statement);
         # before the first sync that would only produce noise -- it is reported as a coverage gap instead
         if cls in ("source-build", "firmware") or (cls == "kernel" and not comp["pkg_type"]) or (
@@ -413,6 +433,8 @@ class Correlator:
             if ctx.eol:
                 ev.notes.append(f"OS release is end-of-life (since {ctx.eol_date}); newer fixes will not be published for it")
             return ev
+        if rows.get("vendor"):  # no statement from the distribution itself, but one from the vendor it rebuilds
+            return self._eval_vendor(ctx, comp, ev, rows["vendor"])
         # no statement from the distribution for this release
         ev.checks.append({"check": "distro statement for this release", "result": "none",
                           "evidence": ", ".join(ctx.ecosystems) or "no distro advisory source covers this OS"})
@@ -438,6 +460,42 @@ class Correlator:
         if not ctx.ecosystems:
             up.notes.append("no distribution advisory feed covers this OS release; upstream comparison only")
         return up
+
+    def _eval_vendor(self, ctx: HostContext, comp, ev: Evaluation, vrows: list) -> Evaluation:
+        """The vendor's per-release statement (Red Hat CSAF/VEX), used when the host's distribution has none.
+
+        A source-package statement wins over binary ones; among those the most actionable status is kept.
+        """
+        src = [r for r in vrows if r["package"] == comp["source_name"]] or vrows
+        r = max(src, key=lambda x: _VENDOR_RANK.get(loads(x["meta"], {}).get("vendor_status"), 0))
+        meta = loads(r["meta"], {}) or {}
+        st, detail = meta.get("vendor_status") or "affected", meta.get("detail") or ""
+        rebuild = (ctx.host["os_id"] or "") != "rhel"
+        ev.distro_note = {"source": r["advisory_id"].split(":", 1)[0], "ecosystem": r["ecosystem"],
+                          "package": r["package"], "status": st, "reason": detail, "urgency": ""}
+        if meta.get("impact"):
+            ev.distro_rating = meta["impact"].lower()
+        ev.evidence.append(self._row_evidence(r, None, "not affected" if st == "not-affected" else "affected"))
+        ev.checks.append({"check": "vendor statement", "result": st + (f": {detail}" if detail else ""),
+                          "evidence": f"{r['advisory_id']} ({r['ecosystem']}, {r['package']})"})
+        ev.rule = f"vendor statement for this major release ({r['ecosystem']})"
+        if rebuild:
+            ev.notes.append(f"statement for Red Hat Enterprise Linux {r['ecosystem'].split(':', 1)[1]}; "
+                            f"{ctx.host['os_id']} rebuilds its sources, and its own advisories take precedence")
+        if st == "not-affected":
+            ev.verdict, ev.confidence = NOT_AFFECTED, "medium" if rebuild else "high"
+            return ev
+        ev.notes.append(f"{NOTE_MEANING.get(st, st)}" + (f" ({detail})" if detail and detail.lower() != st else ""))
+        if st == "under-investigation":
+            ev.verdict, ev.confidence = POSSIBLY, "low"
+        else:
+            ev.verdict, ev.confidence = AFFECTED, "medium" if rebuild else "high"
+        ev.remediation = {"action": "no-fix-available", "package": comp["source_name"] or comp["name"],
+                          "distro_status": st,
+                          "note": f"vendor: {st}; {NOTE_MEANING.get(st, st)}; consider mitigation"}
+        if ctx.eol:
+            ev.notes.append(f"OS release is end-of-life (since {ctx.eol_date}); newer fixes will not be published for it")
+        return ev
 
     def _known_elsewhere(self, ctx: HostContext, comp, vid: str) -> Optional[str]:
         if not ctx.families:
