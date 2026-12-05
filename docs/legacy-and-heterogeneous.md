@@ -121,6 +121,15 @@ includes flaws in subsystems the kernel does not contain at all, such as io_urin
 rpm-family kernels are not gated, because their vendors backport whole subsystems. Subsystems that
 were widely backported to older distribution kernels (WireGuard, MPTCP) are not in the table.
 
+### Live patches
+
+The collector reports the kernel live patches loaded now (`fact.livepatch`: the enabled entries of
+`/sys/kernel/livepatch/`, readable without root; Canonical Livepatch and kpatch use it). Which CVEs a
+patch fixes is not visible there, so kernel verdicts stand. Kernel findings on such a host carry a note
+("may already be fixed in memory"), and the host is listed under `coverage_gaps.livepatched_hosts`. Check
+the provider's status (`canonical-livepatch status`, `kpatch list`) before scheduling a reboot, and record
+what it covers as a mitigation. KernelCare does not use this interface and is not detected.
+
 ## Air-gapped operation
 
 * `feeds.offline = true` refuses any network access by feed plugins.
