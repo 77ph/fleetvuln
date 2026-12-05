@@ -61,6 +61,7 @@ FINDING_FILTERS = {
     "host": {**LIST, "description": "host id or pseudonym, comma list"}, "vuln": {**LIST, "description": "CVE ids"},
     "class": {**LIST, "description": "component class: kernel, package, source-build, ecosystem, image, firmware"},
     "weak_evidence": {**LIST, "description": "unbounded, subsystem-absent, ..."},
+    "distro_status": {**LIST, "description": "distribution triage: no-dsa, ignored, postponed, undetermined, ..."},
     "via": {**LIST, "description": "fix source"}, "action": {**LIST, "description": "remediation action"},
     "open": {**B, "description": "true: open states only; false: closed only"}, "kev": B, "miss": B,
     "component": {**S, "description": "substring of the component key"},

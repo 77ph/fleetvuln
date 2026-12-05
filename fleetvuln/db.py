@@ -131,6 +131,15 @@ CREATE TABLE IF NOT EXISTS distro_presence (
 );
 CREATE INDEX IF NOT EXISTS ix_presence_pkg ON distro_presence(package);
 
+-- a distribution security team's per-release triage (Debian tracker: no-dsa, ignored, undetermined, ...);
+-- ecosystem is a release ('Debian:12') or the whole family ('Debian') for a statement that applies to all releases
+CREATE TABLE IF NOT EXISTS distro_notes (
+  ecosystem TEXT NOT NULL, package TEXT NOT NULL, vuln_id TEXT NOT NULL,
+  source TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', urgency TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (ecosystem, package, vuln_id)
+);
+CREATE INDEX IF NOT EXISTS ix_distro_notes_vuln ON distro_notes(vuln_id);
+
 CREATE TABLE IF NOT EXISTS ecosystem_stats (
   ecosystem TEXT PRIMARY KEY, source TEXT, records INTEGER NOT NULL DEFAULT 0, last_modified TEXT
 );

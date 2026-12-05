@@ -215,6 +215,7 @@ FINDING_COLUMNS = {"id": "f.id", "priority": "f.priority", "verdict": "f.verdict
                    "fix_version": "f.fix_version", "strategy": "f.strategy", "severity": "f.severity",
                    "effective_severity": "f.effective_severity", "applicability": "f.applicability",
                    "class": DIMENSIONS["class"], "weak_evidence": DIMENSIONS["weak_evidence"],
+                   "distro_status": DIMENSIONS["distro_status"],
                    "via": DIMENSIONS["via"], "action": DIMENSIONS["action"], "kev": DIMENSIONS["kev"],
                    "summary": "v.summary", "seq": "f.seq"}
 DEFAULT_COLUMNS = ("id", "priority", "verdict", "state", "host_id", "vuln_id", "component_key", "fix_version")

@@ -29,7 +29,7 @@ from ..versions import compare, in_range
 
 # Bump when matching/evaluation logic changes in a way that can change existing findings: the next cycle then
 # re-evaluates every host once (data-table changes are detected automatically, see cycle.rules_fingerprint).
-RULES_VERSION = 1
+RULES_VERSION = 2  # 2: distribution triage notes (Debian tracker) grade distro verdicts
 
 KERNEL_SUBSYSTEMS = _load_data("kernel_subsystems.json")["subsystems"]
 for _s in KERNEL_SUBSYSTEMS:
@@ -37,6 +37,16 @@ for _s in KERNEL_SUBSYSTEMS:
 
 AFFECTED, POSSIBLY, NOT_AFFECTED, UNKNOWN = "affected", "possibly-affected", "not-affected", "unknown"
 VERDICTS = (AFFECTED, POSSIBLY, NOT_AFFECTED, UNKNOWN)
+
+# distribution triage statuses (Debian security tracker) and what they mean for the admin
+NOTE_MEANING = {
+    "no-dsa": "no security advisory will be issued for this release; a fix may come with a point release",
+    "ignored": "the security team decided not to fix this in this release",
+    "postponed": "the fix is postponed to a later update",
+    "end-of-life": "the package no longer receives security support in this release",
+    "undetermined": "the security team has not yet determined whether this release is affected",
+    "not-affected": "the security team states this release is not affected",
+}
 
 
 @dataclass
@@ -54,6 +64,7 @@ class Evaluation:
     basis: Optional[str] = None                     # verdict suggested by stale data (verdict is then 'unknown')
     distro_rating: Optional[str] = None             # distribution's own urgency/priority for this issue
     weak_evidence: Optional[str] = None             # e.g. 'unbounded': matched only by a CPE without version bounds
+    distro_note: Optional[dict] = None              # the distribution's triage for this release (Debian tracker)
 
     def explanation(self) -> dict:
         e = {"verdict": self.verdict, "strategy": self.strategy, "confidence": self.confidence, "rule": self.rule,
@@ -66,6 +77,8 @@ class Evaluation:
             e["distro_rating"] = self.distro_rating
         if self.weak_evidence:
             e["weak_evidence"] = self.weak_evidence
+        if self.distro_note:
+            e["distro_note"] = self.distro_note
         return e
 
 
@@ -117,6 +130,7 @@ class Correlator:
         self._elsewhere: dict = {}
         self._vuln_cache: dict = {}
         self._synced: dict = {}
+        self._notes: dict = {}
         try:
             from .. import plugins
             self.plugin_strategies = plugins.strategies({"plugins": db.get_config("plugins", {}) or {}})
@@ -162,6 +176,63 @@ class Correlator:
                 continue
             out.setdefault(r["vuln_id"], []).append(r)
         return out
+
+    def distro_note(self, ctx: HostContext, comp, vid: str) -> Optional[dict]:
+        """The distribution's triage note for this component's source package in the host's release, if any.
+
+        A release's own line wins; otherwise the family-wide statement (the tracker's unstable line, which it
+        applies to every release without a line of its own).  The family's 'unimportant' urgency always applies.
+        """
+        rels = [e for e in ctx.ecosystems if ":" in e]
+        if not rels:
+            return None
+        if vid not in self._notes:
+            self._notes[vid] = self.db.q("SELECT * FROM distro_notes WHERE vuln_id=?", (vid,))
+        rows = self._notes[vid]
+        if not rows:
+            return None
+        names = [n for n in (comp["source_name"], comp["name"]) if n]
+        fams = {e.split(":", 1)[0] for e in rels}
+        for name in names:
+            rel = next((r for r in rows if r["package"] == name and r["ecosystem"] in rels), None)
+            fam = next((r for r in rows if r["package"] == name and r["ecosystem"] in fams), None)
+            if rel is None and fam is None:
+                continue
+            top = rel if rel is not None else fam
+            urgency = (rel["urgency"] if rel is not None else "") or (fam["urgency"] if fam is not None else "")
+            return {"source": top["source"], "ecosystem": top["ecosystem"], "package": name, "status": top["status"],
+                    "reason": top["reason"], "urgency": urgency}
+        return None
+
+    def _apply_distro_note(self, ctx: HostContext, comp, ev: Evaluation) -> None:
+        """Grade an 'affected' distro verdict with the security team's triage; the reason is always shown."""
+        note = self.distro_note(ctx, comp, ev.vuln_id)
+        if not note or ev.verdict not in (AFFECTED, POSSIBLY):
+            return
+        st, reason = note["status"], note["reason"]
+        if note["urgency"] == "unimportant" and not ev.distro_rating:
+            ev.distro_rating = "unimportant"
+        if st not in NOTE_MEANING:
+            if note["urgency"] == "unimportant":
+                ev.distro_note = note
+            return
+        ev.distro_note = note
+        where = f"{note['source']} ({note['ecosystem']}, {note['package']})"
+        ev.checks.append({"check": "distro triage", "result": st + (f": {reason}" if reason else ""), "evidence": where})
+        ev.notes.append(f"the distribution marks this {st}: {NOTE_MEANING[st]}" + (f" ({reason})" if reason else ""))
+        if st == "not-affected":
+            ev.verdict, ev.confidence = NOT_AFFECTED, "medium"
+            ev.rule = "distribution security tracker: this release is not affected"
+            ev.fix_version, ev.remediation = None, None
+            return
+        if st == "undetermined":
+            ev.verdict, ev.confidence = POSSIBLY, "low"
+            ev.rule = "distribution has not determined whether this release is affected"
+        if ev.remediation is not None:
+            ev.remediation["distro_status"] = st
+            if ev.remediation.get("action") == "no-fix-available":
+                ev.remediation["note"] = f"distribution: {st}" + (f" ({reason})" if reason else "") + \
+                    f"; {NOTE_MEANING[st]}; consider mitigation"
 
     def distro_names(self, comp) -> list[str]:
         names = {comp["name"]}
@@ -335,8 +406,9 @@ class Correlator:
                 ev.checks.append({"check": "distro fixed-in", "result": f"installed {version} is not in any affected range"
                                   + (f" (fixed in {', '.join(sorted(set(fixes))[:4])})" if fixes else ""),
                                   "evidence": ", ".join(sorted({r['advisory_id'] for r in drows}))})
+            self._apply_distro_note(ctx, comp, ev)
             if ctx.lineage:
-                ev.confidence = "medium"
+                ev.confidence = "medium" if ev.confidence == "high" else ev.confidence
                 ev.notes.append(f"advisory data borrowed from related distribution '{ctx.lineage}' (rebuild); package builds may differ")
             if ctx.eol:
                 ev.notes.append(f"OS release is end-of-life (since {ctx.eol_date}); newer fixes will not be published for it")

@@ -103,6 +103,9 @@ were widely backported to older distribution kernels (WireGuard, MPTCP) are not 
 * OSV: mirror `https://osv-vulnerabilities.storage.googleapis.com/<Ecosystem>/{all.zip,modified_id.csv,<ID>.json}`
   to a directory and set `feeds.osv.base_url = "file:///srv/mirror/osv"`, or import zips with
   `fleetvuln feeds import osv Debian-all.zip` (sets the delta cursor).
+* Debian tracker: copy `data/CVE/list` from the security tracker's repository
+  (`https://salsa.debian.org/security-tracker-team/security-tracker/-/raw/master/data/CVE/list`) and set
+  `feeds.debian-tracker.url = "file:///srv/mirror/debian-cve-list"`.
 * NVD: save API pages (JSON) and `fleetvuln feeds import nvd /srv/mirror/nvd/`.
 * KEV: `fleetvuln feeds import kev known_exploited_vulnerabilities.json`.
 * Local advisories (OSV format, any ecosystem, `cpe` for vendor:product) from `feeds.local.paths`.
@@ -137,3 +140,21 @@ source build such a match carries almost no information, and old records of this
 `policy.defaults.unbounded_match_min_age_years` (default 5) keep their verdict but have their effective
 severity capped at `unbounded_match_cap` (default `low`), which puts them below threshold. They remain
 queryable (`weak_evidence: unbounded` in the explanation); set the cap to `null` to disable.
+
+## Why a Debian release has no fix
+
+OSV says a Debian package is affected with no fix, but not *why*. The Debian security tracker says it,
+per release, and fleetvuln keeps it (`feeds.debian-tracker`, on by default when the fleet has Debian-family
+hosts; the file is fetched again only when it changed):
+
+| tracker status | what fleetvuln does |
+|---|---|
+| `not-affected` (e.g. "vulnerable code not present") | verdict `not-affected`, with the reason |
+| `undetermined` | verdict `possibly-affected`: the team has not decided yet |
+| `no-dsa`, `ignored`, `postponed` (e.g. "Minor issue", "minizip not built") | verdict kept; effective severity capped at `policy.defaults.distro_no_dsa_cap` (default `medium`, `null` to disable) |
+| `end-of-life` | verdict kept, no cap: the package gets no more security support in that release |
+| urgency `unimportant` | the existing `distro_negligible_cap` (default `low`) |
+
+The status and the team's reason are in the finding's explanation (`distro_note`) and in its remediation
+note, and `distro_status` works as a filter and group-by dimension:
+`fleetvuln stats --by distro_status,priority`. The reason is third-party text: read it as data.

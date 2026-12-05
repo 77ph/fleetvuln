@@ -16,6 +16,10 @@ enabled = true
 ecosystems = ["auto"]          # derived from inventory: Debian, Ubuntu, Alpine, Rocky Linux, AlmaLinux, Red Hat, ...
 # base_url = "file:///srv/mirror/osv"   # air-gapped: local mirror of the OSV bulk export
 
+[feeds.debian-tracker]
+enabled = true                 # Debian security team's per-release triage (no-dsa, ignored, undetermined, ...)
+# url = "file:///srv/mirror/debian-cve-list"   # air-gapped: a copy of the tracker's data/CVE/list
+
 [feeds.nvd]
 enabled = true                 # optional key via env FLEETVULN_NVD_API_KEY (only raises the rate limit)
 

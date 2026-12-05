@@ -157,7 +157,8 @@ GET /api/v1/findings?fields=id,host_id,vuln_id,priority&open=true   # only the k
 Group-by dimensions:
 - verdict, state, priority, strategy, severity, effective_severity, applicability;
 - host, vuln, component, class (component class, e.g. `kernel`, `package`);
-- weak_evidence (`unbounded`, `subsystem-absent`, …), via (fix source), action (remediation action);
+- weak_evidence (`unbounded`, `subsystem-absent`, …), distro_status (the distribution's triage: `no-dsa`,
+  `ignored`, `undetermined`, …), via (fix source), action (remediation action);
 - kev, miss.
 
 These dimensions also work as `/findings` filters, along with `component=` (substring of the component key),
