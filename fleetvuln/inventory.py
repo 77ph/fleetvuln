@@ -710,6 +710,12 @@ def parse_inventory_text(text: str) -> dict:
             m = json.loads(t)
         except (ValueError, RecursionError) as e:
             raise InventoryError(f"invalid JSON manifest: {str(e)[:120]}")
+        from .sbom import SBOMError, cyclonedx_to_manifest, is_cyclonedx
+        if is_cyclonedx(m):
+            try:
+                m = cyclonedx_to_manifest(m, MAX_COMPONENTS)
+            except SBOMError as e:
+                raise InventoryError(str(e))
         return validate_manifest(m)
     return validate_manifest(parse_collector_output(text))
 
