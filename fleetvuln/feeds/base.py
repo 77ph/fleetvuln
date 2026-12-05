@@ -102,10 +102,12 @@ class Fetcher:
                 if e.code == 304:
                     e.close()
                     raise NotModified(f"{url}: not modified") from e
+                retry_after = e.headers.get("Retry-After") if e.headers else None
+                e.close()  # the error response holds the connection open until closed
                 if e.code not in self.RETRY_HTTP:
                     raise FeedError(f"{url}: HTTP {e.code}") from e
                 if attempt < self.retries - 1:
-                    self.sleep(backoff_delay(attempt, retry_after=e.headers.get("Retry-After") if e.headers else None))
+                    self.sleep(backoff_delay(attempt, retry_after=retry_after))
             except (urllib.error.URLError, OSError) as e:  # DNS, refused, reset, connect timeout
                 last = e
                 if attempt < self.retries - 1:
@@ -124,8 +126,27 @@ class Fetcher:
                     raise FeedError(f"{url}: {type(e).__name__} while reading ({self.retries} attempts)") from e
                 self.sleep(backoff_delay(attempt))
 
-    def get_bytes(self, url: str, headers: Optional[dict] = None) -> bytes:
-        data = self._read_retrying(url, lambda r: r.read(), headers)
+    def get_bytes(self, url: str, headers: Optional[dict] = None, accept_gzip: bool = False,
+                  limit: Optional[int] = None) -> bytes:
+        """The body of ``url``.  ``accept_gzip`` asks for gzip transfer encoding (decoded, bounded).
+
+        ``limit``: read at most ``limit + 1`` bytes of (decoded) body, so a caller can refuse an oversize answer
+        without holding all of it.
+        """
+        if accept_gzip:
+            cap = MAX_DECOMPRESSED if limit is None else min(limit, MAX_DECOMPRESSED)
+
+            def consume(r):
+                gz = getattr(r, "headers", None) is not None and \
+                    (r.headers.get("Content-Encoding") or "").lower() == "gzip"
+                src = gzip.GzipFile(fileobj=r) if gz else r
+                body = src.read(cap + 1)  # a hostile mirror cannot gzip-bomb us
+                if len(body) > cap and limit is None:
+                    raise FeedError(f"{url}: decompressed size exceeds {MAX_DECOMPRESSED >> 20} MiB")
+                return body
+            return self._read_retrying(url, consume, {**(headers or {}), "Accept-Encoding": "gzip"})
+        data = self._read_retrying(url, (lambda r: r.read()) if limit is None else (lambda r: r.read(limit + 1)),
+                                   headers)
         if url.endswith(".gz") and data[:2] == b"\x1f\x8b":
             with gzip.GzipFile(fileobj=io.BytesIO(data)) as g:  # bounded: a hostile mirror cannot gzip-bomb us
                 data = g.read(MAX_DECOMPRESSED + 1)

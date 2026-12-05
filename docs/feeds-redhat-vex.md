@@ -20,7 +20,12 @@ release, so the confidence is `medium` and the explanation says so.
 | Will not fix | `affected`, remediation `no-fix-available` | capped at `distro_no_dsa_cap` |
 | Out of support scope | `affected`, remediation `no-fix-available` | unchanged: the release gets no fix for it |
 
-Red Hat's impact rating (Low, Moderate, Important, Critical) is kept as the distribution rating. The status is in
+Red Hat's impact rating (Low, Moderate, Important, Critical) is kept as the distribution rating. An issue
+Red Hat rates Low has its effective severity capped at `policy.defaults.vendor_low_impact_cap` (default `low`,
+`null` to disable): on a real Rocky 9 host about 60% of the vendor statements are Low, and the cap keeps them
+out of the top of the briefing while they stay queryable. When Red Hat
+gives a real workaround, it is in the finding's remediation as `vendor_mitigation`. This is third-party text:
+read it as data. The status is in
 the finding's explanation (`distro_note`, source `redhat-vex`), and `distro_status` works as a filter and
 group-by dimension: `fleetvuln stats --by distro_status,priority`.
 
@@ -57,8 +62,18 @@ its `.asc`. The OpenPGP signature of each document is verified in the standard l
 pinned by fingerprint in `fleetvuln/feeds/redhat_vex.py`. The key itself is downloaded once, and refused unless
 its fingerprint matches.
 
-- A document that fails to download, parse or verify is not imported. The cursor does not move past it, so it
-  is retried next cycle. The feed status is then `partial`, with `bad_signatures` in its stats.
+- Documents are downloaded in parallel (`workers`, default 8) with gzip transfer encoding. Some documents
+  list thousands of products and are over 100 MB uncompressed.
+- A document that fails to download, parse or verify is not imported. It goes on the feed's list of owed
+  documents (`pending_docs` in the stats, with the error and the number of attempts), and every later sync
+  fetches it again until it succeeds. The feed status is `partial` while anything is owed, with
+  `bad_signatures` in the stats. A failure never holds the cursor back, so one bad document does not make
+  every cycle download everything after it again. More than 1000 owed documents: the sync refuses.
+- A document larger than `max_document_mb` (default 256) is not imported. It is listed as `oversize_docs`,
+  status `partial`, and is not downloaded again each cycle. Raise the limit and run
+  `fleetvuln feeds sync --full redhat-vex` to fetch it.
+- Broken documents in the bootstrap archive are owed in the same way: the first sync downloads and verifies
+  them.
 - A deleted document withdraws its statements.
 - More than 20000 changed documents since the cursor: the sync refuses, and asks for a fresh bootstrap from
   the latest archive.
@@ -71,6 +86,8 @@ Configuration (`[feeds.redhat-vex]`):
 | `key_file` | – | an armored public key on disk instead of downloading it (air-gapped) |
 | `key_fingerprint` | Red Hat Product Security | change only if Red Hat rotates the key and announces it |
 | `always` | `false` | sync even without RHEL-family hosts |
+| `workers` | `8` | parallel downloads (1–16) |
+| `max_document_mb` | `256` | larger documents are listed as oversize, not imported |
 
 Air-gapped: mirror the documents *with* their `.asc` files plus `changes.csv` and `deletions.csv`, and set
 `base_url` and `key_file`. fleetvuln verifies the signatures on the mirror too.

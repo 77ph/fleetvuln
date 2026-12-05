@@ -23,10 +23,12 @@ import json
 import os
 import re
 import tarfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from ..db import now
+from ..db import loads, now
 from .base import FeedError, Source
 from .openpgp import SignatureError, load_key, verify_detached
 
@@ -36,8 +38,10 @@ KEY_URL = "https://security.access.redhat.com/data/97f5eac4.txt"
 FINGERPRINT = "77E79ABE93673533ED09EBE2DCE3823597F5EAC4"
 RHEL_COMPATIBLE = ("rhel", "rocky", "almalinux", "centos", "ol", "scientific")
 ECO = "RHEL"
-MAX_DOC = 64 << 20
+MAX_DOC_MB = 256             # a few documents list thousands of products (the largest seen: ~180 MB)
 MAX_DELTA = 20000            # more changed documents than this: re-bootstrap from the latest archive
+MAX_PENDING = 1000           # more documents waiting for a retry than this: something systematic is wrong
+WORKERS = 8                  # parallel downloads (each document and its signature)
 MAX_ARCHIVE_DOCS = 500_000
 BOOTSTRAP_HINT = ("not bootstrapped: verify and import the archive once, e.g. "
                   "zstd -dc csaf_vex_<date>.tar.zst | fleetvuln feeds import redhat-vex -  (docs/feeds-redhat-vex.md)")
@@ -49,6 +53,8 @@ _CVE = re.compile(r"^CVE-\d{4}-\d{4,7}$")
 _TS = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
 
 # statement -> (vendor_status); ranked so one package with several statements keeps the most actionable one
+STATUS_REMEDIATIONS = ("none_available", "no_fix_planned", "vendor_fix")
+NO_MITIGATION = "Mitigation for this issue is either not available"  # Red Hat's boilerplate: no workaround
 RANK = {"affected": 5, "fix-deferred": 5, "will-not-fix": 4, "out-of-support": 4, "under-investigation": 3,
         "not-affected": 1}
 
@@ -91,12 +97,19 @@ def doc_rows(doc: dict) -> tuple[Optional[str], list, dict, str]:
     cve = v.get("cve")
     if not isinstance(cve, str) or not _CVE.match(cve):
         return None, [], {}, modified
-    remedy: dict = {}
+    remedy: dict = {}      # product -> (category, details) of the remediation that carries the status
+    workaround: dict = {}  # product -> mitigation text, when Red Hat gives a real one
     for r in v.get("remediations") or []:
-        if isinstance(r, dict):
-            for p in r.get("product_ids") or []:
-                if isinstance(p, str) and p.startswith("red_hat_enterprise_linux_"):
-                    remedy.setdefault(p, (str(r.get("category") or ""), str(r.get("details") or "")[:120]))
+        if not isinstance(r, dict):
+            continue
+        cat, details = str(r.get("category") or ""), str(r.get("details") or "")
+        for p in r.get("product_ids") or []:
+            if not (isinstance(p, str) and p.startswith("red_hat_enterprise_linux_")):
+                continue
+            if cat in STATUS_REMEDIATIONS:
+                remedy.setdefault(p, (cat, details[:120]))
+            elif cat == "workaround" and details and not details.startswith(NO_MITIGATION):
+                workaround.setdefault(p, details[:400])
     impact: dict = {}
     for t in v.get("threats") or []:
         if isinstance(t, dict) and t.get("category") == "impact":
@@ -131,7 +144,9 @@ def doc_rows(doc: dict) -> tuple[Optional[str], list, dict, str]:
                     best[k] = {"kind": "vendor", "ecosystem": f"{ECO}:{major}", "package": name, "scheme": "rpm",
                                "ranges": [{"introduced": "0"}] if st != "not-affected" else [], "versions": [],
                                "status": "not-affected" if st == "not-affected" else "unfixed",
-                               "meta": {"vendor_status": st, "detail": detail, "impact": impact.get(pid, "")}}
+                               "meta": {"vendor_status": st, "detail": detail, "impact": impact.get(pid, ""),
+                                        **({"workaround": workaround[pid]}
+                                           if key == "known_affected" and pid in workaround else {})}}
     notes = {n.get("category"): n.get("text") for n in v.get("notes") or [] if isinstance(n, dict)}
     fields: dict = {"summary": str(notes.get("description") or v.get("title") or "")[:1000],
                     "published": _ts(v.get("release_date")) or None}
@@ -178,11 +193,17 @@ class RedHatVEXSource(Source):
     # ------------------------------------------------------------------ bootstrap
     def import_archive(self, path: str, log=print, stream=None) -> dict:
         """Import the (decompressed) VEX archive: a tar file, ``-`` with ``stream`` (stdin), or a directory."""
-        n = changed = errors = 0
+        n = changed = 0
         newest = ""
+        pending: list = []   # broken documents: fetched (and verified) again by the next sync
+        oversize: list = []  # larger than max_document_mb: listed in the feed status, not dropped silently
+        limit = self.max_doc
+
+        def rel(name: str) -> str:
+            return "/".join(name.replace(os.sep, "/").split("/")[-2:])
 
         def one(data: bytes, name: str):
-            nonlocal n, changed, errors, newest
+            nonlocal n, changed, newest
             n += 1
             if n > MAX_ARCHIVE_DOCS:
                 raise FeedError(f"redhat-vex: more than {MAX_ARCHIVE_DOCS} documents; refusing the archive")
@@ -191,25 +212,33 @@ class RedHatVEXSource(Source):
                 changed += self.import_doc(doc)
                 newest = max(newest, _ts(((doc.get("document") or {}).get("tracking") or {}).get("current_release_date")))
             except (ValueError, KeyError, TypeError, AttributeError) as e:
-                errors += 1
-                if errors <= 5:
-                    log(f"redhat-vex: skip {name}: {e}")
+                pending.append({"path": rel(name), "ts": "", "error": str(e)[:200], "attempts": 1})
+                log(f"redhat-vex: {name}: {e}; it will be fetched again by the next sync")
             if n % 5000 == 0:
                 log(f"redhat-vex: {n} documents, {changed} with RHEL statements changed")
+
+        def big(name: str, size: int):
+            oversize.append({"path": rel(name), "ts": "", "size_mb": size >> 20})
+            log(f"redhat-vex: {name}: {size >> 20} MB exceeds max_document_mb; not imported")
 
         if os.path.isdir(path):
             for root, _, files in os.walk(path):
                 for fn in sorted(files):
                     if re.match(r"^cve-\d{4}-\d{4,7}\.json$", fn):
                         fp = os.path.join(root, fn)
-                        if os.path.getsize(fp) <= MAX_DOC:
-                            with open(fp, "rb") as fh:
-                                one(fh.read(), fp)
+                        if os.path.getsize(fp) > limit:
+                            big(fp, os.path.getsize(fp))
+                            continue
+                        with open(fp, "rb") as fh:
+                            one(fh.read(), fp)
         else:
             src = stream if path == "-" else None
             with (tarfile.open(fileobj=src, mode="r|*") if src is not None else tarfile.open(path, mode="r|*")) as tf:
                 for m in tf:
-                    if not m.isfile() or not _PATH.match(m.name.lstrip("./")) or m.size > MAX_DOC:
+                    if not m.isfile() or not _PATH.match(m.name.lstrip("./")):
+                        continue
+                    if m.size > limit:
+                        big(m.name, m.size)
                         continue
                     f = tf.extractfile(m)
                     if f is not None:
@@ -219,10 +248,28 @@ class RedHatVEXSource(Source):
         # changes after the archive was built are fetched by the next sync; a day of overlap is harmless (no-ops)
         cursor = (datetime.strptime(newest, "%Y-%m-%dT%H:%M:%S") - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S") \
             if newest else ""
-        res = {"mode": "bootstrap", "documents": n, "changed": changed, "errors": errors, "cursor": cursor}
-        self.save_state(cursor=cursor or None, last_run=now(), last_success=now(), status="ok", error=None, stats=res)
+        res = {"mode": "bootstrap", "documents": n, "changed": changed, "errors": len(pending),
+               "oversize": len(oversize), "cursor": cursor}
+        self._finish(res, pending, oversize, cursor)
         log(f"redhat-vex: bootstrap {res}")
         return res
+
+    @property
+    def max_doc(self) -> int:
+        try:
+            return max(1, int(self.cfg.get("max_document_mb", MAX_DOC_MB))) << 20
+        except (TypeError, ValueError):
+            return MAX_DOC_MB << 20
+
+    def _finish(self, res: dict, pending: list, oversize: list, cursor: str) -> None:
+        """Save the cursor, and the documents still owed: a failure never holds the cursor back."""
+        problems = [f"{p['path']}: {p['error']}" for p in pending[:5]] + \
+                   [f"{o['path']}: {o['size_mb']} MB exceeds max_document_mb" for o in oversize[:5]]
+        res["pending"], res["oversize"] = len(pending), len(oversize)
+        stats = dict(res, pending_docs=pending, oversize_docs=oversize)
+        self.save_state(cursor=cursor or None, last_run=now(), last_success=now(),
+                        status="partial" if problems else "ok",
+                        error=("; ".join(problems)[:500] or None) if problems else None, stats=stats)
 
     # ------------------------------------------------------------------ delta
     def key(self):
@@ -256,56 +303,96 @@ class RedHatVEXSource(Source):
         if not self.fleet_has_rhel() and not self.cfg.get("always"):
             log("redhat-vex: no RHEL-family hosts in the inventory; nothing to do")
             return {"skipped": "no RHEL-family hosts"}
-        cursor = self.state().get("cursor")
+        state = self.state()
+        cursor = state.get("cursor")
         if not cursor:
             log(f"redhat-vex: {BOOTSTRAP_HINT}")
             self.save_state(last_run=now(), status="not-bootstrapped", error=BOOTSTRAP_HINT)
             return {"skipped": BOOTSTRAP_HINT}
+        prev = loads(state.get("stats"), {}) or {}
         self.save_state(last_run=now(), status="running")
         try:
-            res = self._delta(cursor, log)
+            res, pending, oversize, new_cursor = self._delta(cursor, prev, full, log)
         except Exception as e:
             self.save_state(status="error", error=str(e)[:500])
             raise
-        st = "ok" if not res["failed"] else "partial"
-        err = None if not res["failed"] else "; ".join(res.pop("failures"))[:500]
-        res.pop("failures", None)
-        self.save_state(cursor=res["cursor"], last_success=now(), status=st, error=err, stats=res)
+        self._finish(res, pending, oversize, new_cursor)
         return res
 
-    def _delta(self, cursor: str, log) -> dict:
-        todo = self._csv("changes.csv", cursor)
+    def _fetch(self, path: str) -> tuple:
+        """Download a document and its signature (runs in a worker thread): (data, sig, size_if_too_large)."""
+        limit = self.max_doc
+        data = self.fetcher.get_bytes(f"{self.base}/{path}", accept_gzip=True, limit=limit)
+        if len(data) > limit:
+            return None, None, len(data)
+        sig = self.fetcher.get_bytes(f"{self.base}/{path}.asc").decode("ascii", "replace")
+        return data, sig, None
+
+    def _delta(self, cursor: str, prev: dict, full: bool, log) -> tuple:
+        changes = self._csv("changes.csv", cursor)
         gone = self._csv("deletions.csv", cursor)
-        if len(todo) > MAX_DELTA:
-            raise FeedError(f"redhat-vex: {len(todo)} documents changed since {cursor}; re-bootstrap from the latest "
+        if len(changes) > MAX_DELTA:
+            raise FeedError(f"redhat-vex: {len(changes)} documents changed since {cursor}; re-bootstrap from the latest "
                             "archive instead")
+        retry = {p["path"]: p for p in prev.get("pending_docs") or [] if isinstance(p, dict) and _PATH.match(
+            str(p.get("path")))}
+        oversize = [o for o in prev.get("oversize_docs") or [] if isinstance(o, dict) and _PATH.match(str(o.get("path")))]
+        if full:  # e.g. after raising max_document_mb: try the oversize documents again
+            retry.update({o["path"]: {"path": o["path"], "ts": o.get("ts", ""), "attempts": 0} for o in oversize})
+            oversize = []
+        todo = {path: ts for ts, path in changes}
+        for path, p in retry.items():
+            todo.setdefault(path, p.get("ts") or "")
+        oversize = [o for o in oversize if o["path"] not in todo]
         key = self.key() if todo else None
-        changed = withdrawn = 0
-        failed: list = []
-        for ts, path in todo:
-            try:
-                data = self.fetcher.get_bytes(f"{self.base}/{path}")
-                if len(data) > MAX_DOC:
-                    raise FeedError("document too large")
-                sig = self.fetcher.get_bytes(f"{self.base}/{path}.asc").decode("ascii", "replace")
-                verify_detached(data, sig, key)
-                changed += self.import_doc(json.loads(data))
-            except (FeedError, SignatureError, ValueError) as e:
-                failed.append((ts, f"{path}: {e}"))
+        changed = withdrawn = bad_sig = 0
+        pending: list = []
+        items = sorted(todo.items(), key=lambda kv: (kv[1], kv[0]))
+        workers = max(1, min(16, int(self.cfg.get("workers", WORKERS) or WORKERS)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            inflight: deque = deque()  # applied in order; at most 2 x workers documents in memory
+            queue = iter(items)
+            done = 0
+            while True:
+                while len(inflight) < 2 * workers:
+                    nxt = next(queue, None)
+                    if nxt is None:
+                        break
+                    inflight.append((nxt[0], nxt[1], pool.submit(self._fetch, nxt[0])))
+                if not inflight:
+                    break
+                wpath, wts, fut = inflight.popleft()
+                done += 1
+                if done % 1000 == 0:
+                    log(f"redhat-vex: {done}/{len(items)} documents")
+                try:
+                    data, sig, size = fut.result()
+                    if size is not None:
+                        oversize.append({"path": wpath, "ts": wts, "size_mb": size >> 20})
+                        log(f"redhat-vex: {wpath}: over {self.max_doc >> 20} MB; not imported (max_document_mb)")
+                        continue
+                    verify_detached(data, sig, key)
+                    changed += self.import_doc(json.loads(data))
+                except SignatureError as e:
+                    bad_sig += 1
+                    pending.append(self._owed(retry, wpath, wts, f"signature: {e}"))
+                except (FeedError, ValueError, KeyError, TypeError, AttributeError) as e:
+                    pending.append(self._owed(retry, wpath, wts, str(e)))
+        if len(pending) > MAX_PENDING:
+            raise FeedError(f"redhat-vex: {len(pending)} documents failed; not moving on (first: {pending[0]['error']})")
         for ts, path in gone:
             cve = os.path.basename(path)[:-5].upper()
             if _CVE.match(cve):
                 withdrawn += self.withdraw(cve, ts)
-        new_cursor = max([cursor] + [t for t, _ in todo] + [t for t, _ in gone])
-        if failed:  # never move past a document that could not be fetched or verified: it is retried next time
-            oldest = min(t for t, _ in failed)
-            new_cursor = max([cursor] + [t for t, _ in todo + gone if t < oldest])
-        bad_sig = sum(1 for _, m in failed if "signature" in m or "signed by" in m or "fingerprint" in m)
-        log(f"redhat-vex: {len(todo)} changed since {cursor}, {changed} applied, {withdrawn} withdrawn, "
-            f"{len(failed)} failed ({bad_sig} signature)")
-        res = {"mode": "delta", "fetched": len(todo), "changed": changed, "withdrawn": withdrawn,
-               "failed": len(failed), "bad_signatures": bad_sig, "cursor": new_cursor,
-               "failures": [m for _, m in failed[:5]]}
+        new_cursor = max([cursor] + [t for t, _ in changes] + [t for t, _ in gone])
+        log(f"redhat-vex: {len(items)} documents ({len(retry)} retried), {changed} applied, {withdrawn} withdrawn, "
+            f"{len(pending)} failed ({bad_sig} signature), {len(oversize)} oversize")
+        res = {"mode": "delta", "fetched": len(items), "retried": len(retry), "changed": changed,
+               "withdrawn": withdrawn, "failed": len(pending), "bad_signatures": bad_sig, "cursor": new_cursor}
         if self.store.stale:
             res["stale_skipped"] = self.store.stale
-        return res
+        return res, pending, oversize, new_cursor
+
+    @staticmethod
+    def _owed(retry: dict, path: str, ts: str, error: str) -> dict:
+        return {"path": path, "ts": ts, "error": error[:200], "attempts": int(retry.get(path, {}).get("attempts", 0)) + 1}

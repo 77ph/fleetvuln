@@ -476,7 +476,7 @@ class Correlator:
         if meta.get("impact"):
             ev.distro_rating = meta["impact"].lower()
         ev.evidence.append(self._row_evidence(r, None, "not affected" if st == "not-affected" else "affected"))
-        ev.checks.append({"check": "vendor statement", "result": st + (f": {detail}" if detail else ""),
+        ev.checks.append({"check": "vendor statement", "result": st + (f": {detail}" if detail and detail.lower() != st.replace("-", " ") else ""),
                           "evidence": f"{r['advisory_id']} ({r['ecosystem']}, {r['package']})"})
         ev.rule = f"vendor statement for this major release ({r['ecosystem']})"
         if rebuild:
@@ -493,6 +493,9 @@ class Correlator:
         ev.remediation = {"action": "no-fix-available", "package": comp["source_name"] or comp["name"],
                           "distro_status": st,
                           "note": f"vendor: {st}; {NOTE_MEANING.get(st, st)}; consider mitigation"}
+        if meta.get("workaround"):  # third-party text: data, shown as the vendor's suggestion
+            ev.remediation["vendor_mitigation"] = meta["workaround"]
+            ev.notes.append("the vendor suggests a mitigation (see remediation.vendor_mitigation)")
         if ctx.eol:
             ev.notes.append(f"OS release is end-of-life (since {ctx.eol_date}); newer fixes will not be published for it")
         return ev
