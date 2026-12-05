@@ -14,6 +14,9 @@ from fleetvuln.api.server import make_server
 from fleetvuln.db import SYSTEM
 
 COLLECTOR = os.path.join(ROOT, "fleetvuln", "collectors", "collect.sh")
+# the files the collector identifies the OS from; a development machine without them is not Linux
+RELEASE_FILES = ("/etc/os-release", "/usr/lib/os-release", "/etc/redhat-release", "/etc/debian_version",
+                 "/etc/alpine-release", "/etc/SuSE-release")
 
 FAKE_DEBIAN_OUTPUT = "\n".join([
     "#fleetvuln-inventory 1",
@@ -303,7 +306,11 @@ class CollectorTest(unittest.TestCase):
             except FileNotFoundError:
                 continue
             m = parse_collector_output(out)
-            self.assertTrue(m["os"]["id"], shell)
+            if any(os.access(f, os.R_OK) for f in RELEASE_FILES):
+                self.assertTrue(m["os"]["id"], shell)
+            else:  # not Linux (macOS, a BSD): the collector must say so, not guess (#41)
+                self.assertFalse(m["os"]["id"], shell)
+                self.assertIn("unknown OS", out, shell)
             self.assertTrue(m["kernel"]["release"], shell)
 
     def test_probe_table_matches_known_components(self):
