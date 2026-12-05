@@ -52,7 +52,7 @@ def coverage(db: Database) -> dict:
                  "eol_hosts": [], "unidentified_components": [], "versionless_components": [],
                  "unknown_findings": 0, "unchecked_packages_on_uncovered_hosts": {}, "collector_warnings": {},
                  "reboot_pending": [], "duplicate_machine_ids": [], "awaiting_distro_feed": [], "feeds_never_synced": [], "package_binary_drift": [],
-                 "third_party_packages": []}
+                 "third_party_packages": [], "livepatched_hosts": []}
     _third_party_packages(db, corr, out["third_party_packages"])
     for r in db.q("SELECT host_id, name, version, path, extra FROM components WHERE class='source-build'"):
         ex = loads(r["extra"], {})
@@ -87,6 +87,12 @@ def coverage(db: Database) -> dict:
             out["feeds_never_synced"].append({"feed": "redhat-vex", "status": st["status"] if st else "never run",
                                               "impact": "unfixed and won't-fix CVEs on RHEL-family hosts are not shown",
                                               "hint": BOOTSTRAP_HINT})
+    for h in db.q("SELECT id, facts FROM hosts WHERE facts LIKE '%livepatch%' ORDER BY id"):
+        lp = (loads(h["facts"], {}) or {}).get("livepatch")
+        if lp:  # kernel findings there may already be fixed in memory (#44)
+            out["livepatched_hosts"].append({"host": h["id"], "patches": str(lp)[:300],
+                                             "hint": "kernel findings may already be live-patched: check the "
+                                                     "provider's status (canonical-livepatch status, kpatch list)"})
     for h in db.q("SELECT * FROM hosts ORDER BY id"):
         if not h["last_inventory_at"]:
             out["never_inventoried"].append(h["id"])

@@ -104,6 +104,14 @@ if grep -qs 'esm.ubuntu.com' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/
 fi
 [ -f /var/run/reboot-required ] && meta fact.reboot_required_flag 1
 [ "$IN_CONTAINER" = 1 ] && meta fact.container 1
+# kernel live patches loaded now (Canonical Livepatch, kpatch, ...): readable without root
+if [ "$IN_CONTAINER" = 0 ] && [ -d /sys/kernel/livepatch ]; then
+    LP=""
+    for d in /sys/kernel/livepatch/*; do
+        [ -r "$d/enabled" ] && [ "$(cat "$d/enabled" 2>/dev/null)" = 1 ] && LP="$LP ${d##*/}"
+    done
+    [ -n "$LP" ] && meta fact.livepatch "${LP# }"
+fi
 
 # ------------------------------------------------------------------ packages
 PKG=""

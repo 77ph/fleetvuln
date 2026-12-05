@@ -380,6 +380,7 @@ class Correlator:
             ev = self._eval_upstream(ctx, comp, vid, rows, origin="source-build")
         if cls == "kernel":
             self._kernel_notes(comp, ev)
+            self._livepatch_note(ctx, ev)
             self._subsystem_gate(ctx, comp, vid, ev)
         if ctx.stale and ev.verdict in (AFFECTED, POSSIBLY, NOT_AFFECTED):
             last = ctx.host["last_inventory_at"] or "never"
@@ -678,6 +679,16 @@ class Correlator:
                 ev.checks.append({"check": "kernel subsystem present", "result": "absent",
                                   "evidence": f"{sub['name']} >= {sub['introduced']}, running {running[0]}.{running[1]}"})
                 return
+
+    @staticmethod
+    def _livepatch_note(ctx: HostContext, ev: Evaluation) -> None:
+        """Kernel live patches are loaded (#44). Which CVEs they fix is not visible without the provider's tools,
+        so the verdict stands; the reader is told it may already be fixed in memory."""
+        lp = (loads(ctx.host["facts"], {}) or {}).get("livepatch")
+        if lp and ev.verdict in (AFFECTED, POSSIBLY):
+            ev.checks.append({"check": "kernel live patches", "result": "loaded", "evidence": str(lp)[:200]})
+            ev.notes.append("kernel live patches are loaded on this host: this issue may already be fixed in memory; "
+                            "check the live-patch provider's status before scheduling a reboot")
 
     def _kernel_notes(self, comp, ev: Evaluation) -> None:
         extra = loads(comp["extra"], {})
