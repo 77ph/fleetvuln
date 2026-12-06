@@ -1,5 +1,5 @@
 """Dependency lock files the collector found under site roots (composer.lock, package-lock.json,
-npm-shrinkwrap.json, yarn.lock): parsed here, not on the host. A locked package that is not installed beside the
+npm-shrinkwrap.json, yarn.lock, Cargo.lock): parsed here, not on the host. A locked package that is not installed beside the
 lock file (vendor/, node_modules/) is not on disk, so it is not a component; the count is reported instead."""
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import json
 import re
 from typing import Optional
 
-KINDS = {"composer.lock": "Packagist", "package-lock.json": "npm", "npm-shrinkwrap.json": "npm", "yarn.lock": "npm"}
+KINDS = {"composer.lock": "Packagist", "package-lock.json": "npm", "npm-shrinkwrap.json": "npm", "yarn.lock": "npm",
+         "Cargo.lock": "crates.io"}
+SCOPES = ("site", "dev")
 MAX_PER_FILE = 20000
 _NAME = re.compile(r"^(@[A-Za-z0-9._~-]+/)?[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)?$")
 _VER = re.compile(r"^[0-9A-Za-z.+_~-]{1,100}$")
@@ -20,7 +22,8 @@ def split(lines: list) -> tuple:
         if line.startswith("F\t"):
             f = line.split("\t")
             if f[1:2] == ["begin"] and cur is None and len(f) > 3:
-                cur = {"kind": f[2], "path": f[3], "installed": None, "text": []}
+                cur = {"kind": f[2], "path": f[3], "installed": None, "text": [],
+                       "scope": f[5] if len(f) > 5 and f[5] in SCOPES else "site"}
             elif f[1:2] == ["installed"] and cur is not None:
                 cur["installed"] = set((f[2] if len(f) > 2 else "").split())
             elif f[1:2] == ["end"] and cur is not None:
@@ -48,6 +51,8 @@ def components(block: dict) -> tuple:
             found = _composer(json.loads(text))
         elif kind == "yarn.lock":
             found = _yarn(text)
+        elif kind == "Cargo.lock":
+            found = _cargo(text)
         else:
             found = _npm(json.loads(text))
     except (ValueError, RecursionError, TypeError, AttributeError) as e:
@@ -59,24 +64,45 @@ def components(block: dict) -> tuple:
             continue
         top = name if kind == "composer.lock" else (sub or name)
         top = "/".join(top.split("/")[:2]) if top.startswith("@") or kind == "composer.lock" else top.split("/")[0]
-        if inst is None or top not in inst:
+        if inst is None or (top not in inst and "*" not in inst):
             missing += 1
             continue
-        where = f"{root}/vendor/{name}" if kind == "composer.lock" else f"{root}/node_modules/{sub or name}"
+        where = (f"{root}/vendor/{name}" if kind == "composer.lock" else f"{root}/target" if kind == "Cargo.lock"
+                 else f"{root}/node_modules/{sub or name}")
         if (name, ver, where) in seen:
             continue
         seen.add((name, ver, where))
         out.append({"class": "ecosystem", "ecosystem": eco, "name": name, "version": ver, "path": where,
-                    "detection": f"{kind}", "extra": {"lockfile": path, "root": root, "dev": bool(dev)}})
+                    "detection": f"{kind}", "extra": {"lockfile": path, "root": root, "dev": bool(dev),
+                                                      "scope": block.get("scope", "site")}})
         if len(out) >= MAX_PER_FILE:
             break
     warns = []
     if missing:
         warns.append(f"{path}: {missing} locked packages are not installed beside it (not counted)"
                      if inst is not None else
-                     f"{path}: nothing installed beside it ({'vendor' if kind == 'composer.lock' else 'node_modules'}/ "
-                     f"missing): {missing} locked packages not counted")
+                     f"{path}: nothing installed beside it ({_BESIDE.get(kind, 'node_modules')}/ missing): {missing} "
+                     "locked packages not counted")
     return out, warns
+
+
+_BESIDE = {"composer.lock": "vendor", "Cargo.lock": "target"}
+
+
+def _cargo(text: str) -> list:
+    """Cargo.lock [[package]] tables: crates from a registry (local path and git crates have no crates.io data)."""
+    out, cur = [], None
+    for line in text.splitlines() + ["[[package]]"]:
+        line = line.strip()
+        if line == "[[package]]" or (line.startswith("[") and cur is not None):
+            if cur and cur.get("name") and cur.get("version") and cur.get("source", "").startswith("registry+"):
+                out.append((cur["name"], cur["version"], False, None))
+            cur = {} if line == "[[package]]" else None
+            continue
+        m = re.match(r'^(name|version|source)\s*=\s*"([^"]*)"$', line)
+        if m and cur is not None:
+            cur[m.group(1)] = m.group(2)
+    return out
 
 
 def _composer(d: dict) -> list:

@@ -216,6 +216,9 @@ def reach_state(host, comp, vuln) -> tuple:
     if lock is not None:
         # a dependency installed under a site root: served the way the application there is served
         eco = comp["ecosystem"] if "ecosystem" in comp.keys() else ""
+        if lock.get("scope") == "dev":
+            return "conditional", (f"a dependency in a developer or build tree ({lock.get('root', '?')}): its code runs "
+                                   "when the project is built, installed or tested there, not on a request")
         return _app_reach(host, comp, {"app": "lockfile", "runtime": "php" if eco == "Packagist" else "unknown",
                                        "what": f"a dependency ({lock.get('lockfile', '').rsplit('/', 1)[-1]}) of the "
                                                f"application at {lock.get('root', '?')}"}, src, data)
