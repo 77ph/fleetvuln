@@ -96,7 +96,11 @@ From the attacker's side every file under a site root can be requested directly,
 whether or not it is enabled. For `runtime php` the state is:
 - `reachable` when a public web listener serves the host and nginx hands PHP requests to a running pool;
 - `unreachable` when no public web listener serves it, nginx passes nothing to FastCGI, or every pool it passes
-  to is down;
+  to is down; and, for any runtime, when no document root nginx serves contains the site (fact `nginx.roots`:
+  every `root`, `alias` and fixed `SCRIPT_FILENAME` directory; a site is served when a root is its directory, inside
+  it such as `public/`, or above it). This needs nginx to be the only public web server and every root read: one
+  set at run time (`root /var/www/$host`) or relative keeps the site open. The same holds for a dependency lock
+  file's application;
 - `unverified` when the wiring is unknown.
 
 Other runtimes are `unverified` until their wiring is read.

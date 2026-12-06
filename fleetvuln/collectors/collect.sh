@@ -358,6 +358,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGUP=""
     NGPROXY=""
     NGROOTS=""
+    NGSERVED=""
     for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
         [ -r "$c" ] || continue
         d=${c%/*}
@@ -379,6 +380,15 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         NGROOTS="$NGROOTS $(printf '%s\n' "$body" | tr ';{}' '\n\n\n' |
                              sed -n 's/^[[:space:]]*root[[:space:]]\{1,\}\([^$[:space:]]*\)[[:space:]]*$/\1/p' |
                              sort -u | head -n 200 | tr '\n' ' ')"
+        # what nginx serves: every root and alias, and a script path fixed in fastcgi_param SCRIPT_FILENAME;
+        # 'variable' when one is set at run time or relative (then no site can be ruled out)
+        NGSERVED="$NGSERVED $(printf '%s\n' "$body" | tr ';{}' '\n\n\n' | awk '
+            { k = $1; v = $2; gsub(/["\047]/, "", v) }
+            k == "root" || k == "alias" { if (v ~ /[$]/ || v !~ /^\//) print "variable"; else { sub(/\/+$/, "", v); print (v == "" ? "/" : v) } }
+            k == "fastcgi_param" && toupper($2) == "SCRIPT_FILENAME" { v = $3; gsub(/["\047]/, "", v)
+                if (v ~ /^[$](document_root|realpath_root)/) next
+                if (v ~ /[$]/ || v !~ /^\//) print "variable"; else { sub(/\/[^\/]*$/, "", v); print (v == "" ? "/" : v) } }' |
+            sort -u | head -n 300 | tr '\n' ' ')"
         # where nginx hands requests on: FastCGI targets (an upstream name is resolved to its servers), and
         # whether it proxies at all (a pure reverse proxy runs no local application code)
         for t in $(printf '%s\n' "$body" | sed -n 's/.*fastcgi_pass[[:space:]]\{1,\}\([^;[:space:]]*\).*/\1/p' | sort -u); do
@@ -409,6 +419,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         meta fact.nginx.upstreams "$(printf '%s\n' $NGUP | awk 'NF && !s[$0]++' | tr '\n' ' ' | sed 's/ $//')"
         meta fact.nginx.fastcgi "$(printf '%s\n' $NGFCGI | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
         # where it forwards requests (proxy, grpc, uwsgi, scgi): which local services and containers it exposes
+        meta fact.nginx.roots "$(printf '%s\n' $NGSERVED | awk 'NF && !s[$0]++' | head -n 300 | tr '\n' ' ' | sed 's/ $//')"
         meta fact.nginx.proxy "$(printf '%s\n' $NGPROXY | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"
     fi
 

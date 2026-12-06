@@ -220,6 +220,7 @@ def reach_state(host, comp, vuln) -> tuple:
             return "conditional", (f"a dependency in a developer or build tree ({lock.get('root', '?')}): its code runs "
                                    "when the project is built, installed or tested there, not on a request")
         return _app_reach(host, comp, {"app": "lockfile", "runtime": "php" if eco == "Packagist" else "unknown",
+                                       "root": lock.get("root") or "",
                                        "what": f"a dependency ({lock.get('lockfile', '').rsplit('/', 1)[-1]}) of the "
                                                f"application at {lock.get('root', '?')}"}, src, data)
     install = _global_install_of(comp)
@@ -616,6 +617,28 @@ def _global_reach(host, comp, install: str, src: str) -> tuple:
                            "there or runs its runtime")
 
 
+def _not_served(host, path: str, web: list) -> Optional[str]:
+    """Why no public web server serves the files at path, or None when one may: nginx is the only public web server,
+    its document roots are all read (root, alias, a fixed SCRIPT_FILENAME), and none is the directory, inside it
+    (its public/) or above it."""
+    f = loads(host["facts"], {}) or {}
+    roots = f.get("nginx.roots")
+    if roots is None or not path.startswith("/"):
+        return None  # an older collector, or no place to compare
+    if any("nginx" not in _listener_names(x) for x in web):
+        return None  # another web server listens too: its document roots are not read
+    roots = str(roots).split()
+    if "variable" in roots:
+        return None
+    p = path.rstrip("/") or "/"
+    for r in roots:
+        if r == "/" or p == r or p.startswith(r + "/") or r.startswith(p + "/"):
+            return None
+    shown = " ".join(roots[:4]) + (" ..." if len(roots) > 4 else "")
+    return (f"no document root nginx serves contains it (nginx serves {shown or 'no files'}): its files cannot be "
+            "requested")
+
+
 def _app_reach(host, comp, prof: dict, src: str, data: dict) -> tuple:
     """A web application found by its profile (data/apps), or one of its extensions. Every file under the site's
     root can be requested directly, so an installed extension counts whether or not it is enabled."""
@@ -631,6 +654,9 @@ def _app_reach(host, comp, prof: dict, src: str, data: dict) -> tuple:
                                                                        set(data.get("web_ports") or [])))]
     if not web:
         return "unreachable", f"{what}, but no public web listener serves it"
+    off = _not_served(host, prof.get("root") or comp["path"] or "", web)
+    if off:
+        return "unreachable", f"{what}, but {off}"
     if prof.get("runtime") != "php":
         return "unverified", f"{what} under a public web listener ({describe(web[0])}); how it is served is not known"
     php = _php_wiring(host, comp, set(), web, branch="default")

@@ -15,9 +15,8 @@ from fleetvuln.feeds.nvd import NVDSource
 SITE = "/srv/sites/syn-blog"
 
 
-def text(pool="up"):
-    return "\n".join([
-        "#fleetvuln-inventory 1", "M\thostname\tsyn-app", "M\tmachine_id\tmid-syn-app",
+def text(pool="up", roots=None):
+    return "\n".join(["#fleetvuln-inventory 1"] + ([f"M\tfact.nginx.roots\t{roots}"] if roots is not None else []) + [ "M\thostname\tsyn-app", "M\tmachine_id\tmid-syn-app",
         "M\tos.id\tdebian", "M\tos.version_id\t12", "M\taddresses\t203.0.113.51",
         "P\tdeb\tnginx-core\t1.22.1-9\tnginx\tamd64", "M\texposure\t1",
         "S\ttcp\t0.0.0.0\t443\t/usr/sbin/nginx\tnginx\tnginx-core",
@@ -113,6 +112,21 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(ex["reachability"]["state"], "reachable")
             self.assertIn("extension of WordPress", ex["reachability"]["why"])
             self.assertEqual(f["CVE-2099-7401"]["priority"], "P1")
+
+    def test_site_not_served(self):
+        """A site no nginx document root contains cannot be requested, whatever PHP wiring the host has."""
+        def plugin(roots):
+            with TempDir() as tmp:
+                db = self.build(tmp, roots=roots)
+                f = db.one("SELECT * FROM findings WHERE vuln_id='CVE-2099-7401'")
+                return loads(f["explanation"])["reachability"], f["priority"]
+        r, prio = plugin("/var/www/syn-other /srv/syn-static")
+        self.assertEqual(r["state"], "unreachable")
+        self.assertIn("no document root nginx serves contains it", r["why"])
+        self.assertNotEqual(prio, "P1")
+        self.assertEqual(plugin(SITE)[0]["state"], "reachable")
+        self.assertEqual(plugin("/srv/sites")[0]["state"], "reachable")         # served under a path
+        self.assertEqual(plugin("/var/www/syn-other variable")[0]["state"], "reachable")   # root set at run time
 
     def test_php_not_running(self):
         with TempDir() as tmp:
