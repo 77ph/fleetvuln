@@ -43,6 +43,8 @@ DEFAULT_POLICY: dict = {
         "unbounded_match_cap": "low",        # matched only by a CPE without any version bounds ... (null: off)
         "unbounded_match_min_age_years": 5,  # ... on a vulnerability published more than N years ago
         "kernel_subsystem_absent_cap": "low",  # kernel flaw in a subsystem newer than the running kernel (null: off)
+        "module_not_loadable_cap": "low",    # kernel flaw in a protocol module the host blocks or lacks (null: off)
+        "feature_off_cap": "low",            # flaw only in optional modules not enabled in the configuration (null: off)
         "distro_rating_max_steps": 1,        # effective severity at most N steps above the distribution's own rating
                                              # (Ubuntu priority, Debian urgency, Red Hat impact); KEV and watched
                                              # findings are exempt (null: off)

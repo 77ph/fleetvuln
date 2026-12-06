@@ -10,5 +10,12 @@
     {"name": "ublk",      "introduced": "6.0",  "patterns": ["\\bublk\\b"]},
     {"name": "AF_XDP",    "introduced": "4.18", "patterns": ["\\bAF_XDP\\b", "resolved:\\s*xsk\\b"]},
     {"name": "nvme-tcp",  "introduced": "5.0",  "patterns": ["\\bnvmet?-tcp\\b"]}
+  ],
+  "autoload_modules_comment": "Protocol modules an unprivileged socket() autoloads; the collector reports each one's state (fact.kmod.<module>). A kernel CVE whose description names one of them is weak evidence on a host where that module is blocked ('install <module> /bin/false', module loading disabled) or absent: the flawed code cannot be loaded. 'loadable-blacklisted' is not blocked (a blacklist line does not stop autoloading). Patterns are case-insensitive.",
+  "autoload_modules": [
+    {"module": "sctp", "patterns": ["\\bsctp\\b"]},
+    {"module": "dccp", "patterns": ["\\bdccp\\b"]},
+    {"module": "tipc", "patterns": ["\\btipc\\b"]},
+    {"module": "rds", "patterns": ["\\bnet/rds\\b", "\\brds:", "\\bRDS (?:socket|protocol|transport)"]}
   ]
 }

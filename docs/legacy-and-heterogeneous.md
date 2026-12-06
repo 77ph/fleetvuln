@@ -40,6 +40,18 @@ is `internet` unless the host's `exposure` label says otherwise), services runni
 autoloadable modules. A host with private addresses only may still be reachable through NAT or port
 forwarding, which the host cannot see. There the `exposure` label stays the operator's statement.
 
+**What the configuration rules out.** Two of these facts make a finding weak evidence. The verdict is kept,
+and the policy caps the effective severity (default `low`). Such findings build no attack path:
+- `module-not-loadable`: a kernel CVE whose description names `sctp`, `dccp`, `tipc` or `rds`, on a host where that
+  module is `blocked` or `absent`. The cap is `module_not_loadable_cap`. `loadable-blacklisted` is not blocked,
+  because a blacklist line does not stop autoloading.
+- `feature-off`: an nginx CVE whose description names only optional modules (HTTP/2, HTTP/3/QUIC, mail,
+  mirror, SSI) none of which is enabled in its configuration. The cap is `feature_off_cap`. Flaws in core code
+  and collections without the facts are not affected. A configuration that `include`s files from outside the
+  reported `conf_dirs` can hide an enabled module: the note names the directories that were read.
+
+Turning the module or feature on lifts the cap on the next collection.
+
 **Which addresses count as public.** The reference is the "Globally Reachable" column of the IANA IPv4 and
 IPv6 Special-Purpose Address Registries (RFC 6890 and later updates). fleetvuln uses the standard library's
 `ipaddress.is_global` plus one deliberate deviation: the documentation ranges (RFC 5737, RFC 3849) count as
