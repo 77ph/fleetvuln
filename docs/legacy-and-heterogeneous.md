@@ -10,6 +10,7 @@ fleetvuln assumes nothing about how your hosts are managed. This page collects t
 | Host that may not be reached from the server (DMZ, other network) | **push**: cron on the host runs `collect.sh \| curl --data-binary @-` with an `inventory`-only token |
 | Air-gapped island | run `sh collect.sh > host.inv`, carry the file over, `fleetvuln collect --file host.inv --host-id X` |
 | Container image | `reachability = { method = "docker", image = "registry/app:tag" }` (runs with `--network none`; kernel and DMI identity of the build host are ignored) |
+| Running containers on a host | found by that host's collector (root): each becomes `<host>/<name>` with its own packages; `FV_CONTAINERS=0` turns it off. See `docs/reachability.md#containers` |
 | Appliance / firmware / no shell | declare components in `[[components]]` (class `firmware`, with `cpe`), or via `POST /hosts/{id}/components` |
 | Vendored libraries, static builds | declare them (path + version + cpe); or drop `*.tsv` files in `/etc/fleetvuln/components.d/` on the host |
 

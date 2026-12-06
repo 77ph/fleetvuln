@@ -79,6 +79,32 @@ in attack paths, because after a foothold it is exactly what an attacker uses.
 - **Explain, don't hide.** No state removes a finding. States change priority according to policy, and the
   reason is always in the explanation.
 
+## Containers
+
+Each running Docker or Podman container is its own inventory, `<host>/<name>` (kind `image`): its distribution and
+packages are its own, its kernel is the host's. The collector reads them from the container's root filesystem
+through `/proc/<pid>/root`; nothing runs inside the container. Containers are found by the host's collector, so
+they need no collection method of their own.
+
+The container is exposed as far as its host is. How input gets into it (`container.route`) is decided from the
+host's side when it is collected:
+
+| Route | When | State of what is inside |
+|---|---|---|
+| `published` | a port on a public address (any address when an operator label says the host is behind NAT) | as on a host, with the published ports as listeners whose process is not visible: a service on its port is `unverified` |
+| `via-container` | no public port, but a network shared with a published container (a reverse proxy may route to it) | services `unverified`, the rest `unreachable` |
+| `via-host-proxy` | no public port, but a public web server on the host may forward to it | as `via-container` |
+| `host-network` | the container uses the host's network | as `via-container` |
+| `shared-netns` | it uses another container's network namespace | as that container, else as `via-container` |
+| `isolated` | none of the above | `unreachable` |
+| `no-network` | network mode `none` | `unreachable` |
+
+`via-container` and `via-host-proxy` stay open because the proxy's targets are not read yet: a route that cannot
+be ruled out is not closed.
+
+rpm databases inside containers are not read: querying one can create lock files in the container. Such a container
+gets a warning; inventory its image instead (`reachability = { method = "docker", image = … }`).
+
 ## What the collector reads
 
 | Fact | Used for |
@@ -87,6 +113,7 @@ in attack paths, because after a foothold it is exactly what an attacker uses.
 | `nginx.upstreams`, `nginx.fastcgi`, `php.fpm_pools` | hand-off: which PHP branch nginx reaches |
 | `nginx.features`, `nginx.conf_files` | optional nginx modules switched on |
 | `kmod.*` | network kernel modules: loaded, built in, loadable, blocked or absent |
+| running containers (`K` blocks) | each container's packages, published ports and networks |
 
 Run the collector as root (or through sudo) so listeners are attributed to processes. Without root, services are
 matched by their usual ports and the result is `unverified`.
@@ -95,6 +122,9 @@ matched by their usual ports and the result is `unverified`.
 
 - **The web application layer.** Applications and their extensions are found by profiles
   (`docs/app-profiles.md`). Next: tie each site root to the nginx `server` block that serves it.
+- **Proxy targets** (nginx `proxy_pass`, a proxy container's routes), so `via-host-proxy` and `via-container`
+  become `reachable` or `unreachable` per container. Also: rpm databases and language packages inside containers,
+  Kubernetes (containerd through `crictl`), rootless Podman of other users.
 - **Loaded PHP extensions** per fpm pool, so an extension that is installed but not loaded is not counted as
   reached.
 - **Foothold chaining** across the whole host: one reachable entry makes the host's `conditional` local flaws and

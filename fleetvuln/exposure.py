@@ -91,6 +91,11 @@ def effective_exposure(host) -> tuple:
     labels = loads(host["labels"], {}) or {}
     if labels.get("exposure"):
         return str(labels["exposure"]), "label"
+    f = loads(host["facts"], {}) or {}
+    if f.get("container.parent_exposure"):
+        # a container is exposed as far as the host it runs on: its own route is judged per finding (reach_state)
+        return str(f["container.parent_exposure"]), (
+            "label" if f.get("container.parent_exposure_src") == "label" else "listeners")
     d = host_exposure(host["facts"])["derived"]
     return d, "listeners" if d != "unknown" else "none"
 
@@ -171,6 +176,9 @@ def reach_state(host, comp, vuln) -> tuple:
     if av and av != "N":
         return "conditional", f"needs a foothold on the host first (CVSS AV:{av})"
     names = component_names(comp)
+    f = loads(host["facts"], {}) or {}
+    if f.get("container.route") and f["container.route"] != "published":
+        return _container_reach(comp, names, f["container.route"], f.get("container.route_why") or "", data)
     if comp["class"] == "kernel":
         if av == "N":
             summary = (vuln["summary"] if vuln is not None and "summary" in vuln.keys() else None) or ""
@@ -238,6 +246,9 @@ def reach_state(host, comp, vuln) -> tuple:
     if _matches(names, services) and anon:
         ports = _service_ports(names, data.get("service_ports") or {})
         hit = [x for x in anon if ports is None or x.get("port") in ports]
+        if hit and f.get("container.route") == "published":
+            return "unverified", (f"a network service in a container that publishes its port ({describe(hit[0])}); "
+                                  "which process in the container answers is not visible from the host")
         if hit:
             return "unverified", (f"a network service, and a public listener on its port is not attributed "
                                   f"(collector without root): {describe(hit[0])}" if ports else
@@ -247,6 +258,83 @@ def reach_state(host, comp, vuln) -> tuple:
         return "conditional", ("parses files a web application may hand it (uploads, imports, fetched URLs): "
                                "reachable only if the application routes attacker input to it")
     return "unreachable", "does not listen on a public address"
+
+
+def _container_reach(comp, names: set, route: str, why: str, data: dict) -> tuple:
+    """A container no port of which is published on a public address: how else the attacker gets in."""
+    if any(fnmatchcase((comp["name"] or "").lower(), w) for w in data.get("not_services") or []):
+        return "unreachable", "a client or tool package: it does not listen"
+    if route in ("isolated", "no-network"):
+        return "unreachable", why
+    services, served = data["network_services"], data.get("served_through_listeners") or []
+    if _matches(names, services) or _matches(names, served):
+        return "unverified", why
+    if _matches(names, data.get("input_parsers") or []):
+        return "conditional", ("parses files an application may hand it (uploads, imports): reachable only if the "
+                               f"application routes attacker input to it ({why})")
+    return "unreachable", f"does not listen ({why})"
+
+
+def container_routes(parent_facts: dict, by_label: bool, containers: list) -> dict:
+    """{container name: (route, why)}: how input from the internet can reach each running container, judged from
+    the host. 'published' (a port on a public address; or any non-loopback one when an operator label says the host
+    is reached through NAT), 'via-container' (a network shared with a published container, which may route to it),
+    'via-host-proxy' (a public web server on the host may forward to it), 'host-network', 'shared-netns',
+    'isolated' or 'no-network'. A route that cannot be ruled out stays open."""
+    e = _host_exposure(parent_facts)
+    addrs = [a for a in ((parent_facts.get("exposure") or {}).get("addresses") or []) if scope(a) not in ("loopback", "any")]
+    widest = "public" if any(scope(a) == "public" for a in addrs) else "private"
+    data = _data()
+    web_names, web_ports = set(data.get("web_servers") or []), set(data.get("web_ports") or [])
+    host_web = [x for x in e["listeners"] if (x["reach"] == "public" or (by_label and x["reach"] == "private"))
+                and (_listener_names(x) & web_names or (not (x.get("exe") or x.get("process")) and x.get("port") in web_ports))
+                and not _listener_names(x) & {"docker-proxy", "rootlessport", "conmon"}]
+    out, pending = {}, []
+    for c in containers:
+        nm = c.get("network_mode") or ""
+        if nm == "none":
+            out[c["name"]] = ("no-network", "the container has no network")
+            continue
+        if nm == "host":
+            out[c["name"]] = ("host-network", "the container shares the host's network: what listens there is the host's")
+            continue
+        pub = []
+        for p in c.get("ports") or []:
+            s = scope(p["address"])
+            reach = widest if s == "any" else s
+            if reach == "public" or (by_label and reach == "private"):
+                pub.append(p)
+        if pub:
+            more = f" and {len(pub) - 1} more" if len(pub) > 1 else ""
+            out[c["name"]] = ("published", f"the container publishes {pub[0]['address']}:{pub[0]['port']} -> "
+                                           f"{pub[0]['container_port']}{more}")
+        else:
+            pending.append(c)
+    for c in pending:
+        nm = c.get("network_mode") or ""
+        if nm.startswith("container:"):
+            ref = nm.split(":", 1)[1]
+            r = out.get(ref)
+            if r and r[0] in ("isolated", "no-network"):
+                out[c["name"]] = r
+            else:
+                out[c["name"]] = ("shared-netns", f"the container shares the network of another container ({ref[:12]})"
+                                                  + (f": {r[1]}" if r else ", which is not resolved here"))
+            continue
+        mine = {n["name"] for n in c.get("networks") or []}
+        peer = next((x for x in containers if x["name"] != c["name"] and out.get(x["name"], ("",))[0] == "published"
+                     and mine & {n["name"] for n in x.get("networks") or []}), None)
+        if peer:
+            shared = sorted(mine & {n["name"] for n in peer.get("networks") or []})[0]
+            out[c["name"]] = ("via-container", f"no public port of its own, but it shares network {shared} with "
+                                               f"{peer['name']}, which is published and may route to it")
+        elif host_web:
+            out[c["name"]] = ("via-host-proxy", f"no public port of its own, but a public web server on the host "
+                                                f"({describe(host_web[0])}) may forward to it")
+        else:
+            out[c["name"]] = ("isolated", "nothing publishes the container on a public address, no published container "
+                                          "shares its networks and no public web server on the host could forward to it")
+    return out
 
 
 def _listener_names(x: dict) -> set:
