@@ -126,8 +126,11 @@ dependency of the application a container runs is in the request path whenever i
 `unverified` on any open route and `unreachable` when the container is `isolated` or has no network. At most 20 lock
 files and 8 MB a container, 32 MB for all containers.
 
-rpm databases inside containers are not read: querying one can create lock files in the container. Such a container
-gets a warning; inventory its image instead (`reachability = { method = "docker", image = … }`).
+rpm databases are read without touching the container: querying a database can create lock files beside it, so the
+collector copies the container's database (`/usr/lib/sysimage/rpm` or `/var/lib/rpm`, at most 256 MB) to a temporary
+directory on the host, reads the copy with the host's `rpm` and removes it. A host without `rpm`, or whose `rpm`
+cannot read the database's format, gets a warning; inventory such an image with `reachability = { method = "docker",
+image = … }`.
 
 ## What the collector reads
 
@@ -149,7 +152,7 @@ matched by their usual ports and the result is `unverified`.
 - **The web application layer.** Applications and their extensions are found by profiles
   (`docs/app-profiles.md`). Next: tie each site root to the nginx `server` block that serves it.
 - **Proxy routes** of other proxy containers (plain Caddy, nginx, HAProxy with their own files) and of
-  Apache/HAProxy on the host. Also: rpm databases inside containers,
+  Apache/HAProxy on the host. Also:
   Kubernetes (containerd through `crictl`), rootless Podman of other users.
 - **Loaded PHP extensions** per fpm pool, so an extension that is installed but not loaded is not counted as
   reached.
