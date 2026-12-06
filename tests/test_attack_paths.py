@@ -87,6 +87,27 @@ class AttackPathTest(unittest.TestCase):
                 c.execute("UPDATE findings SET state='mitigated' WHERE host_id='syn-web' AND vuln_id='CVE-2099-8001'")
             self.assertNotIn("syn-web", {p["host"] for p in attack_paths.find(db)})
 
+    def test_anchor(self):
+        """A path is P1 only on an affected entry of high severity (or KEV); the story names that entry."""
+        with TempDir() as tmp:
+            db = self.build(tmp)
+            with db.tx() as c:  # the only affected entry drops to medium; a KEV entry that is only possibly-affected
+                c.execute("UPDATE findings SET severity='medium' WHERE vuln_id='CVE-2099-8001' AND host_id='syn-web'")
+            o = OSVSource(db, {}, Fetcher(offline=True), tmp)
+            o.import_record(osv("DSA-P-9", ["CVE-2099-8009"], [aff("Debian:12", "nginx")], severity=REMOTE))
+            o.mark_families_synced()
+            runner.correlate(db, log=lambda m: None)
+            with db.tx() as c:
+                c.execute("UPDATE vulns SET kev=1 WHERE id='CVE-2099-8009'")
+                c.execute("UPDATE findings SET verdict='possibly-affected' WHERE vuln_id='CVE-2099-8009'")
+                c.execute("UPDATE findings SET severity='medium' WHERE vuln_id='CVE-2099-8001'")
+            web = {p["host"]: p for p in attack_paths.find(db)}["syn-web"]
+            self.assertEqual(web["entries"][0]["vuln"], "CVE-2099-8001")  # affected first, before the KEV one
+            self.assertEqual(web["priority"], "P2")                         # medium: does not anchor a P1 path
+            with db.tx() as c:
+                c.execute("UPDATE findings SET severity='high' WHERE vuln_id='CVE-2099-8001'")
+            self.assertEqual({p["host"]: p for p in attack_paths.find(db)}["syn-web"]["priority"], "P1")
+
     def test_vectors(self):
         v = attack_paths.vector
         self.assertTrue(attack_paths.is_entry_vector(v("CVSS:4.0/AV:N/AC:H/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N")))
