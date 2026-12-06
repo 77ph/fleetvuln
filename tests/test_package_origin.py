@@ -142,3 +142,54 @@ class CoverageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VendorBackportTest(unittest.TestCase):
+    """A repackager that patches older branches in place (deb.sury.org): the upstream version is below the
+    fix, but the build may carry it. The match is possibly-affected with a changelog hint, never escalated."""
+
+    INV = "\n".join([
+        "#fleetvuln-inventory 1",
+        "M\thostname\tsyn-sury", "M\tmachine_id\t00000000000000000000000000000003",
+        "M\tos.id\tubuntu", "M\tos.version_id\t24.04", "M\tos.id_like\tdebian", "M\tos.codename\tnoble",
+        "P\tdeb\tphp8.1-cli\t8.1.20-1+ubuntu24.04.1+deb.sury.org+1\tphp8.1\tamd64\tPHP Team <team@php.example.org>",
+        "P\tdeb\tnodejs\t22.12.0-1nodesource1\tnodejs\tamd64\tExample Vendor Team <pkg@vendor.example.com>",
+    ]) + "\n"
+
+    def test_backporting_vendor_is_possibly_affected(self):
+        from fleetvuln.feeds.extra import KEVSource
+        with TempDir() as tmp:
+            db = make_db(tmp)
+            inventory.ingest_text(db, self.INV, SYSTEM, host_id="syn-sury")
+            f = Fetcher(offline=True)
+            n = NVDSource(db, {}, f, tmp)
+            n.import_page(nvd_cve("CVE-2099-6101", "Flaw in PHP.", 9.8, cpes=[
+                {"criteria": "cpe:2.3:a:php:php:*:*:*:*:*:*:*:*", "versionStartIncluding": "8.1.0",
+                 "versionEndExcluding": "8.1.30"}]))
+            n.import_page(nvd_cve("CVE-2099-6102", "Flaw in Node.js.", 9.8, cpes=[
+                {"criteria": "cpe:2.3:a:nodejs:node.js:*:*:*:*:*:*:*:*", "versionStartIncluding": "22.0.0",
+                 "versionEndExcluding": "22.13.0"}]))
+            KEVSource(db, {}, f, tmp).import_data({"dateReleased": "2099-01-20", "vulnerabilities": [
+                {"cveID": "CVE-2099-6101", "dateAdded": "2099-01-15"},
+                {"cveID": "CVE-2099-6102", "dateAdded": "2099-01-15"}]})
+            for name in ("nvd", "kev"):
+                n.save_state(name, last_success="2099-01-20T00:00:00Z", status="ok")
+            runner.correlate(db, log=lambda m: None)
+            got = {r["component_key"].split(":")[2]: r for r in db.q("SELECT * FROM findings WHERE host_id='syn-sury'")}
+
+            php = got["php8.1-cli"]
+            self.assertEqual(php["verdict"], "possibly-affected")
+            e = json.loads(php["explanation"])
+            self.assertEqual(e["weak_evidence"], "vendor-backports")
+            self.assertTrue(any("zgrep CVE-2099-6101" in x for x in e["notes"]), e["notes"])
+            self.assertIn("deb.sury.org", json.loads(php["remediation"])["note"])
+            # a vendor that ships upstream releases as they are is still judged by the version alone
+            self.assertEqual(got["nodejs"]["verdict"], "affected")
+            # 'known-exploited' escalates affected findings only: the backport case is checked, not escalated
+            esc = {r["finding_id"] for r in db.q("SELECT finding_id FROM escalations WHERE rule='known-exploited'")}
+            self.assertNotIn(php["id"], esc)
+            self.assertIn(got["nodejs"]["id"], esc)
+
+    def setUp(self):
+        ORIGINS["deb"]["vendor_domains"]["vendor.example.com"] = "Example Vendor"
+        self.addCleanup(ORIGINS["deb"]["vendor_domains"].pop, "vendor.example.com")

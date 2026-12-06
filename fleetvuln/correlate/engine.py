@@ -29,8 +29,9 @@ from ..versions import compare, in_range
 
 # Bump when matching/evaluation logic changes in a way that can change existing findings: the next cycle then
 # re-evaluates every host once (data-table changes are detected automatically, see cycle.rules_fingerprint).
-RULES_VERSION = 4  # 2: distribution triage notes (Debian tracker); 3: vendor statements (Red Hat VEX);
-#                   4: package origin (third-party packages are not judged by the distribution), snap stubs
+RULES_VERSION = 5  # 2: distribution triage notes (Debian tracker); 3: vendor statements (Red Hat VEX);
+#                   4: package origin (third-party packages are not judged by the distribution), snap stubs;
+#                   5: builds of backporting vendors (deb.sury.org, PPAs) matched upstream are possibly-affected
 
 KERNEL_SUBSYSTEMS = _load_data("kernel_subsystems.json")["subsystems"]
 ORIGINS = _load_data("package_origins.json")
@@ -524,8 +525,20 @@ class Correlator:
                              "evidence": f"{comp['name']} {comp['version']}"})
         ev.notes.append(f"package from {origin}, not from the distribution: the distribution's advisories do not "
                         "apply to it; compared with upstream version ranges")
-        if ev.verdict == AFFECTED:
-            ev.confidence = "medium" if ev.confidence == "high" else ev.confidence
+        if ev.verdict in (AFFECTED, POSSIBLY) and origin in ORIGINS.get(comp["pkg_type"], {}).get(
+                "backporting_vendors", ()):
+            # the vendor patches older branches in place: the upstream version alone does not show the fix
+            ev.verdict, ev.confidence = POSSIBLY, "low"
+            ev.weak_evidence = ev.weak_evidence or "vendor-backports"
+            ev.rule = f"upstream version is in the vulnerable range; {origin} backports security fixes"
+            ev.checks.append({"check": "vendor backports", "result": f"{origin} carries security fixes into older "
+                              "branches: the version alone does not show whether this one is fixed",
+                              "evidence": origin})
+            ev.notes.append(f"check the package changelog for {vid} (e.g. zgrep {vid} "
+                            f"/usr/share/doc/{comp['name']}/changelog.Debian.gz): listed means fixed in this build")
+        if ev.verdict == AFFECTED or ev.weak_evidence == "vendor-backports":
+            if ev.verdict == AFFECTED:
+                ev.confidence = "medium" if ev.confidence == "high" else ev.confidence
             ev.remediation = {"action": "upgrade-package", "package": comp["name"],
                               "note": f"update it from {origin}'s repository; the distribution's updates do not "
                                       "replace it"}
