@@ -29,11 +29,17 @@ from ..versions import compare, in_range
 
 # Bump when matching/evaluation logic changes in a way that can change existing findings: the next cycle then
 # re-evaluates every host once (data-table changes are detected automatically, see cycle.rules_fingerprint).
-RULES_VERSION = 5  # 2: distribution triage notes (Debian tracker); 3: vendor statements (Red Hat VEX);
+RULES_VERSION = 6  # 2: distribution triage notes (Debian tracker); 3: vendor statements (Red Hat VEX);
 #                   4: package origin (third-party packages are not judged by the distribution), snap stubs;
 #                   5: builds of backporting vendors (deb.sury.org, PPAs) matched upstream are possibly-affected
+#                   6: kernel flaws in blocked protocol modules, flaws in optional modules not enabled (weak evidence)
 
 KERNEL_SUBSYSTEMS = _load_data("kernel_subsystems.json")["subsystems"]
+AUTOLOAD_MODULES = [dict(m, _re=[re.compile(p, re.I) for p in m["patterns"]])
+                    for m in _load_data("kernel_subsystems.json").get("autoload_modules", [])]
+PRODUCT_FEATURES = {name: {f: [re.compile(p, re.I) for p in pats] for f, pats in e["features"].items()}
+                    for name, e in _load_data("known_components.json").items()
+                    if isinstance(e, dict) and e.get("features")}
 ORIGINS = _load_data("package_origins.json")
 _SNAP_STUB = re.compile(r"^\d+snap\d+$")  # Ubuntu transitional debs that only install the snap: '1snap1'
 
@@ -142,6 +148,13 @@ class HostContext:
     families: list              # distro family prefixes, e.g. ['Debian']
     awaiting: list = field(default_factory=list)   # families whose advisory feed never synced
     vendor: list = field(default_factory=list)     # vendor statement ecosystems, e.g. ['RHEL:9'] for Rocky 9
+    _facts: Optional[dict] = None
+
+    @property
+    def facts(self) -> dict:
+        if self._facts is None:
+            self._facts = loads(self.host["facts"], {}) or {}
+        return self._facts
 
     @property
     def scheme(self) -> str:
@@ -389,6 +402,8 @@ class Correlator:
             self._kernel_notes(comp, ev)
             self._livepatch_note(ctx, ev)
             self._subsystem_gate(ctx, comp, vid, ev)
+            self._module_gate(ctx, vid, ev)
+        self._feature_gate(ctx, comp, vid, ev)
         if ctx.stale and ev.verdict in (AFFECTED, POSSIBLY, NOT_AFFECTED):
             last = ctx.host["last_inventory_at"] or "never"
             ev.notes.append(f"inventory is stale (last {last}); verdict reflects last known state: {ev.verdict}")
@@ -698,6 +713,55 @@ class Correlator:
                 ev.checks.append({"check": "kernel subsystem present", "result": "absent",
                                   "evidence": f"{sub['name']} >= {sub['introduced']}, running {running[0]}.{running[1]}"})
                 return
+
+    def _module_gate(self, ctx: HostContext, vid: str, ev: Evaluation) -> None:
+        """A kernel flaw in a protocol module the host cannot load (blocked or absent) is weak evidence."""
+        if ev.verdict not in (AFFECTED, POSSIBLY) or ev.weak_evidence:
+            return
+        v = self.vuln(vid)
+        if v is None or not v["summary"]:
+            return
+        named = [m for m in AUTOLOAD_MODULES if any(p.search(v["summary"]) for p in m["_re"])]
+        states = {m["module"]: ctx.facts.get(f"kmod.{m['module']}") for m in named}
+        if named and all(st in ("blocked", "absent") for st in states.values()):
+            ev.weak_evidence = "module-not-loadable"
+            desc = ", ".join(f"{k} {st}" for k, st in states.items())
+            ev.notes.append(f"the description names the {'/'.join(states)} module, which this host cannot load "
+                            f"({desc}): the flawed code is not reachable while that stays so")
+            ev.checks.append({"check": "kernel module loadable", "result": "no", "evidence": desc})
+
+    def _feature_gate(self, ctx: HostContext, comp, vid: str, ev: Evaluation) -> None:
+        """A flaw only in optional modules none of which is enabled in the configuration is weak evidence."""
+        if ev.verdict not in (AFFECTED, POSSIBLY) or ev.weak_evidence or not PRODUCT_FEATURES:
+            return
+        names = {(comp["name"] or "").lower(), (comp["source_name"] or "").lower(), (comp["upstream"] or "").lower()}
+        for product, feats in PRODUCT_FEATURES.items():
+            if product not in names and not any(n.startswith((product + "-", "lib" + product + "-mod-"))
+                                                for n in names):
+                continue
+            enabled = ctx.facts.get(f"{product}.features")
+            # conf_files: a collector that reads Debian's sites-enabled symlinks (older ones missed the server
+            # blocks and reported nothing enabled); no files read, no claim
+            try:
+                files = int(ctx.facts.get(f"{product}.conf_files") or 0)
+            except (TypeError, ValueError):
+                files = 0
+            if enabled is None or files <= 0:
+                return  # not collected: no claim
+            v = self.vuln(vid)
+            if v is None or not v["summary"]:
+                return
+            named = [f for f, pats in feats.items() if any(p.search(v["summary"]) for p in pats)]
+            on = set(str(enabled).split())
+            if named and not on & set(named):
+                where = ctx.facts.get(f"{product}.conf_dirs") or "?"
+                ev.weak_evidence = "feature-off"
+                ev.notes.append(f"the description names {product} {'/'.join(named)}, not enabled in its configuration "
+                                f"({where}; enabled: {' '.join(sorted(on)) or 'none of the optional modules'}): "
+                                "vulnerable only if it is turned on")
+                ev.checks.append({"check": f"{product} feature enabled", "result": "no",
+                                  "evidence": f"{'/'.join(named)} not in [{' '.join(sorted(on))}] ({where})"})
+            return
 
     @staticmethod
     def _livepatch_note(ctx: HostContext, ev: Evaluation) -> None:

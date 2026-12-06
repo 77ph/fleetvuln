@@ -134,7 +134,7 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
         ACTIVE_STATES)
     by_host: dict = {}
     for r in rows:
-        if r["weak"] in ("subsystem-absent", "unbounded"):
+        if r["weak"] in ("subsystem-absent", "unbounded", "module-not-loadable", "feature-off"):
             continue  # weak evidence does not build a path
         c = classify(r)
         if c is None:

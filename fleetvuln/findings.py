@@ -174,6 +174,13 @@ class Findings:
             expl["notes"] = expl["notes"] + [
                 f"flaw is in a kernel subsystem the running kernel predates: effective severity capped at '{kcap}' "
                 f"by policy (kernel_subsystem_absent_cap)"]
+        for key, weak, what in (("module_not_loadable_cap", "module-not-loadable",
+                                 "flaw is in a kernel module this host cannot load"),
+                                ("feature_off_cap", "feature-off", "flaw is in an optional module not enabled here")):
+            wcap = eff.get(key)
+            if wcap and ev.weak_evidence == weak and sev_rank(eff_sev) > sev_rank(wcap):
+                eff_sev = wcap
+                expl["notes"] = expl["notes"] + [f"{what}: effective severity capped at '{wcap}' by policy ({key})"]
         dsev = distro_rating_severity(host, vuln, ev.distro_rating)
         steps = eff.get("distro_rating_max_steps")
         if steps is not None and dsev and not (vuln is not None and vuln["kev"]) and \
@@ -605,7 +612,8 @@ class Findings:
             comp = self.db.one("SELECT * FROM components WHERE id=?", (f["cid"],))
             expl = loads(f["explanation"], {})
             notes = [n for n in expl.get("notes", []) if "distro_negligible_cap" not in n and "unbounded_match_cap" not in n
-                     and "kernel_subsystem_absent_cap" not in n and "distro_no_dsa_cap" not in n
+                     and "kernel_subsystem_absent_cap" not in n and "module_not_loadable_cap" not in n
+                     and "feature_off_cap" not in n and "distro_no_dsa_cap" not in n
                      and "vendor_low_impact_cap" not in n and "distro_rating_max_steps" not in n
                      and not n.endswith("(reachability)")]
             ev = Evaluation(f["vuln_id"], f["verdict"], f["strategy"], expl.get("confidence", "high"), expl.get("rule", ""),
