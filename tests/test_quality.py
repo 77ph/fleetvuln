@@ -504,5 +504,7 @@ class ConfigStructureTest(unittest.TestCase):
             self.assertEqual(config.validate_doc(good), [])
             config.apply(db, good, HUMAN)
             self.assertIn("sink", db.get_config("notify"))
-            here = os.path.dirname(os.path.abspath(__file__))
-            self.assertEqual(config.validate_doc(config.read_file(os.path.join(here, "..", "examples", "fleet.toml"))), [])
+            if config.tomllib is not None:  # TOML needs Python 3.11+
+                here = os.path.dirname(os.path.abspath(__file__))
+                example = config.read_file(os.path.join(here, "..", "examples", "fleet.toml"))
+                self.assertEqual(config.validate_doc(example), [])
