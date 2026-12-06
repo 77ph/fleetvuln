@@ -29,11 +29,12 @@ from ..versions import compare, in_range
 
 # Bump when matching/evaluation logic changes in a way that can change existing findings: the next cycle then
 # re-evaluates every host once (data-table changes are detected automatically, see cycle.rules_fingerprint).
-RULES_VERSION = 7  # 2: distribution triage notes (Debian tracker); 3: vendor statements (Red Hat VEX);
+RULES_VERSION = 8  # 2: distribution triage notes (Debian tracker); 3: vendor statements (Red Hat VEX);
 #                   4: package origin (third-party packages are not judged by the distribution), snap stubs;
 #                   5: builds of backporting vendors (deb.sury.org, PPAs) matched upstream are possibly-affected
 #                   6: kernel flaws in blocked protocol modules, flaws in optional modules not enabled (weak evidence)
 #                   7: a kernel module or subsystem is attributed from the fix's subsystem path, not a passing mention
+#                   8: an extension matched only by a CPE with no version bound is weak evidence; paid editions apart
 
 KERNEL_SUBSYSTEMS = _load_data("kernel_subsystems.json")["subsystems"]
 AUTOLOAD_MODULES = [dict(m, _re=[re.compile(p, re.I) for p in m["patterns"]])
@@ -694,6 +695,10 @@ class Correlator:
                 hits.append((r, m, ok))
         if hits:
             ev.verdict = AFFECTED if all(ok for _, _, ok in hits) else POSSIBLY
+            if all(m and m.get("all_versions") for _, m, _ in hits):
+                # only a row with no version constraint at all (an old CPE re-keyed to an extension): weakest match
+                ev.verdict, ev.confidence, ev.weak_evidence = POSSIBLY, "low", "unbounded"
+                ev.notes.append("range is unbounded: the advisory gives no affected version, so every version matches")
             fixes = [m.get("fixed") for _, m, _ in hits if m and m.get("fixed")]
             ev.fix_version = fixes[0] if fixes else None
             ev.remediation = {"action": "upgrade-dependency", "package": comp["name"], "to": ev.fix_version,

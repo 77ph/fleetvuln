@@ -182,30 +182,70 @@ def rekey(rows: list, summary: str, refs: list) -> list:
                 for u in refs:
                     slugs |= {m.lower() for m in re.findall(rx, u, re.I)}
         seen = set()
+
+        def named(r) -> bool:  # a CNA row naming its extension by the collection's packageName
+            m = r.get("meta") or {}
+            return bool(m.get("package_name")) and any(
+                c in str(m.get("collection_url") or "") for e, c in p["cna-collection"] if e == eco)
+        any_named = any(r["kind"] == "cna" and named(r) for r in rows)
         for r in rows:
             meta = r.get("meta") or {}
+            edition = None
             if r["kind"] == "cna":
-                url = str(meta.get("collection_url") or "")
-                if meta.get("package_name") and any(c in url for e, c in p["cna-collection"] if e == eco):
+                if named(r):
                     slug = str(meta["package_name"]).lower()
-                elif len(slugs) == 1:
+                elif len(slugs) == 1 and not any_named and not _PAID.search(str(meta.get("product") or "")):
+                    # the one slug the references name, for a CNA row that names none; never when the record names
+                    # its free extension elsewhere or this row is a paid edition (its own product line and versions)
                     slug = next(iter(slugs))
                 else:
                     continue
             elif r["kind"] == "upstream" and r["package"] not in core:
                 slug = next(iter(slugs)) if len(slugs) == 1 else r["package"].split(":", 1)[-1].replace("_", "-").lower()
+                edition = meta.get("sw_edition")
+                if edition:  # a paid edition is its own plugin directory ('duplicator-pro'), not the free slug
+                    slug = f"{slug}-{re.sub(r'[^a-z0-9]+', '-', str(edition).lower()).strip('-')}"
             else:
                 continue
             ranges, versions = r.get("ranges") or [], r.get("versions") or []
+            bound = None
+            if not versions and ranges and all(x.get("all_versions") for x in ranges):
+                bound = _description_bound(summary)  # an old CPE with no version at all: the text may give one
+                if bound:
+                    ranges = [bound]
             key = (slug, repr(ranges), repr(versions))
             if key in seen:
                 continue
             seen.add(key)
             out.append({"kind": "ecosystem", "ecosystem": eco, "package": slug, "scheme": "generic",
                         "ranges": ranges, "versions": versions, "status": "affected",
-                        "meta": {"from": r["kind"], "nvd_package": r["package"], "profile": p["app"]}})
+                        "meta": {"from": r["kind"], "nvd_package": r["package"], "profile": p["app"],
+                                 **({"edition": edition} if edition else {}),
+                                 **({"bound_from": "description"} if bound else {})}})
         break
     return out
+
+
+_PAID = re.compile(r"\b(pro|premium|business|agency|developer|elite|enterprise)\b", re.I)
+_BEFORE = re.compile(r"\bbefore (?:version )?v?(\d+(?:\.\d+)+[a-z0-9.-]*)", re.I)
+_UP_TO = re.compile(r"\bv?(\d+(?:\.\d+)+[a-z0-9.-]*),? and (?:all )?(?:earlier|prior|below|older)|"
+                    r"\b(?:through|up to,? and including,?|up to) (?:version )?v?(\d+(?:\.\d+)+[a-z0-9.-]*)", re.I)
+
+
+def _description_bound(summary: str) -> Optional[dict]:
+    """'... before 2.0.2 ...' / '2.0.1 and earlier' / 'through 2.0.1': the one upper bound an NVD record's text gives
+    when its CPE gives none. None when it gives none, or more than one (the text then covers several lines)."""
+    before = {m for m in _BEFORE.findall(summary or "")}
+    upto = {a or b for a, b in _UP_TO.findall(summary or "")}
+    if len(before) + len(upto) != 1:
+        return None
+    if before:
+        return {"introduced": "0", "fixed": before.pop()}
+    return {"introduced": "0", "last_affected": upto.pop()}
+
+
+# bumped when rekey() derives different rows from the same stored records: the backfill runs again once
+REKEY_LOGIC = "2"  # 2: paid editions apart, CNA rows of another edition skipped, bounds from the description
 
 
 def rekey_backfill(db, log=print) -> int:
@@ -213,7 +253,7 @@ def rekey_backfill(db, log=print) -> int:
     Returns rows added."""
     import hashlib
     from .db import dumps, loads
-    mark = hashlib.sha256(catalog()[1].encode()).hexdigest()[:16]
+    mark = hashlib.sha256((REKEY_LOGIC + catalog()[1]).encode()).hexdigest()[:16]
     have = db.one("SELECT value FROM meta WHERE key=?", (REKEY_BACKFILL_KEY,))
     if have and have["value"] == mark:
         return 0

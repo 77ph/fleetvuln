@@ -77,6 +77,14 @@ contribute it to the catalog.
   re-keyed by slug with the profile's rules (`apps.rekey`): a CNA `packageName` in the profile's collection, else
   the one slug the record's references name, else the CPE product with `_` read as `-`. Records stored before a
   catalog change are re-keyed once at the next NVD sync.
+- **Editions.** A CPE for a paid edition (`sw_edition` `pro`, `premium`, …) is a separate product line with its own
+  version numbers: it is keyed to its own directory name (`<slug>-pro`), never to the free slug. A CNA row that names
+  no package is not given the free slug when the record names the free plugin elsewhere or the row's product is a
+  paid edition.
+- **No version bound.** An old NVD CPE with no version at all takes its bound from the description when it gives
+  exactly one (`before 2.0.2`, `2.0.1 and earlier`, `through 2.0.1`, `up to, and including, 2.0.1`). With none, the
+  match is `possibly-affected` with weak evidence `unbounded`, and policy caps it (`unbounded_match_cap` on records
+  older than `unbounded_match_min_age_years`).
 
 There is no new source and no new outbound destination. Some extension vulnerabilities have no NVD data yet
 (NVD's backlog), and those are not matched. A slug-keyed feed would close that gap, and each such feed is an owner

@@ -136,5 +136,65 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(tuple(r), ("WordPress:Plugin", "syn-forms"))
 
 
+class EditionAndBoundTest(unittest.TestCase):
+    """Pilot false positives: a paid edition's fix put on the free slug, and an old CPE with no version bound."""
+    def build(self, tmp):
+        db = make_db(tmp)
+        config.apply(db, {"hosts": [{"id": "syn-app", "labels": {"exposure": "internet"}}]}, HUMAN)
+        inventory.ingest_text(db, text(), SYSTEM, host_id="syn-app")   # syn-forms 2.1.0, syn-gallery 3.0.0
+        n = NVDSource(db, {}, Fetcher(offline=True), tmp)
+        gallery = "cpe:2.3:a:synvendor:syn_gallery:*:*:*:*:{}:wordpress:*:*"
+        # free edition fixed in 2.5 (3.0.0 is patched); the Pro line, numbered apart, fixed in 4.5.14
+        n.import_page(nvd_cve("CVE-2099-7411", "The Syn Gallery plugin for WordPress allows XSS", 9.8, cpes=[
+            {"criteria": gallery.format("-"), "versionEndExcluding": "2.5"},
+            {"criteria": gallery.format("pro"), "versionEndExcluding": "4.5.14"}]))
+        # a CNA record: the free plugin by packageName, the Pro product without one; references name the free slug
+        p = nvd_cve("CVE-2099-7412", "Syn Gallery and Syn Gallery Pro allow CSRF", 9.8, cna=[
+            {"vendor": "synvendor", "product": "Syn Gallery", "packageName": "syn-gallery",
+             "collectionURL": "https://wordpress.org/plugins", "versions": [
+                 {"version": "0", "lessThan": "2.0", "status": "affected"}]},
+            {"vendor": "synvendor", "product": "Syn Gallery Pro", "versions": [
+                {"version": "0", "lessThan": "4.9.8", "status": "affected"}]}])
+        p["vulnerabilities"][0]["cve"]["references"] = [
+            {"url": "https://plugins.trac.wordpress.org/browser/syn-gallery/trunk/x.php"}]
+        n.import_page(p)
+        # an old record whose CPE has no version, but whose text does
+        n.import_page(nvd_cve("CVE-2099-7413", "Unspecified vulnerability in Syn Forms before 1.0.2, a WordPress "
+                              "plugin", 10.0, published="2007-05-15T00:00:00.000",
+                              cpes=[{"criteria": "cpe:2.3:a:synvendor:syn_forms:*:*:*:*:*:*:*:*"}]))
+        # an old record with no bound anywhere: weak evidence, capped by policy (unbounded_match_cap)
+        n.import_page(nvd_cve("CVE-2099-7414", "Unspecified vulnerability in the Syn Forms WordPress plugin", 10.0,
+                              published="2009-05-15T00:00:00.000",
+                              cpes=[{"criteria": "cpe:2.3:a:synvendor:syn_forms:*:*:*:*:*:*:*:*"}]))
+        runner.correlate(db, log=lambda m: None)
+        return db
+
+    def test_editions_and_bounds(self):
+        with TempDir() as tmp:
+            db = self.build(tmp)
+            f = {r["vuln_id"]: r for r in db.q("SELECT * FROM findings WHERE host_id='syn-app'")}
+            affected = {k for k, r in f.items() if r["verdict"] in ("affected", "possibly-affected")}
+            self.assertNotIn("CVE-2099-7411", affected)
+            self.assertNotIn("CVE-2099-7412", affected)
+            self.assertNotIn("CVE-2099-7413", affected)
+            # the Pro edition's range lives under its own directory name
+            pro = db.q("SELECT package FROM affected WHERE kind='ecosystem' AND advisory_id='nvd:CVE-2099-7411'")
+            self.assertEqual(sorted(r["package"] for r in pro), ["syn-gallery", "syn-gallery-pro"])
+            u = f["CVE-2099-7414"]
+            self.assertEqual(u["verdict"], "possibly-affected")
+            self.assertEqual(loads(u["explanation"])["weak_evidence"], "unbounded")
+            self.assertEqual(u["effective_severity"], "low")
+            self.assertNotEqual(u["priority"], "P1")
+
+    def test_description_bound(self):
+        b = apps._description_bound
+        self.assertEqual(b("Syn Forms before 2.0.2, a WordPress plugin"), {"introduced": "0", "fixed": "2.0.2"})
+        self.assertEqual(b("Syn Forms 2.0.1 and earlier allows XSS"), {"introduced": "0", "last_affected": "2.0.1"})
+        self.assertEqual(b("in versions up to, and including, 2.1.0"), {"introduced": "0", "last_affected": "2.1.0"})
+        self.assertEqual(b("Syn Forms through 3.4 for WordPress"), {"introduced": "0", "last_affected": "3.4"})
+        self.assertIsNone(b("Syn Forms before 2.0.2 and Syn Pro before 4.1.0"))   # two lines: no single bound
+        self.assertIsNone(b("A flaw in Syn Forms"))
+
+
 if __name__ == "__main__":
     unittest.main()
