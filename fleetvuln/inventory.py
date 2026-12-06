@@ -151,6 +151,7 @@ def parse_collector_output(text: str) -> dict:
     comps: list[dict] = []
     warnings: list[str] = []
     probes: list[dict] = []
+    listeners: list[dict] = []
     for ln, line in enumerate(lines[1:], 2):
         if not line.strip():
             continue
@@ -195,9 +196,15 @@ def parse_collector_output(text: str) -> dict:
             elif t == "L":
                 comps.append({"class": "ecosystem", "ecosystem": f[1], "name": f[2], "version": f[3],
                               "path": f[4] if len(f) > 4 else "", "detection": "language package metadata"})
+            elif t == "S":
+                if len(listeners) < MAX_LISTENERS:
+                    listeners.append({"proto": f[1][:8], "address": f[2][:64], "port": int(f[3]),
+                                      "exe": f[4][:MAX_FIELD] if len(f) > 4 and f[4] != "-" else "",
+                                      "process": f[5][:64] if len(f) > 5 and f[5] != "-" else "",
+                                      "package": f[6][:200] if len(f) > 6 and f[6] != "-" else ""})
             elif t == "W":
                 warnings.append(f[1] if len(f) > 1 else "")
-        except IndexError:
+        except (IndexError, ValueError):
             warnings.append(f"line {ln}: malformed record ({t})")
     packages = _PackageIndex(c for c in comps if c["class"] == "package")
     for p in probes:
@@ -219,6 +226,9 @@ def parse_collector_output(text: str) -> dict:
         "components": comps,
         "warnings": warnings,
         "probes": probes,
+        # collectors since 0.1.6: what listens, and on which addresses the host is reachable
+        "exposure": {"listeners": listeners, "addresses": [a for a in meta.get("addresses", "").split() if a]}
+        if meta.get("exposure") == "1" else None,
     }
 
 
@@ -268,6 +278,7 @@ def _upstream_of_package_version(c: dict) -> str:
 
 
 MAX_PROBES = 5000
+MAX_LISTENERS = 300
 MAX_PROBE_OUTPUT = 1500  # the collector itself sends at most 1500 characters
 
 
@@ -480,6 +491,7 @@ def resolve_host_id(db: Database, manifest: dict, host_id: Optional[str] = None)
 
 # what a push collector (inventory-only token) may assert about its host: observations, not decisions
 PUSH_FACTS_ALLOWED = {"container"}
+PUSH_FACT_PREFIXES_ALLOWED = ("kmod.", "nginx.")  # observations of the host's own state
 
 
 def restrict_push_manifest(manifest: dict) -> dict:
@@ -490,7 +502,8 @@ def restrict_push_manifest(manifest: dict) -> dict:
     for k in ("id", "labels", "groups", "kind"):
         h.pop(k, None)
     m["host"] = h
-    m["facts"] = {k: v for k, v in (m.get("facts") or {}).items() if k in PUSH_FACTS_ALLOWED}
+    m["facts"] = {k: v for k, v in (m.get("facts") or {}).items()
+                  if k in PUSH_FACTS_ALLOWED or k.startswith(PUSH_FACT_PREFIXES_ALLOWED)}
     m.pop("origin", None)
     m.pop("mode", None)
     return m
@@ -510,10 +523,29 @@ def _was_stale(db: Database, old) -> bool:
     return host_is_stale(old, int(load_policy(db)["defaults"].get("stale_inventory_days", 7)))
 
 
+def _clean_exposure(exp) -> Optional[dict]:
+    """Listeners and addresses as stored: bounded, typed (a JSON manifest is client input)."""
+    if not isinstance(exp, dict):
+        return None
+    out = []
+    for x in (exp.get("listeners") or [])[:MAX_LISTENERS] if isinstance(exp.get("listeners"), list) else []:
+        if not isinstance(x, dict):
+            continue
+        try:
+            port = int(x.get("port"))
+        except (TypeError, ValueError):
+            continue
+        out.append({"proto": str(x.get("proto") or "")[:8], "address": str(x.get("address") or "")[:64], "port": port,
+                    "exe": str(x.get("exe") or "")[:MAX_FIELD], "process": str(x.get("process") or "")[:64],
+                    "package": str(x.get("package") or "")[:200]})
+    addrs = exp.get("addresses") if isinstance(exp.get("addresses"), list) else []
+    return {"listeners": out, "addresses": [str(a)[:64] for a in addrs[:64]]}
+
+
 def _facts_core(facts_json: Optional[str]) -> dict:
     """Facts that can change a verdict (collector diagnostics excluded)."""
     f = loads(facts_json, {}) or {}
-    return {k: v for k, v in f.items() if k not in ("collector_warnings", "collector")}
+    return {k: v for k, v in f.items() if k not in ("collector_warnings", "collector", "exposure")}
 
 
 def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = None,
@@ -556,6 +588,12 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
                 warnings.append("machine-id shared with " + ", ".join(r["id"] for r in dup) +
                                 ": cloned image? identities are kept separate by host id")
         facts = loads(old["facts"], {}) if old else {}
+        exp = _clean_exposure(manifest.get("exposure"))
+        if exp is not None:  # a collector that reports exposure reports all of it: drop what it no longer sees
+            facts = {k: v for k, v in facts.items() if not k.startswith(("kmod.", "nginx."))}
+            facts["exposure"] = dict(exp, at=now())
+        elif manifest.get("collector"):
+            facts.pop("exposure", None)  # collected without it (FV_EXPOSURE=0, an older collector)
         facts.update(manifest.get("facts", {}) or {})
         facts["collector_warnings"] = warnings
         if manifest.get("collector"):
