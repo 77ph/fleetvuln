@@ -100,3 +100,74 @@ class AttackPathTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AttackPathEscalationTest(unittest.TestCase):
+    """A P1 path is escalated once per host, notified once, cleared when it is gone, reopened when it is back."""
+
+    def test_lifecycle(self):
+        import os
+        from datetime import datetime, timezone
+        from fleetvuln.cycle import run_cycle
+        from fleetvuln.findings import Findings
+        with TempDir() as tmp:
+            db = AttackPathTest().build(tmp)
+            out = os.path.join(tmp, "notified.log")
+            config.apply(db, {"feeds": {"offline": True, "osv": {"enabled": False}, "nvd": {"enabled": False},
+                                        "kev": {"enabled": False}},
+                              "notify": {"sink": {"type": "command", "events": ["escalation"],
+                                                  "argv": ["sh", "-c", f"cat >> {out}; echo >> {out}"]}}}, HUMAN)
+
+            def path_esc():
+                return db.q("SELECT * FROM escalations WHERE rule='attack-path' ORDER BY id")
+
+            def sent():
+                with open(out) as f:
+                    return [ln for ln in f.read().splitlines() if "attack path" in ln]
+            r = run_cycle(db, tmp, feeds=False, log=lambda *a: None)
+            self.assertEqual(r["stats"]["attack_paths"]["raised"], 1)  # syn-web only: syn-int's path is P2
+            e = path_esc()
+            self.assertEqual([(x["subject"], x["state"]) for x in e], [("attack path (remote-to-root) on syn-web", "open")])
+            self.assertIn("remote code execution to root", e[0]["reason"])
+            self.assertIn("h before this escalation", e[0]["reason"])
+            self.assertEqual(len(sent()), 1)
+
+            run_cycle(db, tmp, feeds=False, log=lambda *a: None)  # nothing changed: no update, no resend
+            self.assertEqual(len(sent()), 1)
+            self.assertEqual(path_esc()[0]["seq"], e[0]["seq"])
+
+            # the policy's own answering does not touch it
+            self.assertEqual(Findings(db).answer_escalations(), 0)
+
+            # the entry is fixed (here: closed by a human): the path is gone, the escalation cleared
+            with db.tx() as c:
+                c.execute("UPDATE findings SET state='closed' WHERE host_id='syn-web' AND vuln_id='CVE-2099-8001'")
+            r = run_cycle(db, tmp, feeds=False, log=lambda *a: None)
+            self.assertEqual(r["stats"]["attack_paths"]["cleared"], 1)
+            self.assertEqual(path_esc()[0]["state"], "cleared")
+            self.assertIn("no attack path", path_esc()[0]["clear_reason"])
+
+            # it comes back (a regression reopens the finding): reopened and notified again
+            with db.tx() as c:
+                c.execute("UPDATE findings SET state='new' WHERE host_id='syn-web' AND vuln_id='CVE-2099-8001'")
+            r = run_cycle(db, tmp, feeds=False, log=lambda *a: None)
+            self.assertEqual(r["stats"]["attack_paths"]["reopened"], 1)
+            self.assertEqual((path_esc()[0]["state"], path_esc()[0]["reopens"]), ("open", 1))
+            self.assertEqual(len(sent()), 2)
+
+            # policy: escalate P2 paths too -> the internal host gets one; null turns it off
+            pol = config.export(db)["policy"] or {}
+            pol.setdefault("defaults", {})["escalate_attack_paths"] = "P2"
+            config.apply(db, {"policy": pol}, HUMAN)
+            from fleetvuln import attack_paths as ap
+            ap.sync_escalations(db, now=datetime(2099, 1, 15, tzinfo=timezone.utc))
+            self.assertEqual(sorted(x["subject"] for x in path_esc() if x["state"] == "open"),
+                             ["attack path (remote-to-root) on syn-int", "attack path (remote-to-root) on syn-web"])
+            pol["defaults"]["escalate_attack_paths"] = None
+            config.apply(db, {"policy": pol}, HUMAN)
+            self.assertEqual(ap.sync_escalations(db)["cleared"], 2)
+
+    def test_policy_validation(self):
+        from fleetvuln.policy import validate_policy
+        self.assertTrue(validate_policy({"defaults": {"escalate_attack_paths": "P5"}}))
+        self.assertFalse(validate_policy({"defaults": {"escalate_attack_paths": None}}))

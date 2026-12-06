@@ -166,6 +166,8 @@ def run_cycle(db: Database, workdir: str, feeds: bool = True, collect: bool = Fa
                     c.execute("INSERT INTO meta(key, value) VALUES('rules_fingerprint', ?)"
                               " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (rules,))
             stats["reprioritized"] = reprioritize_if_inputs_changed(db, log)
+            from . import attack_paths
+            stats["attack_paths"] = attack_paths.sync_escalations(db, log)
             errors += [f"host {e['host']}: {e['error']}" for e in stats["correlation"].get("errors", [])]
         except Exception as e:
             status = "failed"

@@ -343,7 +343,9 @@ class Findings:
 
     def answer_escalations(self, actor: Actor = SYSTEM, host_ids: Optional[set] = None) -> int:
         """Clear policy escalations none of whose findings waits for a decision; carry the decision over."""
-        open_esc = [e for e in self.db.q("SELECT * FROM escalations WHERE state='open' AND rule IS NOT NULL")
+        # attack-path escalations are kept by attack_paths.sync_escalations, which knows whether the path is gone
+        open_esc = [e for e in self.db.q("SELECT * FROM escalations WHERE state='open' AND rule IS NOT NULL"
+                                         " AND rule<>'attack-path'")
                     if host_ids is None or (loads(e["scope"], {}) or {}).get("host") in host_ids
                     or (not e["scope"] and e["finding_id"] is not None)]
         if not open_esc:

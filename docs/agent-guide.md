@@ -148,6 +148,14 @@ possibly-affected, the CVE left KEV, the host lost its `exposure: internet` labe
 Those findings stay open for normal triage. It reopens when a finding of the unit needs a decision again
 under the rule.
 
+Attack paths (see the briefing) are escalated per host: one escalation `attack-path:<host>` for a path at the
+policy's `escalate_attack_paths` priority (default `P1`; `P2`, `P3` or `null` to turn it off). Its reason is the
+path's story, its fix units, and how many hours after the entry CVE's publication it was raised. It is cleared by
+the cycle when the path is gone (the entry fixed or mitigated, every escalation fixed, or the exposure changed) and
+reopened, and notified again, if it comes back. Do not clear it by hand to silence it: break the path, or mitigate
+the entry with a recorded mitigation. Cycle stats carry `attack_paths.max_hours_since_entry_published` for the paths
+raised in that cycle: the detection lag, to be kept in hours.
+
 Raise your own when a decision is the human's: `POST /api/v1/escalations {subject, reason,
 finding_id}`. Clear them with a reason once handled; these are never answered automatically.
 
