@@ -18,7 +18,7 @@
     {"module": "tipc", "patterns": ["\\btipc\\b"]},
     {"module": "rds", "patterns": ["\\bnet/rds\\b", "\\brds:", "\\bRDS (?:socket|protocol|transport)"]}
   ],
-  "network_modules_comment": "Network-facing kernel code that is a module loaded only when the host is configured to use it (a ceph mount, an RDMA fabric, an NVMe-oF target, a VXLAN interface, an NFS or SMB server). The collector reports each one's state (fact.kmod.<module>, same states as autoload_modules). For reachability (exposure.reach_state): a kernel CVE whose description names one of these is reachable from the internet only if the module is loaded or built in; loadable means conditional (a packet from outside cannot load it), blocked or absent means unreachable. With no fact the CVSS vector stands. Patterns are case-insensitive.",
+  "network_modules_comment": "Network-facing kernel code that is a module loaded only when the host is configured to use it (a ceph mount, an RDMA fabric, an NVMe-oF target, a VXLAN interface, an NFS or SMB server, an SMB client mount). The collector reports each one's state (fact.kmod.<module>, same states as autoload_modules). For reachability (exposure.reach_state): a kernel CVE whose description names one of these is reachable from the internet only if the module is loaded or built in; loadable means conditional (a packet from outside cannot load it), blocked or absent means unreachable. With no fact the CVSS vector stands. Patterns are case-insensitive.",
   "network_modules": [
     {"module": "libceph", "patterns": ["\\blibceph\\b"]},
     {"module": "ceph", "patterns": ["resolved:\\s*ceph:", "\\bfs/ceph\\b"]},
@@ -30,7 +30,11 @@
     {"module": "nvmet_rdma", "patterns": ["\\bnvmet-rdma\\b", "\\bnvmet_rdma"]},
     {"module": "nvme_tcp", "patterns": ["\\bnvme-tcp\\b", "\\bnvme_tcp"]},
     {"module": "nvme_rdma", "patterns": ["\\bnvme-rdma\\b", "\\bnvme_rdma"]},
-    {"module": "ib_core", "patterns": ["\\bRDMA/", "\\bIB/", "\\bib_core\\b"]},
+    {"module": "ib_core", "patterns": ["\\bRDMA/(?!(rxe|siw|isert|srpt)\\b)", "\\bIB/(?!(rxe|siw|isert|srpt)\\b)", "\\bib_core\\b"]},
+    {"module": "ib_isert", "patterns": ["\\b(IB|RDMA)/isert\\b", "\\bib_isert\\b"]},
+    {"module": "ib_srpt", "patterns": ["\\b(IB|RDMA)/srpt\\b", "\\bib_srpt\\b"]},
+    {"module": "rdma_rxe", "patterns": ["\\b(IB|RDMA)/rxe\\b", "\\brdma_rxe\\b"]},
+    {"module": "siw", "patterns": ["\\b(IB|RDMA)/siw\\b"]},
     {"module": "usbip_core", "patterns": ["\\busbip\\b"]},
     {"module": "ocfs2", "patterns": ["\\bocfs2\\b"]},
     {"module": "dlm", "patterns": ["resolved:\\s*dlm:", "\\bfs/dlm\\b"]},
@@ -40,7 +44,8 @@
     {"module": "l2tp_core", "patterns": ["\\bl2tp\\b"]},
     {"module": "openvswitch", "patterns": ["\\bopenvswitch\\b"]},
     {"module": "nfsd", "patterns": ["\\bnfsd\\b"]},
-    {"module": "ksmbd", "patterns": ["\\bksmbd\\b"]},
+    {"module": "ksmbd", "patterns": ["\\bksmbd\\b", "\\bsmb: server:", "\\bfs/smb/server\\b"]},
+    {"module": "cifs", "patterns": ["\\bcifs\\b", "\\bsmb: client:", "^smb3:", "\\bfs/smb/client\\b"]},
     {"module": "wireguard", "patterns": ["\\bwireguard\\b"]}
   ]
 }
