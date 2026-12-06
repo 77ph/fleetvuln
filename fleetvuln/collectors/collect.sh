@@ -800,18 +800,101 @@ cri_info() {
         }
         print name, $4, $5, $6, mode, ports, (mode == "host" || $9 == "" ? "" : "kubernetes|" $9 " "), $8 }'
 }
+# rootless Podman of other users, read from /proc without running anything as them: each container has a conmon
+# (its id, name, bundle and pidfile are in its arguments); its OCI config names its network namespace; pasta's -t
+# arguments, or the host sockets of a rootlessport holding that namespace open, are its published ports; aardvark's
+# files name its networks
+rl_arg() { printf '%s\n' "$1" | awk -v k="$2" 'p { print; exit } $0 == k { p = 1 }'; }
+rl_ids() {   # conmon processes of users other than root
+    for d in /proc/[0-9]*; do
+        [ "$(awk '/^Uid:/ { print $2; exit }' "$d/status" 2>/dev/null)" = 0 ] && continue
+        case "$(tr '\0' ' ' 2>/dev/null < "$d/cmdline")" in */conmon\ *--api-version*) printf '%s\n' "${d#/proc/}" ;; esac
+    done | head -n 200
+}
+rl_fwd() {   # N <netns> <addr|port|cport/proto ...>: what each forwarder publishes, by the namespace it serves
+    # listening sockets (tcp LISTEN, udp unconnected): inode, address, port, decoded from hex
+    SOCK=$(cat /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 2>/dev/null | awk '
+        function hx(h,   i, v) { v = 0; h = tolower(h); for (i = 1; i <= length(h); i++) v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1; return v }
+        function b(h, k) { return substr(h, k, 2) }
+        $4 == "0A" || $4 == "07" { split($2, a, ":"); h = a[1]
+            if (length(h) == 8) ad = hx(b(h,7)) "." hx(b(h,5)) "." hx(b(h,3)) "." hx(b(h,1))
+            else { ad = ""; for (w = 0; w < 4; w++) { x = substr(h, w * 8 + 1, 8)
+                       ad = ad (w ? ":" : "") b(x,7) b(x,5) ":" b(x,3) b(x,1) } }
+            print $10, ad, hx(a[2]) }')
+    for d in /proc/[0-9]*; do
+        c=$(tr '\0' '\n' 2>/dev/null < "$d/cmdline") || continue
+        case "$(printf '%s' "$c" | head -n 1)" in
+            */pasta | pasta | */pasta.avx2 | pasta.avx2)
+                ns=$(rl_arg "$c" --netns); [ -n "$ns" ] || continue
+                printf 'N\t%s\t%s\n' "$ns" "$(printf '%s\n' "$c" | awk '
+                    p { n = split($0, it, ","); for (i = 1; i <= n; i++) { s = it[i]; a = ""
+                            if (s == "none" || s == "auto" || s == "all") continue
+                            if (index(s, "/")) { a = substr(s, 1, index(s, "/") - 1); s = substr(s, index(s, "/") + 1) }
+                            sub(/%[^\/]*/, "", a); h = s; c = s
+                            if (index(s, ":")) { h = substr(s, 1, index(s, ":") - 1); c = substr(s, index(s, ":") + 1) }
+                            sub(/-.*/, "", h); sub(/-.*/, "", c)
+                            if (h ~ /^[0-9]+$/) printf "%s|%s|%s/%s ", a, h, c, pr } p = 0; next }
+                    $0 == "-t" || $0 == "--tcp-ports" { p = 1; pr = "tcp" } $0 == "-u" || $0 == "--udp-ports" { p = 1; pr = "udp" }')" ;;
+            rootlessport)
+                ns=""; ino=""
+                for f in "$d"/fd/*; do
+                    l=$(readlink "$f" 2>/dev/null) || continue
+                    case "$l" in */netns/*) ns=$l ;; socket:\[*) l=${l#socket:[}; ino="$ino ${l%]} " ;; esac
+                done
+                [ -n "$ns" ] || continue
+                printf 'N\t%s\t%s\n' "$ns" "$(printf '%s\n' "$SOCK" | awk -v ino="$ino" '
+                    index(ino, " " $1 " ") { printf "%s|%s|?/tcp ", $2, $3 }')" ;;
+        esac
+    done
+}
+rl_info() {   # the eight fields docker inspect gives, for the container of conmon $1
+    c=$(tr '\0' '\n' 2>/dev/null < "/proc/$1/cmdline")
+    cid=$(rl_arg "$c" -c); nm=$(rl_arg "$c" -n); bd=$(rl_arg "$c" -b); pf=$(rl_arg "$c" -p)
+    case "$cid" in ''|*[!0-9a-f]*) return 1 ;; esac
+    cpid=$(head -c 20 "$pf" 2>/dev/null | tr -cd '0-9')
+    u=$(awk '/^Uid:/ { print $2; exit }' "/proc/$1/status")
+    un=$(awk -F: -v u="$u" '$3 == u { print $1; exit }' /etc/passwd); un=${un:-uid$u}
+    cfg="$bd/config.json"
+    ns=$(grep -o '"type": *"network", *"path": *"[^"]*"' "$cfg" 2>/dev/null | head -n 1 | sed 's/.*"path": *"//; s/"$//')
+    wd=$(grep -o '"cwd": *"[^"]*"' "$cfg" 2>/dev/null | head -n 1 | sed 's/.*: *"//; s/"$//')
+    cj="${bd%/overlay-containers/*}/overlay-containers/containers.json"
+    img=$(awk -v id="$cid" '{ i = index($0, "\"id\":\"" id "\""); if (!i) next; s = substr($0, i)
+            j = index(substr(s, 2), "\"id\":\""); if (j) s = substr(s, 1, j)
+            n = ""; m = ""
+            if (match(s, /image-name\\":\\"[^\\]*/)) n = substr(s, RSTART + 15, RLENGTH - 15)
+            if (match(s, /"image":"[0-9a-f]*"/)) m = substr(s, RSTART + 9, RLENGTH - 10)
+            printf "%s\t%s", n, m; exit }' "$cj" 2>/dev/null)
+    case "$img" in *"$TAB"*) ;; *) img="$TAB" ;; esac
+    nets=""
+    for f in "${pf%/containers/overlay-containers/*}"/containers/networks/aardvark-dns/*; do
+        [ -f "$f" ] || continue
+        case "${f##*/}" in aardvark.pid | *.lock) continue ;; esac
+        ip=$(awk -v id="$cid" '$1 == id { print $2; exit }' "$f")
+        [ -n "$ip" ] && nets="$nets${f##*/}|$ip "
+    done
+    if [ -z "$ns" ]; then mode=host; elif [ -n "$nets" ]; then mode=${nets%%|*}; else mode=rootless; fi
+    ports=""
+    [ -n "$ns" ] && ports=$(printf '%s\n' "$RLFWD" | awk -F'\t' -v ns="$ns" '$2 == ns { printf "%s", $3 }')
+    printf '%s.%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$un" "$nm" "${img%%"$TAB"*}" "${img#*"$TAB"}" "$cpid" "$mode" "$ports" "$nets" "$wd"
+}
 if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
     CSEEN=" "
-    for rt in docker podman crictl; do
-        have "$rt" || continue
-        ids=$("$rt" ps -q --no-trunc 2>/dev/null) || { warn "$rt ps failed (not root?): its containers are not inventoried"; continue; }
+    for rt in docker podman crictl rootless; do
+        if [ "$rt" = rootless ]; then
+            ids=$(rl_ids)
+            [ -n "$ids" ] || continue
+            RLFWD=$(rl_fwd)
+        else
+            have "$rt" || continue
+            ids=$("$rt" ps -q --no-trunc 2>/dev/null) || { warn "$rt ps failed (not root?): its containers are not inventoried"; continue; }
+        fi
         cn=0
         for id in $ids; do
             case "$CSEEN" in *" $id "*) continue ;; esac   # podman-docker: one container, two CLIs
             CSEEN="$CSEEN$id "
             cn=$((cn + 1))
             [ "$cn" -gt 100 ] && { warn "more than 100 running $rt containers: the rest are not inventoried"; break; }
-            if [ "$rt" = crictl ]; then info=$(cri_info "$id"); else
+            if [ "$rt" = crictl ]; then info=$(cri_info "$id"); elif [ "$rt" = rootless ]; then info=$(rl_info "$id"); else
             info=$("$rt" inspect --format "{{.Name}}$TAB{{.Config.Image}}$TAB{{.Image}}$TAB{{.State.Pid}}$TAB{{.HostConfig.NetworkMode}}$TAB{{range \$p, \$b := .NetworkSettings.Ports}}{{range \$b}}{{.HostIp}}|{{.HostPort}}|{{\$p}} {{end}}{{end}}$TAB{{range \$n, \$v := .NetworkSettings.Networks}}{{\$n}}|{{\$v.IPAddress}} {{end}}$TAB{{.Config.WorkingDir}}" "$id" 2>/dev/null | head -n 1 | tr -d '\r'); fi
             [ -n "$info" ] || { warn "$rt inspect failed for container $(printf '%.12s' "$id")"; continue; }
             cname=$(printf '%s' "$info" | cut -f1 | sed 's,^/,,')
@@ -821,7 +904,7 @@ if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
             # how a proxy container routes to it (Traefik, caddy-docker-proxy, nginx-proxy): tokens only, never a
             # label's or a variable's value
             hints=""
-            [ "$rt" = crictl ] || hints=$("$rt" inspect --format '{{range $k, $v := .Config.Labels}}L {{$k}}={{$v}}{{"\n"}}{{end}}{{range .Config.Env}}E {{.}}{{"\n"}}{{end}}{{range .Config.Cmd}}A {{.}}{{"\n"}}{{end}}{{range .Args}}A {{.}}{{"\n"}}{{end}}' "$id" 2>/dev/null |
+            [ "$rt" = crictl ] || [ "$rt" = rootless ] || hints=$("$rt" inspect --format '{{range $k, $v := .Config.Labels}}L {{$k}}={{$v}}{{"\n"}}{{end}}{{range .Config.Env}}E {{.}}{{"\n"}}{{end}}{{range .Config.Cmd}}A {{.}}{{"\n"}}{{end}}{{range .Args}}A {{.}}{{"\n"}}{{end}}' "$id" 2>/dev/null |
                 awk '{ l = tolower($0) }
                      l ~ /^l traefik\.enable=/ { v = substr(l, 18); print "traefik.enable=" (v == "true" || v == "false" ? v : "other") }
                      l ~ /^l traefik\.(http|tcp|udp)\.routers\.[^.=]+\.rule=/ { print "traefik.router" }

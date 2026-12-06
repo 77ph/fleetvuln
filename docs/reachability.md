@@ -92,7 +92,11 @@ Each running Docker, Podman or Kubernetes container (containerd or CRI-O, read t
 packages are its own, its kernel is the host's. The collector reads them from the container's root filesystem
 through `/proc/<pid>/root`; nothing runs inside the container. Containers are found by the host's collector, so
 they need no collection method of their own.
-A Kubernetes container is named `<namespace>.<pod>.<container>`; its pod's `hostPort` mappings are its published
+Rootless Podman containers of other users are read from `/proc`, without running anything as those users: each
+container's `conmon` gives its id, name and pid; its OCI configuration its network namespace; pasta's `-t`
+arguments, or the host sockets of the `rootlessport` holding that namespace open, its published ports (a
+rootlessport's container port is not known: `?`); aardvark-dns's files its networks. Such a container is
+`<user>.<name>`. A Kubernetes container is named `<namespace>.<pod>.<container>`; its pod's `hostPort` mappings are its published
 ports, and a `hostNetwork` pod has the host's network.
 
 The container is exposed as far as its host is. How input gets into it (`container.route`) is decided from the
@@ -156,7 +160,7 @@ matched by their usual ports and the result is `unverified`.
 - **The web application layer.** Applications and their extensions are found by profiles
   (`docs/app-profiles.md`). Next: tie each site root to the nginx `server` block that serves it.
 - **Proxy routes** of other proxy containers (plain Caddy, nginx, HAProxy with their own files) and of Caddy,
-  lighttpd, Varnish, Envoy or Traefik on the host (each still keeps the route open). Also: rootless Podman of other users; a Kubernetes cluster's Services and
+  lighttpd, Varnish, Envoy or Traefik on the host (each still keeps the route open). Also: a Kubernetes cluster's Services and
   Ingresses (read from its API), which would close `cluster` routes.
 - **Loaded PHP extensions** per fpm pool, so an extension that is installed but not loaded is not counted as
   reached.
