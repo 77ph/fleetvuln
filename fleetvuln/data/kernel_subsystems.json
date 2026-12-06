@@ -17,5 +17,30 @@
     {"module": "dccp", "patterns": ["\\bdccp\\b"]},
     {"module": "tipc", "patterns": ["\\btipc\\b"]},
     {"module": "rds", "patterns": ["\\bnet/rds\\b", "\\brds:", "\\bRDS (?:socket|protocol|transport)"]}
+  ],
+  "network_modules_comment": "Network-facing kernel code that is a module loaded only when the host is configured to use it (a ceph mount, an RDMA fabric, an NVMe-oF target, a VXLAN interface, an NFS or SMB server). The collector reports each one's state (fact.kmod.<module>, same states as autoload_modules). For reachability (exposure.reach_state): a kernel CVE whose description names one of these is reachable from the internet only if the module is loaded or built in; loadable means conditional (a packet from outside cannot load it), blocked or absent means unreachable. With no fact the CVSS vector stands. Patterns are case-insensitive.",
+  "network_modules": [
+    {"module": "libceph", "patterns": ["\\blibceph\\b"]},
+    {"module": "ceph", "patterns": ["resolved:\\s*ceph:", "\\bfs/ceph\\b"]},
+    {"module": "rbd", "patterns": ["\\brbd\\b"]},
+    {"module": "x25", "patterns": ["\\bx25\\b"]},
+    {"module": "batman_adv", "patterns": ["\\bbatman-adv\\b", "\\bbatadv_"]},
+    {"module": "drbd", "patterns": ["\\bdrbd\\b"]},
+    {"module": "nvmet_tcp", "patterns": ["\\bnvmet-tcp\\b", "\\bnvmet_tcp"]},
+    {"module": "nvmet_rdma", "patterns": ["\\bnvmet-rdma\\b", "\\bnvmet_rdma"]},
+    {"module": "nvme_tcp", "patterns": ["\\bnvme-tcp\\b", "\\bnvme_tcp"]},
+    {"module": "nvme_rdma", "patterns": ["\\bnvme-rdma\\b", "\\bnvme_rdma"]},
+    {"module": "ib_core", "patterns": ["\\bRDMA/", "\\bIB/", "\\bib_core\\b"]},
+    {"module": "usbip_core", "patterns": ["\\busbip\\b"]},
+    {"module": "ocfs2", "patterns": ["\\bocfs2\\b"]},
+    {"module": "dlm", "patterns": ["resolved:\\s*dlm:", "\\bfs/dlm\\b"]},
+    {"module": "vxlan", "patterns": ["\\bvxlan\\b"]},
+    {"module": "ip_vs", "patterns": ["\\bipvs\\b", "\\bip_vs\\b"]},
+    {"module": "geneve", "patterns": ["\\bgeneve\\b"]},
+    {"module": "l2tp_core", "patterns": ["\\bl2tp\\b"]},
+    {"module": "openvswitch", "patterns": ["\\bopenvswitch\\b"]},
+    {"module": "nfsd", "patterns": ["\\bnfsd\\b"]},
+    {"module": "ksmbd", "patterns": ["\\bksmbd\\b"]},
+    {"module": "wireguard", "patterns": ["\\bwireguard\\b"]}
   ]
 }

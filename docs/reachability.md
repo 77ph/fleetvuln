@@ -50,6 +50,14 @@ subsystem (`… has been resolved: drm/amd/display: …`). The lists in `data/at
 - `kernel_local_subsystems` (DRM, file systems, memory management, the scheduler, BPF, io_uring, KVM, USB, SCSI, …):
   `conditional`, because it needs a foothold.
 
+Network code that is a module loaded only when the host uses it also needs that module. Examples: SCTP, RDS,
+the ceph client, RDMA, X.25, DRBD, NVMe over fabrics, usbip, OCFS2, VXLAN, IPVS, the NFS and SMB servers
+(`network_modules` in `data/kernel_subsystems.json`). When the description names such a module:
+- **loaded or built in:** the rules above apply;
+- **loadable but not loaded:** `conditional`. A packet from the internet cannot load it; a process on the host can;
+- **blocked or absent:** `unreachable`;
+- **not reported** (an older collector): the vector stands.
+
 The remote list is checked first, so the SMB server under `fs/` stays remote. A prefix in no list, or a
 description in another format, keeps the vector: `reachable`. A `conditional` kernel flaw is still an escalation
 in attack paths, because after a foothold it is exactly what an attacker uses.
@@ -78,7 +86,7 @@ in attack paths, because after a foothold it is exactly what an attacker uses.
 | `exposure.listeners` (address, port, executable, process, package) | entry: who listens where |
 | `nginx.upstreams`, `nginx.fastcgi`, `php.fpm_pools` | hand-off: which PHP branch nginx reaches |
 | `nginx.features`, `nginx.conf_files` | optional nginx modules switched on |
-| `kmod.*` | kernel modules that cannot be loaded |
+| `kmod.*` | network kernel modules: loaded, built in, loadable, blocked or absent |
 
 Run the collector as root (or through sudo) so listeners are attributed to processes. Without root, services are
 matched by their usual ports and the result is `unverified`.

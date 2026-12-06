@@ -161,8 +161,7 @@ def reachable(host, comp, vuln) -> tuple:
 
 def reach_state(host, comp, vuln) -> tuple:
     """(state, why) for one finding: see STATES. A missing fact never makes anything unreachable."""
-    from .inventory import _load
-    data = _load("attack_paths.json")
+    data = _data()
     exp, src = effective_exposure(host)
     if exp != "internet" or comp is None:
         return "not-exposed", ""
@@ -175,7 +174,17 @@ def reach_state(host, comp, vuln) -> tuple:
     if comp["class"] == "kernel":
         if av == "N":
             summary = (vuln["summary"] if vuln is not None and "summary" in vuln.keys() else None) or ""
-            sub, kind = kernel_subsystem(summary, data)
+            mods = kernel_modules_named(summary)
+            if mods:
+                f = loads(host["facts"], {}) or {}
+                states = {m: f.get(f"kmod.{m}") for m in mods}
+                if all(states.values()) and not any(st in ("loaded", "builtin") for st in states.values()):
+                    desc = ", ".join(f"{m} {st}" for m, st in states.items())
+                    if all(st in ("blocked", "absent") for st in states.values()):
+                        return "unreachable", f"a kernel flaw in a module this host cannot load ({desc})"
+                    return "conditional", (f"a kernel flaw in a module that is not loaded ({desc}): a packet from "
+                                           "the internet cannot load it, only a process on the host can")
+            sub, kind = kernel_subsystem(summary)
             if kind == "local":
                 return "conditional", (f"a kernel flaw in {sub}, which takes no input from the network: reaching it "
                                        "needs a foothold on the host, whatever the CVSS vector says")
@@ -253,7 +262,28 @@ def _service_ports(names: set, table: dict) -> Optional[set]:
 _KERNEL_PREFIX = re.compile(r"has been resolved:\s*([^\s:][^:\n]{0,60}?):\s*(?:([^\s:][^:\n]{0,40}?):)?")
 
 
-def kernel_subsystem(summary: str, data: dict) -> tuple:
+@lru_cache(maxsize=1)
+def _data() -> dict:
+    """data/attack_paths.json, read once per process (it was read for every finding)."""
+    from .inventory import _load
+    return _load("attack_paths.json")
+
+
+@lru_cache(maxsize=1)
+def _kernel_tables() -> tuple:
+    """(compiled subsystem lists by kind, network modules with their compiled patterns)."""
+    from .inventory import _load
+    d = _data()
+    kinds = tuple((k, [re.compile(p, re.I) for p in d.get(f"kernel_{k}_subsystems") or []])
+                  for k in ("remote", "adjacent", "local"))
+    ks = _load("kernel_subsystems.json")
+    mods = [(m["module"], [re.compile(p, re.I) for p in m["patterns"]])
+            for m in (ks.get("autoload_modules") or []) + (ks.get("network_modules") or [])]
+    return kinds, mods
+
+
+@lru_cache(maxsize=16384)
+def kernel_subsystem(summary: str) -> tuple:
     """(subsystem, 'remote' | 'local' | 'adjacent' | None) from a kernel CNA description ('In the Linux kernel, the
     following vulnerability has been resolved: drm/amd/display: ...'). None when it does not parse or the
     subsystem is in neither list: then the CVSS vector stands. Lists: data/attack_paths.json."""
@@ -262,11 +292,16 @@ def kernel_subsystem(summary: str, data: dict) -> tuple:
         return "", None
     first = m.group(1).strip()
     sub = first + (": " + m.group(2).strip() if m.group(2) else "")
-    for kind in ("remote", "adjacent", "local"):
-        for pat in data.get(f"kernel_{kind}_subsystems") or []:
-            if re.fullmatch(pat, sub, re.I) or re.fullmatch(pat, first, re.I):
-                return sub, kind
+    for kind, pats in _kernel_tables()[0]:
+        if any(p.fullmatch(sub) or p.fullmatch(first) for p in pats):
+            return sub, kind
     return sub, None
+
+
+@lru_cache(maxsize=16384)
+def kernel_modules_named(summary: str) -> tuple:
+    """Network protocol modules a kernel description names (data/kernel_subsystems.json)."""
+    return tuple(name for name, pats in _kernel_tables()[1] if any(p.search(summary or "") for p in pats))
 
 
 _PHP_BRANCH = re.compile(r"^php(\d)\.?(\d)(?:[-.]|$)")
