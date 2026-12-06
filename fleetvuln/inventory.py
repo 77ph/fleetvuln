@@ -507,7 +507,7 @@ def resolve_host_id(db: Database, manifest: dict, host_id: Optional[str] = None)
 
 # what a push collector (inventory-only token) may assert about its host: observations, not decisions
 PUSH_FACTS_ALLOWED = {"container"}
-PUSH_FACT_PREFIXES_ALLOWED = ("kmod.", "nginx.")  # observations of the host's own state
+PUSH_FACT_PREFIXES_ALLOWED = ("kmod.", "nginx.", "php.")  # observations of the host's own state
 
 
 def restrict_push_manifest(manifest: dict) -> dict:
