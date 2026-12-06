@@ -298,10 +298,24 @@ def kernel_subsystem(summary: str) -> tuple:
     return sub, None
 
 
+def kernel_fix_prefix(summary: str) -> str:
+    """The subsystem path a kernel CNA description gives its fix ('net: rds:', 'ipv6:'), or '' when the description
+    has another format. A module is attributed from this path only: the rest of the text may name any module in
+    passing (a caller, a related driver) and must not move a flaw into it."""
+    m = _KERNEL_PREFIX.search(summary or "")
+    if not m:
+        return ""
+    return m.group(1).strip() + ":" + (" " + m.group(2).strip() + ":" if m.group(2) else "")
+
+
 @lru_cache(maxsize=16384)
 def kernel_modules_named(summary: str) -> tuple:
-    """Network protocol modules a kernel description names (data/kernel_subsystems.json)."""
-    return tuple(name for name, pats in _kernel_tables()[1] if any(p.search(summary or "") for p in pats))
+    """Network modules the fix's subsystem path names (data/kernel_subsystems.json); () when the description has
+    no such path, so nothing is gated on a passing mention."""
+    prefix = kernel_fix_prefix(summary)
+    if not prefix:
+        return ()
+    return tuple(name for name, pats in _kernel_tables()[1] if any(p.search(prefix) for p in pats))
 
 
 _PHP_BRANCH = re.compile(r"^php(\d)\.?(\d)(?:[-.]|$)")

@@ -78,6 +78,19 @@ class ReachStatesTest(unittest.TestCase):
         self.assertEqual(reach_state(host({"kmod.sctp": "blocked"}), k, sctp)[0], "unreachable")
         self.assertEqual(reach_state(host({"kmod.libceph": "loadable"}), k, ceph)[0], "conditional")
         self.assertEqual(reach_state(host({"kmod.libceph": "loaded"}), k, ceph)[0], "reachable")
+        # a module named only in passing (a caller, a related driver) is not where the flaw is: core IPv4/IPv6
+        # stay reachable whatever that module's state
+        v6 = dict(NET, summary=lead + "ipv6: do not let ipv6_find_hdr() return an offset past the packet end\n\n"
+                  "openvswitch and nf_conntrack call it")
+        v4 = dict(NET, summary=lead + "ipv4: free inet_opt after an RCU grace period\n\nas dccp and sctp do")
+        quiet = host({"kmod.openvswitch": "loadable", "kmod.dccp": "loadable", "kmod.sctp": "loadable"})
+        self.assertEqual(reach_state(quiet, k, v6)[0], "reachable")
+        self.assertEqual(reach_state(quiet, k, v4)[0], "reachable")
+        ovs = dict(NET, summary=lead + "net: openvswitch: fix a use-after-free in the flow table")
+        self.assertEqual(reach_state(quiet, k, ovs)[0], "conditional")
+        # another description format has no fix path: nothing is gated, the vector stands
+        self.assertEqual(reach_state(quiet, k, dict(NET, summary="A flaw in SCTP allows a remote crash"))[0],
+                         "reachable")
 
     def test_unknown_is_unverified_not_unreachable(self):
         # PHP behind nginx without the wiring facts (older collector): counted, but marked unverified
