@@ -288,12 +288,17 @@ def _php_wiring(host, comp, names: set, web: list) -> Optional[tuple]:
     for p in str(f.get("php.fpm_pools") or "").split():
         parts = p.split("|")
         if len(parts) >= 2:
-            pools.setdefault(_fcgi_key(parts[1]), []).append(parts[0])
-    fronted = {v for t in targets if t not in ("unresolved", "variable") for v in pools.get(_fcgi_key(t), [])}
+            pools.setdefault(_fcgi_key(parts[1]), []).append((parts[0], parts[2] if len(parts) > 2 else ""))
+    fronted = {v for t in targets if t not in ("unresolved", "variable") for v, _ in pools.get(_fcgi_key(t), [])}
     unresolved = [t for t in targets if t in ("unresolved", "variable") or _fcgi_key(t) not in pools]
     shown = " ".join(targets[:3])
     if branch in fronted or (branch == "default" and fronted):
-        return True, f"nginx passes PHP requests to this branch's php-fpm ({shown})"
+        mine = [(t, st) for t in targets for v, st in pools.get(_fcgi_key(t), []) if branch in (v, "default")]
+        why = f"nginx passes PHP requests to this branch's php-fpm ({' '.join(t for t, _ in mine[:3]) or shown})"
+        if mine and all(st == "down" for _, st in mine):
+            # wired in the configuration but not running at collection: it comes back with a restart or a reboot
+            why += "; its pool was not running when collected"
+        return True, why
     if unresolved:
         return None  # a target we cannot map to a pool may be this branch
     return False, (f"nginx passes FastCGI requests only to PHP {', '.join(sorted(fronted)) or '?'} ({shown}); "
