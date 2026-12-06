@@ -96,14 +96,23 @@ Other runtimes are `unverified` until their wiring is read.
 ## Dependency lock files
 
 Next to a site, its dependencies are often locked: `composer.lock` (PHP, OSV ecosystem Packagist),
-`package-lock.json`, `npm-shrinkwrap.json` and `yarn.lock` (npm). These need no profile. The collector looks in
+`package-lock.json`, `npm-shrinkwrap.json` and `yarn.lock` (npm), `Cargo.lock` (Rust, OSV ecosystem crates.io).
+These need no profile. The collector looks in
 the nginx `root`s and the usual web and application directories (and the directory above each, where a Drupal-style
 `web/` root keeps its `composer.lock`) and sends each lock file as it is. The server parses it; JSON is not parsed
 on the host. Limits: 4 MB a file, 16 MB and 50 files a host. `FV_LOCKFILES=0` turns it off.
 
 A locked package counts only if it is installed beside the lock file (`vendor/<name>`, `node_modules/<name>`); the
-others are not on disk, and a collector warning gives their number. Installed development packages count like the
+others are not on disk, and a collector warning gives their number. Rust links its crates statically, so a
+`Cargo.lock` counts when a `target/` directory beside it shows the project was built there; crates from a path or a
+git repository have no crates.io data and are skipped. Installed development packages count like the
 rest: a test runner left in `vendor/` under a site root can be requested like any other file.
+
+**Developer and CI build trees** (`FV_DEVTREES=1`, off by default): lock files in projects under `/home` and
+`/root` (three levels), GitHub Actions and GitLab runner workspaces and Jenkins workspaces, at most 100 files and
+12 MB. A dependency there runs when the project is built, installed or tested, not on a request: an ordinary flaw in
+it is `conditional`. A malicious package is P1 wherever it is (`docs/reachability.md`): on a build host it is a
+compromise of the host and of what it builds.
 
 A Packagist dependency is reached the way the PHP site is (nginx to a running PHP-FPM pool). How a Node application is
 served is not read yet, so an npm dependency on an internet-facing host with a public web listener is `unverified`.

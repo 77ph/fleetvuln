@@ -14,8 +14,10 @@
 #   B <probe> <path> <owner|-> <output>       binary probe (owner '-' = unowned)
 #   C <name> <version> <path> <cpe> <detection> <class>   declared component
 #   L <ecosystem> <name> <version> <path>     language package
-#   F begin <kind> <path> <bytes>   a dependency lock file under a site root, line by line as 'X <line>'
-#   F installed <names>              what is actually installed next to it (vendor/, node_modules/)
+#   F begin <kind> <path> <bytes> <scope>   a dependency lock file (scope: site, or dev for a developer or build
+#                                    tree), line by line as 'X <line>'
+#   F installed <names>              what is actually installed next to it (vendor/, node_modules/; '*' when
+#                                    a Rust target/ directory shows it was built here)
 #   F end
 #   K begin <name> <image> <image-id> <network-mode> <published ports> <networks> <workdir>
 #   ...  the lines of one running container (M os.*, P, L, F, W), read from its root filesystem
@@ -31,6 +33,7 @@
 #         FV_EXTRA_DIRS="/srv/app/bin /u01/bin"   additional probe dirs
 #         FV_CONTAINERS=0   do not inventory running Docker/Podman containers
 #         FV_LOCKFILES=0    do not send dependency lock files found under site roots
+#         FV_DEVTREES=1     also send lock files from developer and CI build trees (/home, runner workspaces)
 
 FV_VERSION=1
 LC_ALL=C
@@ -527,7 +530,7 @@ done
 # lk_dir ROOT DIR MAXFILES MAXBYTES: the lock files in ROOT+DIR, reported under DIR (ROOT is '' on the host,
 # /proc/<pid>/root for a container); LKN / LKB count files and bytes against the limits
 lk_dir() {
-    for lf in composer.lock package-lock.json npm-shrinkwrap.json yarn.lock; do
+    for lf in composer.lock package-lock.json npm-shrinkwrap.json yarn.lock Cargo.lock; do
         f="$1$2/$lf"
         [ -f "$f" ] && [ -r "$f" ] && ! [ -L "$f" ] || continue
         sz=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
@@ -537,8 +540,10 @@ lk_dir() {
             continue
         fi
         LKN=$((LKN + 1)); LKB=$((LKB + sz))
-        printf 'F\tbegin\t%s\t%s\t%s\n' "$lf" "$2/$lf" "$sz"
+        printf 'F\tbegin\t%s\t%s\t%s\t%s\n' "$lf" "$2/$lf" "$sz" "${LKSCOPE:-site}"
         case "$lf" in
+            Cargo.lock)  # linked statically: built here when target/ is beside it
+                [ -d "$1$2/target" ] && ! [ -L "$1$2/target" ] && printf 'F\tinstalled\t*\n' ;;
             composer.lock)
                 [ -d "$1$2/vendor" ] && ! [ -L "$1$2/vendor" ] && printf 'F\tinstalled\t%s\n' "$(cd "$1$2/vendor" 2>/dev/null &&
                     for v in */*; do [ -d "$v" ] && printf '%s ' "$v"; done | head -c 200000)" ;;
@@ -564,6 +569,21 @@ if [ "${FV_LOCKFILES:-1}" = 1 ]; then
             lk_dir "" "$d" 50 16777216
         done
     done
+fi
+
+# developer and CI build trees (opt-in): what a build installs runs at build time, so a malicious package there is
+# a compromise of the build host and of what it builds. At most 100 files and 12 MB.
+if [ "${FV_DEVTREES:-0}" = 1 ] && [ "${FV_LOCKFILES:-1}" = 1 ]; then
+    LKN=0; LKB=0; LKSCOPE=dev
+    for d in /home/*/* /home/*/*/* /home/*/*/*/* /root/* /root/*/* /home/*/actions-runner/_work/*/* \
+             /opt/actions-runner/_work/*/* /home/gitlab-runner/builds/*/*/* /builds/*/* /var/lib/jenkins/workspace/*; do
+        [ -d "$d" ] && ! [ -L "$d" ] || continue
+        case "$d" in */node_modules*|*/vendor*|*/.cache*|*/.npm*|*/.cargo*|*/.local*|*/target*) continue ;; esac
+        case "$LKSEEN" in *" $d "*) continue ;; esac
+        LKSEEN="$LKSEEN$d "
+        lk_dir "" "$d" 100 12582912
+    done
+    LKSCOPE=site
 fi
 
 # ------------------------------------------------------------------ declared components

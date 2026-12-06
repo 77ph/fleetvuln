@@ -16,9 +16,9 @@ COMPOSER = {"packages": [{"name": "guzzlehttp/guzzle", "version": "7.4.0"},
             "packages-dev": [{"name": "phpunit/phpunit", "version": "5.6.2"}]}
 
 
-def block(kind, path, data, installed):
+def block(kind, path, data, installed, scope="site"):
     text = data if isinstance(data, str) else json.dumps(data, indent=4)
-    out = [f"F\tbegin\t{kind}\t{path}\t{len(text)}"]
+    out = [f"F\tbegin\t{kind}\t{path}\t{len(text)}\t{scope}"]
     if installed is not None:
         out.append("F\tinstalled\t" + " ".join(installed) + " ")
     return out + ["X\t" + ln for ln in text.splitlines()] + ["F\tend"]
@@ -68,6 +68,20 @@ class ParseTest(unittest.TestCase):
                  '"syn-app@workspace:.":\n  version: 0.0.0-use.local\n')
         self.assertEqual(comps("yarn.lock", berry, ["lodash", "syn-app"])[0], {("lodash", "4.17.15", False)})
 
+    def test_cargo(self):
+        lock = ('version = 3\n\n[[package]]\nname = "serde"\nversion = "1.0.100"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "abc"\n\n'
+                '[[package]]\nname = "syn-app"\nversion = "0.1.0"\ndependencies = [\n "serde",\n]\n\n'
+                '[[package]]\nname = "syn-git"\nversion = "0.2.0"\nsource = "git+https://git.example.internal/x#abc"\n\n'
+                '[[package]]\nname = "smallvec"\nversion = "1.6.0"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n\n[metadata]\n')
+        # built here (target/ beside it): every registry crate is linked into what was built; path and git crates
+        # have no crates.io data
+        self.assertEqual(comps("Cargo.lock", lock, ["*"])[0], {("serde", "1.0.100", False), ("smallvec", "1.6.0", False)})
+        got, warns = comps("Cargo.lock", lock, None)
+        self.assertEqual(got, set())
+        self.assertIn("target/ missing", warns[0])
+
     def test_bad_input(self):
         got, warns = comps("composer.lock", "{not json", ["a/b"])
         self.assertEqual(got, set())
@@ -90,6 +104,38 @@ def text(pool="up"):
     lines += block("package-lock.json", "/srv/syn-node/package-lock.json",
                    {"lockfileVersion": 3, "packages": {"node_modules/lodash": {"version": "4.17.15"}}}, ["lodash"])
     return "\n".join(lines) + "\n"
+
+
+def dev_text():
+    lines = ["#fleetvuln-inventory 1", "M\thostname\tsyn-ci", "M\tmachine_id\tmid-syn-ci", "M\tos.id\tdebian",
+             "M\tos.version_id\t12", "M\taddresses\t203.0.113.72", "M\texposure\t1",
+             "S\ttcp\t0.0.0.0\t443\t/usr/sbin/nginx\tnginx\tnginx-core"]
+    lines += block("package-lock.json", "/home/syn-dev/syn-proj/package-lock.json",
+                   {"lockfileVersion": 3, "packages": {"node_modules/lodash": {"version": "4.17.15"},
+                                                       "node_modules/syn-evil": {"version": "1.0.3"}}},
+                   ["lodash", "syn-evil"], scope="dev")
+    return "\n".join(lines) + "\n"
+
+
+class DevTreeTest(unittest.TestCase):
+    def test_dev_tree(self):
+        with TempDir() as tmp:
+            db = make_db(tmp)
+            config.apply(db, {"hosts": [{"id": "syn-ci"}]}, HUMAN)
+            inventory.ingest_text(db, dev_text(), SYSTEM, host_id="syn-ci")
+            o = OSVSource(db, {}, Fetcher(offline=True), tmp)
+            o.import_record(osv("GHSA-syn2", ["CVE-2099-7602"], [aff("npm", "lodash", fixed="4.17.21")], severity=NET))
+            o.import_record(osv("MAL-2099-2", [], [aff("npm", "syn-evil", versions=["1.0.3"])],
+                                summary="Malicious code in syn-evil (npm)"))
+            o.mark_families_synced()
+            runner.correlate(db, log=lambda m: None)
+            f = {r["vuln_id"]: r for r in db.q("SELECT * FROM findings")}
+            r = loads(f["CVE-2099-7602"]["explanation"])["reachability"]
+            # a build host's dependency runs at build time, not on a request from the internet
+            self.assertEqual(r["state"], "conditional")
+            self.assertIn("developer or build tree (/home/syn-dev/syn-proj)", r["why"])
+            self.assertNotEqual(f["CVE-2099-7602"]["priority"], "P1")
+            self.assertEqual(f["MAL-2099-2"]["priority"], "P1")
 
 
 class EndToEndTest(unittest.TestCase):

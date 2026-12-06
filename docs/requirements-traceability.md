@@ -58,7 +58,7 @@ it is verified. Status: **done** (implemented and tested), **partial** (works, w
 
 ## Known gaps (scheduled work)
 
-* Language-ecosystem collection covers Python packages (`FV_ECOSYSTEMS=1`) and Packagist/npm lock files
+* Language-ecosystem collection covers Python packages (`FV_ECOSYSTEMS=1`) and Packagist/npm/crates.io lock files
   under site roots and inside running containers (with pip-installed Python packages there); Maven/Go binaries and
   jar scanning are not collected yet
   (the correlation side already supports OSV ecosystems).
