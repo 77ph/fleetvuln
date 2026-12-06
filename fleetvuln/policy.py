@@ -57,6 +57,9 @@ DEFAULT_POLICY: dict = {
         "priority_rules": [
             # known exploited, but this host's configuration provably rules it out: kept visible, not an incident
             {"if": {"kev": True, "ruled_out_by_config": True}, "priority": "P2"},
+            # known exploited, but the host's collected facts show no path from the internet to it (a client or
+            # tool package, a PHP branch nginx never reaches, nothing listening publicly): kept visible, P2
+            {"if": {"kev": True, "reach": "unreachable"}, "priority": "P2"},
             {"if": {"kev": True, "verdict": ["affected", "possibly-affected"]}, "priority": "P1"},
             {"if": {"min_severity": "critical", "reachable": True}, "priority": "P1"},
             {"if": {"min_severity": "high", "reachable": True, "exploit": "public", "verdict": "affected"},
@@ -70,7 +73,8 @@ DEFAULT_POLICY: dict = {
         "escalate_attack_paths": "P1",       # raise one escalation per host with an attack path of this priority
                                              # or more urgent (P1, P2, P3; null: off); cleared when the path is gone
         "escalate": [
-            {"name": "known-exploited", "if": {"kev": True, "verdict": "affected", "ruled_out_by_config": False}},
+            {"name": "known-exploited", "if": {"kev": True, "verdict": "affected", "ruled_out_by_config": False,
+                                               "reach": ["reachable", "unverified", "conditional", "not-exposed"]}},
             {"name": "critical-internet", "if": {"min_severity": "critical", "verdict": "affected",
                                                  "reachable": True}},
         ],

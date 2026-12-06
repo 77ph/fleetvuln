@@ -46,6 +46,9 @@ directly: `{"if": {"reach": ["conditional"], "min_severity": "critical"}, "prior
 - **Configuration that rules a flaw out is evidence, not silence.** A disabled nginx module (`feature-off`) or a
   blocked kernel module (`module-not-loadable`) caps priority, including for KEV. The finding stays listed with
   the reason, and turning the feature on restores its priority on the next collection.
+- **KEV follows the evidence too.** A known-exploited flaw that the facts show no internet path to is P2 by default,
+  not P1: a client or tool package, a PHP branch no `fastcgi_pass` reaches, nothing listening publicly. It raises no
+  `known-exploited` escalation and keeps a note saying why. `unverified` and `conditional` KEV findings stay P1.
 - **`unreachable` is about the internet path only.** After a foothold, local flaws and loopback services are
   reachable. That is why attack paths pair an entry with local escalations, and why `conditional` findings are
   kept visible instead of dropped.
