@@ -20,6 +20,47 @@ executables **not owned by any package** (in `$PATH`, `/usr/local`, `/opt/*`, `/
 (`/etc/redhat-release`, `/etc/debian_version`, `/etc/alpine-release`, `/etc/SuSE-release`) are
 understood when `/etc/os-release` does not exist (CentOS 5/6, Debian ≤ 6).
 
+### Exposure: what listens, what runs, what the kernel can load
+
+Since 0.1.6 the collector also reports, read-only (`FV_EXPOSURE=0` turns it off):
+
+* **listening sockets** (`ss`, else `netstat`, else `/proc/net/*`): protocol, address, port, the executable
+  behind it and the package that owns that executable. Without root only the collector user's own processes
+  are named. An executable shown as `… (deleted)` was replaced on disk after the process started: the running
+  code is the version from before the last upgrade, and a restart finishes it;
+* **kernel modules that an unprivileged `socket()` autoloads** (`sctp`, `dccp`, `tipc`, `rds`): `loaded`,
+  `builtin`, `blocked` (an `install <module> /bin/false` line, or module loading disabled), `loadable`, or
+  `loadable-blacklisted` (a `blacklist` line does not stop autoloading), or `absent`;
+* **nginx features** enabled anywhere in its configuration (`http2`, `http3`, `mail`, `mirror`, `ssi`), read
+  from the configuration files with comments removed. `sites-available` and backup files are skipped, since
+  nginx does not load them.
+
+The briefing's coverage shows hosts listening on a public address (`public_listeners`; the derived exposure
+is `internet` unless the host's `exposure` label says otherwise), services running replaced binaries, and
+autoloadable modules. A host with private addresses only may still be reachable through NAT or port
+forwarding, which the host cannot see. There the `exposure` label stays the operator's statement.
+
+**Which addresses count as public.** The reference is the "Globally Reachable" column of the IANA IPv4 and
+IPv6 Special-Purpose Address Registries (RFC 6890 and later updates). fleetvuln uses the standard library's
+`ipaddress.is_global` plus one deliberate deviation: the documentation ranges (RFC 5737, RFC 3849) count as
+public, because the tests may only use them and no real host has them. Checked against the registries on
+CPython 3.9.25, 3.10.22, 3.11.18, 3.12.16, 3.13.18 and 3.14.10, and on older patch releases (3.9.2, 3.11.4,
+3.12.3, plus a distribution's 3.12.3 with backports):
+
+* everything a server's address is in practice (RFC 1918, CGNAT 100.64/10, loopback, link-local, unique-local
+  fc00::/7, unspecified, IPv4-mapped, ordinary global unicast) is classified the same as the registry on every
+  version;
+* every version calls `5f00::/16` (SRv6 SIDs, RFC 9602, 2024) global; the registry says not;
+* releases before the CVE-2024-4032 fix (3.9 < 3.9.20, 3.10 < 3.10.15, 3.11 < 3.11.10, 3.12 < 3.12.4) differ
+  on IPv6 service blocks: anycast prefixes (PCP, TURN, AMT, AS112, ORCHIDv2) are not global, `64:ff9b:1::/48` and
+  `2002::/16` (6to4) are, and so is `3fff::/20` (documentation, RFC 9637), which a distribution's backported
+  3.12.3 also gets wrong;
+* multicast is "global" in `ipaddress` and a separate registry for IANA. Nothing listens on it as a server.
+
+None of these blocks is an address a host serves from, so the differences do not change a host's exposure. A
+version-independent table would mean shipping the special-purpose blocks as literals, which the repository's
+public-safety check forbids outside RFC 5737. That is an owner decision if the exotic blocks ever matter.
+
 ## Host identity
 
 Identity is the configured host `id`, else the machine-id, else the hostname. Addresses and names

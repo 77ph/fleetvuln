@@ -220,6 +220,113 @@ if [ "${FV_PROBES:-1}" != 0 ]; then
     done
 fi
 
+# ------------------------------------------------------------------ exposure (what is reachable, what runs)
+# Listening sockets with the executable behind them (root sees every process; without root only the
+# collector user's), the state of kernel modules that unprivileged sockets autoload, and the features a
+# web server's configuration enables.  Reads only: ss/netstat output, /proc, /sys, configuration files.
+#   S <tcp|udp> <address> <port> <executable|-> <process name|-> <package owning the executable|->
+if [ "${FV_EXPOSURE:-1}" != 0 ]; then
+    meta exposure 1  # this section ran: an empty listener list means none, not "not collected"
+    if have ss; then
+        ss -lntup 2>/dev/null | awk 'NR>1'
+    elif have netstat; then
+        netstat -lntup 2>/dev/null | awk '$1 ~ /^(tcp|udp)/ {
+            p = ($1 ~ /^tcp/) ? $7 : $6; if ($1 ~ /^tcp/ && $6 != "LISTEN") next
+            printf "%s LISTEN 0 0 %s *:* %s\n", ($1 ~ /^tcp/ ? "tcp" : "udp"), $4, p }'
+    else
+        for f in /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6; do
+            [ -r "$f" ] || continue
+            awk -v f="$f" 'function hex(s,  i, n) { n = 0; s = tolower(s)
+                    for (i = 1; i <= length(s); i++) n = n * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1
+                    return n }
+                NR != 1 { split($2, a, ":")
+                if (f ~ /tcp/ && $4 != "0A") next; if (f ~ /udp/ && $4 != "07") next
+                h = a[1]; addr = h
+                if (length(h) == 8) addr = sprintf("%d.%d.%d.%d", hex(substr(h,7,2)), hex(substr(h,5,2)), hex(substr(h,3,2)), hex(substr(h,1,2)))
+                else if (h == "00000000000000000000000000000000") addr = "::"
+                else if (h == "00000000000000000000000001000000") addr = "::1"
+                else addr = "v6:" h
+                printf "%s LISTEN 0 0 %s:%d *:* -\n", (f ~ /tcp/ ? "tcp" : "udp"), addr, hex(a[2]) }' "$f" 2>/dev/null
+        done
+    fi | awk '{
+        net = $1; loc = $5; proc = $0
+        n = split(loc, parts, ":"); port = parts[n]; addr = substr(loc, 1, length(loc) - length(port) - 1)
+        gsub(/^\[|\]$/, "", addr); sub(/%.*/, "", addr)
+        pid = "-"; name = "-"
+        if (match(proc, /pid=[0-9]+/)) pid = substr(proc, RSTART + 4, RLENGTH - 4)
+        else if (match(proc, /[0-9]+\/[^ ]+/)) { split(substr(proc, RSTART, RLENGTH), q, "/"); pid = q[1]; name = q[2] }
+        if (match(proc, /\(\("[^"]+"/)) name = substr(proc, RSTART + 3, RLENGTH - 4)
+        sub(/:$/, "", name)
+        key = net " " addr " " port
+        if (!(key in seen) && port ~ /^[0-9]+$/) { seen[key] = 1; print net, addr, port, pid, name }
+    }' | head -n 300 | { OWNED=""; while read -r net addr port pid name; do
+        exe="-"
+        if [ "$pid" != "-" ] && [ -r "/proc/$pid/exe" ] || [ -L "/proc/$pid/exe" ]; then
+            exe=$(readlink "/proc/$pid/exe" 2>/dev/null | clean | sed 's/[[:space:]]*$//')
+            [ -z "$exe" ] && exe="-"
+        fi
+        own="-"
+        case "$exe" in
+            -|*" (deleted)") ;;  # a replaced binary still running: the package database no longer describes it
+            *) case "$OWNED" in
+                   *"|$exe="*) own=${OWNED#*"|$exe="}; own=${own%%"|"*} ;;
+                   *) own=$(owner_of "$exe"); [ -z "$own" ] && own="-"; OWNED="$OWNED|$exe=$own|" ;;
+               esac ;;
+        esac
+        printf 'S\t%s\t%s\t%s\t%s\t%s\t%s\n' "$net" "$addr" "$port" "$exe" "$name" "$own"
+    done; }
+
+    # kernel modules an unprivileged socket() can autoload: loaded, built in, blocked ("install <m> /bin/false";
+    # a 'blacklist' line does not stop autoloading), loadable, or absent
+    if [ "$IN_CONTAINER" = 0 ]; then
+        KREL=$(uname -r 2>/dev/null)
+        MODCONF=$(ls /etc/modprobe.d/*.conf /run/modprobe.d/*.conf /lib/modprobe.d/*.conf /usr/lib/modprobe.d/*.conf 2>/dev/null)
+        NOLOAD=0
+        [ "$(cat /proc/sys/kernel/modules_disabled 2>/dev/null)" = 1 ] && NOLOAD=1
+        for m in sctp dccp tipc rds; do
+            st=absent
+            if grep -qs "^$m " /proc/modules; then st=loaded
+            elif grep -qs "/$m\.ko" "/lib/modules/$KREL/modules.builtin"; then st=builtin
+            elif [ "$NOLOAD" = 1 ]; then st=blocked
+            elif [ -n "$MODCONF" ] && grep -qsE "^[[:space:]]*install[[:space:]]+$m[[:space:]]+/(usr/)?s?bin/(false|true)" $MODCONF; then st=blocked
+            elif [ -n "$(find "/lib/modules/$KREL" -name "$m.ko*" 2>/dev/null | head -n 1)" ]; then
+                st=loadable
+                [ -n "$MODCONF" ] && grep -qsE "^[[:space:]]*blacklist[[:space:]]+$m([[:space:]]|\$)" $MODCONF && st=loadable-blacklisted
+            fi
+            meta "fact.kmod.$m" "$st"
+        done
+    fi
+
+    # nginx: features enabled anywhere in its configuration (sites-available and backups excluded: not loaded)
+    NGCONF=""
+    for b in $(for d in $(probe_dirs); do [ -x "$d/nginx" ] && printf '%s\n' "$d/nginx"; done | awk '!s[$0]++'); do
+        c=$($TMO "$b" -V </dev/null 2>&1 | sed -n 's/.*--conf-path=\([^ ]*\).*/\1/p' | head -n 1)
+        [ -n "$c" ] && NGCONF="$NGCONF $c"
+    done
+    NGF=""
+    NGDIRS=""
+    for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
+        [ -r "$c" ] || continue
+        d=${c%/*}
+        case " $NGDIRS " in *" $d "*) continue ;; esac
+        NGDIRS="$NGDIRS $d"
+        cfg=$(find "$d" -type f ! -path '*/sites-available/*' ! -name '*.dpkg-*' ! -name '*~' ! -name '*.bak' \
+                   ! -name '*.orig' ! -name '*.disabled' 2>/dev/null | head -n 500)
+        [ -n "$cfg" ] || continue
+        # shellcheck disable=SC2086
+        body=$(sed 's/#.*//' $cfg 2>/dev/null)
+        printf '%s\n' "$body" | grep -qE 'listen[^;]*[[:space:]]http2|^[[:space:]]*http2[[:space:]]+on' && NGF="$NGF http2"
+        printf '%s\n' "$body" | grep -qE 'listen[^;]*[[:space:]]quic|^[[:space:]]*http3[[:space:]]+on' && NGF="$NGF http3"
+        printf '%s\n' "$body" | grep -qE '^[[:space:]]*mail[[:space:]]*\{' && NGF="$NGF mail"
+        printf '%s\n' "$body" | grep -qE '^[[:space:]]*mirror[[:space:]]+[^o[:space:]]' && NGF="$NGF mirror"
+        printf '%s\n' "$body" | grep -qE '^[[:space:]]*ssi[[:space:]]+on' && NGF="$NGF ssi"
+    done
+    if [ -n "$NGDIRS" ]; then
+        meta fact.nginx.conf_dirs "${NGDIRS# }"
+        meta fact.nginx.features "$(printf '%s\n' $NGF | awk '!s[$0]++' | tr '\n' ' ' | sed 's/ $//')"
+    fi
+fi
+
 # ------------------------------------------------------------------ declared components
 # /etc/fleetvuln/components.d/*.tsv:  name<TAB>version<TAB>path<TAB>cpe<TAB>detection<TAB>class
 for f in /etc/fleetvuln/components.d/*.tsv; do

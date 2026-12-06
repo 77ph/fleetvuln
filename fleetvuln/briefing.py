@@ -52,7 +52,8 @@ def coverage(db: Database) -> dict:
                  "eol_hosts": [], "unidentified_components": [], "versionless_components": [],
                  "unknown_findings": 0, "unchecked_packages_on_uncovered_hosts": {}, "collector_warnings": {},
                  "reboot_pending": [], "duplicate_machine_ids": [], "awaiting_distro_feed": [], "feeds_never_synced": [], "package_binary_drift": [],
-                 "third_party_packages": [], "livepatched_hosts": []}
+                 "third_party_packages": [], "livepatched_hosts": [], "public_listeners": [],
+                 "replaced_binaries_running": [], "autoload_kernel_modules": [], "exposure_not_collected": []}
     _third_party_packages(db, corr, out["third_party_packages"])
     for r in db.q("SELECT host_id, name, version, path, extra FROM components WHERE class='source-build'"):
         ex = loads(r["extra"], {})
@@ -87,6 +88,33 @@ def coverage(db: Database) -> dict:
             out["feeds_never_synced"].append({"feed": "redhat-vex", "status": st["status"] if st else "never run",
                                               "impact": "unfixed and won't-fix CVEs on RHEL-family hosts are not shown",
                                               "hint": BOOTSTRAP_HINT})
+    from .exposure import describe, host_exposure
+    for h in db.q("SELECT id, kind, labels, facts FROM hosts ORDER BY id"):
+        if h["kind"] == "image":
+            continue
+        f = loads(h["facts"], {}) or {}
+        e = host_exposure(f)
+        if e["derived"] == "unknown":
+            out["exposure_not_collected"].append(h["id"])
+        if e["public"]:
+            label = (loads(h["labels"], {}) or {}).get("exposure")
+            out["public_listeners"].append({
+                "host": h["id"], "listeners": [describe(x) for x in e["public"][:20]], "count": len(e["public"]),
+                "label": label, "note": e["note"],
+                "hint": None if label else "no 'exposure' label: the listeners say internet (set the label to confirm "
+                                           "or override)"})
+        gone = [describe(x) for x in e["listeners"] if (x.get("exe") or "").endswith(" (deleted)")]
+        if gone:  # upgraded on disk, still running the old code: a restart finishes the update
+            out["replaced_binaries_running"].append({"host": h["id"], "listeners": gone[:20],
+                                                     "hint": "restart these services: the running code is the "
+                                                             "version from before the last upgrade"})
+        mods = {k[5:]: v for k, v in f.items() if k.startswith("kmod.") and v in ("loaded", "loadable",
+                                                                                "loadable-blacklisted", "builtin")}
+        if mods:
+            out["autoload_kernel_modules"].append({
+                "host": h["id"], "modules": mods,
+                "hint": "an unprivileged socket() can load these: 'install <module> /bin/false' in /etc/modprobe.d "
+                        "blocks it where the protocol is not used ('blacklist' does not)"})
     for h in db.q("SELECT id, facts FROM hosts WHERE facts LIKE '%livepatch%' ORDER BY id"):
         lp = (loads(h["facts"], {}) or {}).get("livepatch")
         if lp:  # kernel findings there may already be fixed in memory (#44)
