@@ -85,6 +85,14 @@ COLLECTOR_FORBIDDEN = re.compile(
     r"base64|xxd|uudecode|openssl|python[0-9.]*|perl|ruby|php|node|lua|tclsh|crontab|systemctl|service|"
     r"chmod|chown|useradd|usermod|passwd|rm|mv|cp|tee|dd|mkfifo|nohup|kill|pkill|sudo|su|mount|insmod|"
     r"modprobe|iptables|nft)\b(?![/*\w.-])")
+# The one place the collector writes (owner decision, 2026-12-06): an rpm database inside a container is copied to a
+# private directory from mktemp -d, read there with the host's rpm and removed, so nothing is written to the container.
+# Only these exact lines are allowed, each once, and $RTMP is set nowhere else.
+COLLECTOR_TMP_WRITES = {
+    'elif RTMP=$(mktemp -d 2>/dev/null) && [ -d "$RTMP" ]; then',
+    '[ -f "$x" ] && ! [ -L "$x" ] && cp "$x" "$RTMP/" 2>/dev/null',
+    'rm -rf "${RTMP:?}"',
+}
 REDIRECT_TO_FILE = re.compile(r"(?<![0-9&<])>>?\s*(?!/dev/null\b|&)[^\s;|)]")
 
 ALLOWED_NON_ASCII = set("\u00b7\u2014\u2013\u201c\u201d\u2018\u2019\u2026\u2192\u2190\u2194\u2265\u2264\u00d7")  # typographic only
@@ -153,6 +161,7 @@ if os.path.exists(COLLECTOR):
     lines = open(COLLECTOR, encoding="utf-8").read().split("\n")
     in_probes = False
     probes = 0
+    tmp_writes = set()
     for n, line in enumerate(lines, 1):
         if line.startswith("PROBES='"):
             in_probes, line = True, line[len("PROBES='"):]
@@ -168,6 +177,13 @@ if os.path.exists(COLLECTOR):
             if end:
                 in_probes = False
             continue
+        if line.strip() in COLLECTOR_TMP_WRITES:
+            if line.strip() in tmp_writes:
+                bad(COLLECTOR, f"line {n}: the temporary-directory exception is used more than once: {line.strip()[:100]}")
+            tmp_writes.add(line.strip())
+            continue
+        if re.search(r"\bRTMP=", line):
+            bad(COLLECTOR, f"line {n}: RTMP is set only from mktemp -d: {line.strip()[:100]}")
         code = line.split("#", 1)[0] if not line.lstrip().startswith("#") else ""
         code = re.sub(r"'[^']*'", "''", code)  # literal patterns/format strings are data
         if COLLECTOR_FORBIDDEN.search(code):

@@ -737,9 +737,35 @@ if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
                     printf 'L\tPyPI\t%s\t%s\t%s\n' "${b%%-[0-9]*}" "${b#*-}" "${sp#"$R"}"
                 done
             done
-            if [ -d "$R/var/lib/rpm" ] || [ -d "$R/usr/lib/sysimage/rpm" ]; then
-                # reading an rpm database may create lock files inside the container: not done here
-                warn "container $cname: rpm packages not read (read-only collector); inventory its image instead (reachability method docker)"
+            # rpm: querying a database can create lock files beside it, so the container's database is copied to a
+            # temporary directory on the host and the host's rpm reads the copy; nothing is written to the container
+            rdb=""
+            for rd in /usr/lib/sysimage/rpm /var/lib/rpm; do
+                if [ -d "$R$rd" ] && ctr_safe "$R" "$rd" && { [ -f "$R$rd/rpmdb.sqlite" ] || [ -f "$R$rd/Packages" ] ||
+                       [ -f "$R$rd/Packages.db" ]; }; then rdb=$rd; break; fi
+            done
+            if [ -n "$rdb" ]; then
+                rsz=$(du -sk "$R$rdb" 2>/dev/null | cut -f1)
+                if ! have rpm; then
+                    warn "container $cname: rpm packages not read (no rpm on the host to read a copy of its database); inventory its image instead (reachability method docker)"
+                elif [ "${rsz:-0}" -gt 262144 ]; then
+                    warn "container $cname: rpm database larger than 256 MB, not copied"
+                elif RTMP=$(mktemp -d 2>/dev/null) && [ -d "$RTMP" ]; then
+                    for x in "$R$rdb"/*; do
+                        case "${x##*/}" in __db* | *.lock) continue ;; esac
+                        [ -f "$x" ] && ! [ -L "$x" ] && cp "$x" "$RTMP/" 2>/dev/null
+                    done
+                    rout=$(rpm --dbpath "$RTMP" -qa --qf 'P\trpm\t%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\t%{ARCH}\t%{EPOCH}\t%{VENDOR}\n' 2>/dev/null |
+                           grep -v "^P${TAB}rpm${TAB}gpg-pubkey${TAB}")
+                    rm -rf "${RTMP:?}"
+                    if [ -n "$rout" ]; then
+                        printf '%s\n' "$rout"
+                    else
+                        warn "container $cname: the host's rpm could not read its database (another format: $(ls "$R$rdb" 2>/dev/null | head -n 3 | tr '\n' ' '))"
+                    fi
+                else
+                    warn "container $cname: rpm packages not read (no temporary directory)"
+                fi
             fi
             printf 'K\tend\n'
         done

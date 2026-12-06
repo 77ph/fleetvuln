@@ -56,6 +56,20 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(sorted((c.get("ecosystem"), c["name"]) for c in db if c["class"] == "ecosystem"),
                          [("PyPI", "Django"), ("npm", "lodash")])
 
+    def test_rpm_container(self):
+        """An rpm container's packages (read from a copy of its database) are its own, with its own distribution."""
+        m = inventory.parse_collector_output("\n".join([
+            "#fleetvuln-inventory 1", "M\thostname\tsyn-rh", "M\tos.id\tdebian", "M\tos.version_id\t12",
+            "K\tbegin\tsyn-ubi\tsyn/ubi:9\tsha256:ccc\tbridge\t\tbridge| \t/\t",
+            "M\tos.id\trocky", "M\tos.version_id\t9.5", "M\tfact.container\t1",
+            "P\trpm\topenssl-libs\t3.2.2-6.el9_5\topenssl-3.2.2-6.el9_5.src.rpm\tx86_64\t1\tRocky Enterprise Software Foundation",
+            "K\tend"]) + "\n")
+        sub = m["containers"][0]["manifest"]
+        self.assertEqual(sub["os"]["id"], "rocky")
+        c = sub["components"][0]
+        self.assertEqual((c["pkg_type"], c["name"], c["version"], c["source_name"]), ("rpm", "openssl-libs", "1:3.2.2-6.el9_5", "openssl"))
+        self.assertEqual(m["components"], [])
+
     def test_push_restriction_reaches_containers(self):
         m = inventory.parse_inventory_text(text())
         m["containers"][0]["manifest"]["host"]["id"] = "syn-other"
