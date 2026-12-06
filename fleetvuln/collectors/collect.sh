@@ -276,22 +276,28 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         printf 'S\t%s\t%s\t%s\t%s\t%s\t%s\n' "$net" "$addr" "$port" "$exe" "$name" "$own"
     done; }
 
-    # kernel modules an unprivileged socket() can autoload: loaded, built in, blocked ("install <m> /bin/false";
-    # a 'blacklist' line does not stop autoloading), loadable, or absent
+    # network kernel modules: loaded, built in, blocked ("install <m> /bin/false"; a 'blacklist' line does not
+    # stop autoloading), loadable, or absent
     if [ "$IN_CONTAINER" = 0 ]; then
         KREL=$(uname -r 2>/dev/null)
         MODCONF=$(ls /etc/modprobe.d/*.conf /run/modprobe.d/*.conf /lib/modprobe.d/*.conf /usr/lib/modprobe.d/*.conf 2>/dev/null)
         NOLOAD=0
         [ "$(cat /proc/sys/kernel/modules_disabled 2>/dev/null)" = 1 ] && NOLOAD=1
-        for m in sctp dccp tipc rds; do
+        # every module file of the running kernel, once: names with '-' as '_' (as /proc/modules spells them)
+        KOS=$(find "/lib/modules/$KREL" -name '*.ko*' 2>/dev/null | sed 's|.*/||; s|\.ko.*||' | tr - _)
+        BUILTIN=$(sed 's|.*/||; s|\.ko.*||' "/lib/modules/$KREL/modules.builtin" 2>/dev/null | tr - _)
+        # protocol modules a socket() autoloads, then network code loaded only when the host is set up to use it
+        for m in sctp dccp tipc rds libceph ceph rbd x25 batman_adv drbd nvmet_tcp nvmet_rdma nvme_tcp nvme_rdma \
+                 ib_core usbip_core ocfs2 dlm vxlan ip_vs geneve l2tp_core openvswitch nfsd ksmbd wireguard; do
             st=absent
+            mre=$(printf '%s' "$m" | sed 's/_/[-_]/g')
             if grep -qs "^$m " /proc/modules; then st=loaded
-            elif grep -qs "/$m\.ko" "/lib/modules/$KREL/modules.builtin"; then st=builtin
+            elif printf '%s\n' "$BUILTIN" | grep -qx "$m"; then st=builtin
             elif [ "$NOLOAD" = 1 ]; then st=blocked
-            elif [ -n "$MODCONF" ] && grep -qsE "^[[:space:]]*install[[:space:]]+$m[[:space:]]+/(usr/)?s?bin/(false|true)" $MODCONF; then st=blocked
-            elif [ -n "$(find "/lib/modules/$KREL" -name "$m.ko*" 2>/dev/null | head -n 1)" ]; then
+            elif [ -n "$MODCONF" ] && grep -qsE "^[[:space:]]*install[[:space:]]+$mre[[:space:]]+/(usr/)?s?bin/(false|true)" $MODCONF; then st=blocked
+            elif printf '%s\n' "$KOS" | grep -qx "$m"; then
                 st=loadable
-                [ -n "$MODCONF" ] && grep -qsE "^[[:space:]]*blacklist[[:space:]]+$m([[:space:]]|\$)" $MODCONF && st=loadable-blacklisted
+                [ -n "$MODCONF" ] && grep -qsE "^[[:space:]]*blacklist[[:space:]]+$mre([[:space:]]|\$)" $MODCONF && st=loadable-blacklisted
             fi
             meta "fact.kmod.$m" "$st"
         done

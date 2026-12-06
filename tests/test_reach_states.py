@@ -62,6 +62,23 @@ class ReachStatesTest(unittest.TestCase):
         self.assertEqual(reach_state(h, k, dict(NET, summary="A flaw in the kernel"))[0], "reachable")
         self.assertEqual(reach_state(h, k, NET)[0], "reachable")
 
+    def test_kernel_network_module(self):
+        """Network code in a module the host has not loaded cannot be reached by a packet from outside."""
+        k = comp("linux-image", "linux", "kernel")
+        lead = "In the Linux kernel, the following vulnerability has been resolved:\n\n"
+        sctp = dict(NET, summary=lead + "sctp: fix a use-after-free in sctp_sf_do_5_1D_ce")
+        ceph = dict(NET, summary=lead + "libceph: fix an out-of-bounds read in the messenger")
+        self.assertEqual(reach_state(host(), k, sctp)[0], "reachable")                 # no fact: the vector stands
+        self.assertEqual(reach_state(host({"kmod.sctp": "loaded"}), k, sctp)[0], "reachable")
+        self.assertEqual(reach_state(host({"kmod.sctp": "builtin"}), k, sctp)[0], "reachable")
+        st, why = reach_state(host({"kmod.sctp": "loadable"}), k, sctp)
+        self.assertEqual(st, "conditional")
+        self.assertIn("not loaded", why)
+        self.assertEqual(reach_state(host({"kmod.sctp": "loadable-blacklisted"}), k, sctp)[0], "conditional")
+        self.assertEqual(reach_state(host({"kmod.sctp": "blocked"}), k, sctp)[0], "unreachable")
+        self.assertEqual(reach_state(host({"kmod.libceph": "loadable"}), k, ceph)[0], "conditional")
+        self.assertEqual(reach_state(host({"kmod.libceph": "loaded"}), k, ceph)[0], "reachable")
+
     def test_unknown_is_unverified_not_unreachable(self):
         # PHP behind nginx without the wiring facts (older collector): counted, but marked unverified
         state, why = reach_state(host(), comp("php7.4-fpm", "php7.4"), NET)
