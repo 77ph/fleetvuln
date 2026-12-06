@@ -25,5 +25,10 @@
                     "mariadb*": [3306], "postgresql*": [5432], "redis": [6379], "memcached": [11211],
                     "samba": [139, 445], "vsftpd": [21], "proftpd": [21], "pure-ftpd": [21], "openvpn": [1194],
                     "asterisk": [5060, 5061], "kamailio": [5060, 5061], "cups": [631], "rsync": [873]},
-  "web_ports": [80, 443, 8080, 8443]
+  "web_ports": [80, 443, 8080, 8443],
+  "input_parsers_comment": "Libraries and tools that parse files or URLs an application may hand them (image and document converters, XML, HTTP clients). On an internet-facing host with a web listener a flaw in one is 'conditional': reachable only if the application routes attacker input to it (uploads, imports, fetched URLs). Same matching as network_services.",
+  "input_parsers": ["imagemagick*", "libmagick*", "graphicsmagick*", "libgraphicsmagick*", "libgd*", "ghostscript",
+                    "libgs*", "libxml2", "libxslt*", "libexpat*", "expat", "curl", "libcurl*", "libwebp*", "libtiff*",
+                    "libpng*", "libjpeg*", "libheif*", "libavif*", "libvips*", "poppler*", "libpoppler*",
+                    "exiv2", "libexiv2*", "ffmpeg", "libav*", "libarchive*", "libzip*", "unzip", "libyaml*"]
 }

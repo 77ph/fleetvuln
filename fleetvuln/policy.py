@@ -17,6 +17,8 @@ must *all* hold:
       a Metasploit exploit module > a published exploit > a scanner template or attack tool > a claimed PoC)
   ruled_out_by_config: true|false -- the host's own configuration rules the flaw out: the optional module it is in
       is not enabled (feature-off) or the kernel module cannot be loaded (module-not-loadable)
+  reach: state | [states] -- reachable | unverified | conditional | unreachable | not-exposed (exposure.reach_state,
+      docs/reachability.md); 'reachable: true' is reach in [reachable, unverified]
   reachable: true|false -- reachable from the internet: the host's exposure is internet (its label, else what its
       listeners show), the flaw is network-exploitable or unscored, and the component listens on a public address
       or is reached through the host's public listeners (exposure.reachable)
@@ -174,6 +176,9 @@ def cond_holds(cond: dict, ctx: dict) -> bool:
         elif k == "ruled_out_by_config":
             if (ctx.get("weak_evidence") in CONFIG_RULED_OUT) != bool(v):
                 return False
+        elif k == "reach":
+            if ctx["reachable"]()[2] not in (v if isinstance(v, list) else [v]):
+                return False
         elif k == "reachable":
             if bool(ctx["reachable"]()[0]) != bool(v):
                 return False
@@ -229,9 +234,11 @@ def _reachability(host, comp, vuln):
     memo: list = []
 
     def get() -> tuple:
+        """(counts as reachable, why, state)"""
         if not memo:
-            from .exposure import reachable
-            memo.append(reachable(host, comp, vuln))
+            from .exposure import COUNTS_AS_REACHABLE, reach_state
+            state, why = reach_state(host, comp, vuln)
+            memo.append((state in COUNTS_AS_REACHABLE, why, state))
         return memo[0]
     return get
 
@@ -256,7 +263,7 @@ def validate_policy(p: dict) -> list[str]:
     errs = []
     known = {"kev", "min_severity", "verdict", "labels", "groups", "hosts", "component_class", "min_epss", "eol", "watched",
              "min_distro_priority", "max_distro_priority", "reachable",
-             "exploit", "ruled_out_by_config"}
+             "exploit", "ruled_out_by_config", "reach"}
     sev = {"low", "medium", "high", "critical", "none", "unknown"}
     if not isinstance(p, dict):
         return ["policy must be an object"]
@@ -277,6 +284,11 @@ def validate_policy(p: dict) -> list[str]:
                 for k in (r.get("if") or {}):
                     if k not in known:
                         errs.append(f"{where}.{listname}[{i}]: unknown condition '{k}'")
+                rv = (r.get("if") or {}).get("reach")
+                if rv is not None and not set(rv if isinstance(rv, list) else [rv]) <= set(
+                        ("reachable", "unverified", "conditional", "unreachable", "not-exposed")):
+                    errs.append(f"{where}.{listname}[{i}]: reach must be reachable|unverified|conditional|"
+                                "unreachable|not-exposed")
                 if "exploit" in (r.get("if") or {}) and (r.get("if") or {})["exploit"] not in \
                         ("weaponized", "public", "scanner", "poc"):
                     errs.append(f"{where}.{listname}[{i}]: exploit must be weaponized|public|scanner|poc")
