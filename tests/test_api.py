@@ -296,6 +296,41 @@ class CycleTest(unittest.TestCase):
                 self.assertEqual(len([ln for ln in f.read().splitlines() if ln.strip()]), 1)
 
 
+    def test_cycle_notifies_every_open_escalation_once(self):
+        """All open escalations go out, not only the briefing's capped list; then nothing is re-sent."""
+        from fleetvuln import briefing
+        from fleetvuln.cycle import run_cycle
+        from fleetvuln.findings import Findings
+        with TempDir() as tmp:
+            db = make_db(tmp)
+            out = os.path.join(tmp, "notified.log")
+            config.apply(db, {"feeds": {"offline": True, "osv": {"enabled": False}, "nvd": {"enabled": False},
+                                        "kev": {"enabled": False}},
+                              "notify": {"sink": {"type": "command", "events": ["escalation"],
+                                                  "argv": ["sh", "-c", f"cat >> {out}; echo >> {out}"]}}}, HUMAN)
+            n = briefing.LIST_LIMIT + 7
+            fs = Findings(db)
+            for i in range(n):
+                fs.raise_escalation(HUMAN, f"decision {i} on syn-{i}.example.internal", "needs the owner")
+            r = run_cycle(db, tmp, feeds=False, log=lambda *a: None)
+            self.assertEqual(r["stats"]["notify"], {"channels": 1, "events": n, "sent": n, "failed": 0, "deferred": 0})
+            r = run_cycle(db, tmp, feeds=False, log=lambda *a: None)
+            self.assertEqual(r["stats"]["notify"]["sent"], 0)
+            with open(out) as f:
+                self.assertEqual(len([ln for ln in f.read().splitlines() if ln.strip()]), n)
+
+    def test_notify_stats_say_whether_a_channel_exists(self):
+        from fleetvuln import notify
+        with TempDir() as tmp:
+            db = make_db(tmp)
+            ev = [{"type": "escalation", "dedupe_key": "escalation:1", "title": "t"}]
+            self.assertEqual(notify.dispatch(db, {"notify": {}}, ev)["channels"], 0)
+            off = {"notify": {"x": {"type": "command", "argv": ["true"], "enabled": False}}}
+            self.assertEqual(notify.dispatch(db, off, ev), {"channels": 0, "events": 1, "sent": 0, "failed": 0,
+                                                            "deferred": 0})
+            on = {"notify": {"x": {"type": "command", "argv": ["true"]}}}
+            self.assertEqual(notify.dispatch(db, on, [])["channels"], 1)
+
 class CollectorTest(unittest.TestCase):
     def test_collector_runs_and_parses(self):
         from fleetvuln.inventory import parse_collector_output

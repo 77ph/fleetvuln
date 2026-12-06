@@ -61,8 +61,10 @@ def _next_attempt(attempts: int) -> str:
 def dispatch(db: Database, cfg: dict, events: list[dict], log=print, clock=time.monotonic) -> dict:
     from . import plugins
     channels = cfg.get("notify") or {}
-    if not channels or not events:
-        return {"sent": 0}
+    enabled = sum(1 for ch in channels.values() if isinstance(ch, dict) and ch.get("enabled", True))
+    # always the same shape: "sent 0" must say whether there was nothing to send or nowhere to send it
+    if not enabled or not events:
+        return {"channels": enabled, "events": len(events), "sent": 0, "failed": 0, "deferred": 0}
     impls = plugins.notifiers(cfg)
     sent = failed = deferred = 0
     started = clock()
@@ -106,4 +108,4 @@ def dispatch(db: Database, cfg: dict, events: list[dict], log=print, clock=time.
                           " VALUES(?,?,?,?,?,?) ON CONFLICT(dedupe_key, channel) DO UPDATE SET sent_at=excluded.sent_at,"
                           " status=excluded.status, attempts=excluded.attempts, next_attempt_at=excluded.next_attempt_at",
                           (key, name, now(), status, attempts, nxt))
-    return {"sent": sent, "failed": failed, "deferred": deferred}
+    return {"channels": enabled, "events": len(events), "sent": sent, "failed": failed, "deferred": deferred}
