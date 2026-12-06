@@ -14,6 +14,9 @@
 #   B <probe> <path> <owner|-> <output>       binary probe (owner '-' = unowned)
 #   C <name> <version> <path> <cpe> <detection> <class>   declared component
 #   L <ecosystem> <name> <version> <path>     language package
+#   F begin <kind> <path> <bytes>   a dependency lock file under a site root, line by line as 'X <line>'
+#   F installed <names>              what is actually installed next to it (vendor/, node_modules/)
+#   F end
 #   K begin <name> <image> <image-id> <network-mode> <published ports> <networks>
 #   ...  the lines of one running container (M os.*, P, W), read from its root filesystem
 #   K end
@@ -27,6 +30,7 @@
 #         FV_ECOSYSTEMS=1   also list Python packages (dist-info/egg-info)
 #         FV_EXTRA_DIRS="/srv/app/bin /u01/bin"   additional probe dirs
 #         FV_CONTAINERS=0   do not inventory running Docker/Podman containers
+#         FV_LOCKFILES=0    do not send dependency lock files found under site roots
 
 FV_VERSION=1
 LC_ALL=C
@@ -514,6 +518,47 @@ for app in $(printf '%s\n' "$APPS" | awk -F'\t' '$1 == "app" && $2 ~ /^[a-z0-9_-
     [ "$found" -gt 0 ] && APPFOUND="$APPFOUND $app:$found"
 done
 [ -n "$APPFOUND" ] && meta fact.apps.found "${APPFOUND# }"
+
+# ------------------------------------------------------------------ dependency lock files (site roots)
+# composer.lock, package-lock.json / npm-shrinkwrap.json, yarn.lock where a site or application lives: the server
+# reads them (JSON is not parsed here). Sent with what is installed beside them, since a locked package that is
+# not on disk is not there. At most 4 MB a file, 16 MB and 50 files in all.
+if [ "${FV_LOCKFILES:-1}" = 1 ]; then
+    LKSEEN=" "; LKN=0; LKB=0
+    # shellcheck disable=SC2086
+    for r in ${NGROOTS:-} /var/www /var/www/* /var/www/*/* /srv/www/* /srv/http /srv/* /srv/*/* /opt/* /opt/*/* \
+             /usr/share/nginx/html /home/*/public_html /home/*/www /home/*/app*; do
+        [ -d "$r" ] || continue
+        for d in "$r" "${r%/*}"; do
+            case "$d" in ''|/|/home|/opt|/srv|/var|/usr/share/nginx|*/node_modules/*|*/vendor/*) continue ;; esac
+            case "$LKSEEN" in *" $d "*) continue ;; esac
+            LKSEEN="$LKSEEN$d "
+            for lf in composer.lock package-lock.json npm-shrinkwrap.json yarn.lock; do
+                f="$d/$lf"
+                [ -f "$f" ] && [ -r "$f" ] || continue
+                sz=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
+                case "$sz" in ''|*[!0-9]*) continue ;; esac
+                if [ "$sz" -gt 4194304 ] || [ $((LKB + sz)) -gt 16777216 ] || [ "$LKN" -ge 50 ]; then
+                    warn "lock file not sent (size limits): $f ($sz bytes)"
+                    continue
+                fi
+                LKN=$((LKN + 1)); LKB=$((LKB + sz))
+                printf 'F\tbegin\t%s\t%s\t%s\n' "$lf" "$f" "$sz"
+                case "$lf" in
+                    composer.lock)
+                        [ -d "$d/vendor" ] && printf 'F\tinstalled\t%s\n' "$(cd "$d/vendor" 2>/dev/null &&
+                            for v in */*; do [ -d "$v" ] && printf '%s ' "$v"; done | head -c 200000)" ;;
+                    *)
+                        [ -d "$d/node_modules" ] && printf 'F\tinstalled\t%s\n' "$(cd "$d/node_modules" 2>/dev/null &&
+                            for v in * @*/*; do case "$v" in @*/*|[!@]*) [ -d "$v" ] && printf '%s ' "$v" ;; esac; done |
+                            head -c 200000)" ;;
+                esac
+                tr '\t\r' '  ' < "$f" | sed 's/^/X\t/'
+                printf '\nF\tend\n'
+            done
+        done
+    done
+fi
 
 # ------------------------------------------------------------------ declared components
 # /etc/fleetvuln/components.d/*.tsv:  name<TAB>version<TAB>path<TAB>cpe<TAB>detection<TAB>class

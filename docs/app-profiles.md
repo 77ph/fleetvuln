@@ -93,6 +93,21 @@ whether or not it is enabled. For `runtime php` the state is:
 
 Other runtimes are `unverified` until their wiring is read.
 
+## Dependency lock files
+
+Next to a site, its dependencies are often locked: `composer.lock` (PHP, OSV ecosystem Packagist),
+`package-lock.json`, `npm-shrinkwrap.json` and `yarn.lock` (npm). These need no profile. The collector looks in
+the nginx `root`s and the usual web and application directories (and the directory above each, where a Drupal-style
+`web/` root keeps its `composer.lock`) and sends each lock file as it is. The server parses it; JSON is not parsed
+on the host. Limits: 4 MB a file, 16 MB and 50 files a host. `FV_LOCKFILES=0` turns it off.
+
+A locked package counts only if it is installed beside the lock file (`vendor/<name>`, `node_modules/<name>`); the
+others are not on disk, and a collector warning gives their number. Installed development packages count like the
+rest: a test runner left in `vendor/` under a site root can be requested like any other file.
+
+A Packagist dependency is reached the way the PHP site is (nginx to a running PHP-FPM pool). How a Node application is
+served is not read yet, so an npm dependency on an internet-facing host with a public web listener is `unverified`.
+
 ## Adding a profile
 
 1. Write `fleetvuln/data/apps/<name>.app`. Check the marker and the version file against a real release.

@@ -116,6 +116,7 @@ gets a warning; inventory its image instead (`reachability = { method = "docker"
 | `nginx.proxy` | hand-off: the addresses nginx forwards to (upstream names resolved; `variable` when set at run time) |
 | `nginx.features`, `nginx.conf_files` | optional nginx modules switched on |
 | `kmod.*` | network kernel modules: loaded, built in, loadable, blocked or absent |
+| dependency lock files (`F` blocks) | Packagist and npm packages installed under site roots |
 | running containers (`K` blocks) | each container's packages, published ports and networks |
 
 Run the collector as root (or through sudo) so listeners are attributed to processes. Without root, services are
