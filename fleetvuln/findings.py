@@ -205,6 +205,10 @@ class Findings:
             expl["notes"] = expl["notes"] + [
                 "known exploited (KEV), but this host's configuration rules it out (" + ev.weak_evidence + "): "
                 "not an incident while it stays so; enabling the feature or the module makes it one (ruled out)"]
+        elif ev.verdict != "not-affected" and ctx["kev"] and ctx["reachable"]()[2] == "unreachable":
+            expl["notes"] = expl["notes"] + [
+                "known exploited (KEV), but the collected facts show no path from the internet to it here: not an "
+                "incident while that holds; it becomes one if the component starts facing the internet (ruled out)"]
         if ev.verdict != "not-affected" and ctx.get("exploit"):
             from .feeds.exploits import signals_for
             sig = signals_for(self.db, ev.vuln_id, 3)
