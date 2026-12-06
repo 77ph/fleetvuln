@@ -299,7 +299,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         BUILTIN=$(sed 's|.*/||; s|\.ko.*||' "/lib/modules/$KREL/modules.builtin" 2>/dev/null | tr - _)
         # protocol modules a socket() autoloads, then network code loaded only when the host is set up to use it
         for m in sctp dccp tipc rds libceph ceph rbd x25 batman_adv drbd nvmet_tcp nvmet_rdma nvme_tcp nvme_rdma \
-                 ib_core ib_isert ib_srpt rdma_rxe siw usbip_core ocfs2 dlm vxlan ip_vs geneve l2tp_core openvswitch \
+                 ib_core ib_isert ib_srpt rdma_rxe siw rtrs_core rtrs_server rtrs_client rnbd_server rnbd_client usbip_core ocfs2 dlm vxlan ip_vs geneve l2tp_core openvswitch \
                  nfsd ksmbd cifs wireguard; do
             st=absent
             mre=$(printf '%s' "$m" | sed 's/_/[-_]/g')
