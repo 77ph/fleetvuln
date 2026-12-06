@@ -59,7 +59,8 @@ it is verified. Status: **done** (implemented and tested), **partial** (works, w
 ## Known gaps (scheduled work)
 
 * Language-ecosystem collection covers Python packages (`FV_ECOSYSTEMS=1`) and Packagist/npm lock files
-  under site roots; Maven/Go binaries, jar scanning and lock files inside containers are not collected yet
+  under site roots and inside running containers (with pip-installed Python packages there); Maven/Go binaries and
+  jar scanning are not collected yet
   (the correlation side already supports OSV ecosystems).
 * Debian's security tracker JSON (explicit `not-affected` statements for a release) is not a source
   yet; until it is, a Debian release with *no* OSV row for a package falls back to the graded

@@ -23,13 +23,16 @@ def text(host_web=True, db_net="syn-net", proxy=None):
     if proxy is not None:
         lines += ["M\tfact.nginx.conf_files\t3", f"M\tfact.nginx.proxy\t{proxy}"]
     lines += [
-        "K\tbegin\tsyn-web\tsyn/web:1\tsha256:aaa\tbridge\t0.0.0.0|8080|80/tcp :::|8080|80/tcp \tbridge| ",
+        "K\tbegin\tsyn-web\tsyn/web:1\tsha256:aaa\tbridge\t0.0.0.0|8080|80/tcp :::|8080|80/tcp \tbridge| \t/app",
         "M\tos.id\talpine", "M\tos.version_id\t3.20.3", "M\tos.pretty\tAlpine Linux v3.20", "M\tfact.container\t1",
         "P\tapk\tnginx\t1.26.2-r0\tnginx\tx86_64", "P\tapk\tbusybox\t1.36.1-r29\tbusybox\tx86_64",
         "K\tend",
         f"K\tbegin\tsyn-db\tsyn/db:1\tsha256:bbb\t{db_net}\t\t{db_net}| ",
         "M\tos.id\tdebian", "M\tos.version_id\t12", "M\tfact.container\t1",
         "P\tdeb\tpostgresql-15\t15.5-0+deb12u1\tpostgresql-15\tamd64",
+        "L\tPyPI\tDjango\t4.2.1\t/usr/local/lib/python3.11/site-packages",
+        "F\tbegin\tpackage-lock.json\t/app/package-lock.json\t60", "F\tinstalled\tlodash ",
+        "X\t{\"lockfileVersion\": 3, \"packages\": {\"node_modules/lodash\": {\"version\": \"4.17.15\"}}}", "F\tend",
         "K\tend",
         "K\tbegin\t../evil\tx\tx\tbridge\t\t", "P\tdeb\tsyn-x\t1\tsyn-x\tamd64", "K\tend"]
     return "\n".join(lines) + "\n"
@@ -47,6 +50,10 @@ class ParseTest(unittest.TestCase):
         # the host's own packages do not include a container's
         self.assertNotIn("postgresql-15", {c["name"] for c in m["components"]})
         self.assertTrue(any("unusable name" in w for w in m["warnings"]))
+        self.assertEqual(web["workdir"], "/app")
+        db = m["containers"][1]["manifest"]["components"]
+        self.assertEqual(sorted((c.get("ecosystem"), c["name"]) for c in db if c["class"] == "ecosystem"),
+                         [("PyPI", "Django"), ("npm", "lodash")])
 
     def test_push_restriction_reaches_containers(self):
         m = inventory.parse_inventory_text(text())
@@ -124,6 +131,7 @@ class EndToEndTest(unittest.TestCase):
         o = OSVSource(db, {}, Fetcher(offline=True), tmp)
         o.import_record(osv("ALPINE-CVE-2099-7501", ["CVE-2099-7501"], [aff("Alpine:v3.20", "nginx", fixed="1.26.3-r0")],
                             severity=NET))
+        o.import_record(osv("GHSA-syn-7503", ["CVE-2099-7503"], [aff("PyPI", "django", fixed="4.2.2")], severity=NET))
         o.import_record(osv("DEBIAN-CVE-2099-7502", ["CVE-2099-7502"], [aff("Debian:12", "postgresql-15", fixed="15.6-0+deb12u1")],
                             severity=NET))
         o.mark_families_synced()
@@ -152,6 +160,10 @@ class EndToEndTest(unittest.TestCase):
             p = f[("syn-dock/syn-db", "CVE-2099-7502")]
             self.assertEqual(self.state(p), "unverified")  # the host's public nginx may forward to it
             self.assertIn("may forward", loads(p["explanation"])["reachability"]["why"])
+            # the application's dependencies in a container input reaches: open
+            d = f[("syn-dock/syn-db", "CVE-2099-7503")]
+            self.assertEqual(self.state(d), "unverified")
+            self.assertIn("a dependency of the application the container runs", loads(d["explanation"])["reachability"]["why"])
             # nothing from a container lands on the host itself
             self.assertFalse([k for k in f if k[0] == "syn-dock"])
 
@@ -161,6 +173,7 @@ class EndToEndTest(unittest.TestCase):
             p = f[("syn-dock/syn-db", "CVE-2099-7502")]
             self.assertEqual(self.state(p), "unreachable")
             self.assertNotEqual(p["priority"], "P1")
+            self.assertEqual(self.state(f[("syn-dock/syn-db", "CVE-2099-7503")]), "unreachable")
 
     def test_nginx_forwards_elsewhere(self):
         with TempDir() as tmp:

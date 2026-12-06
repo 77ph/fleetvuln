@@ -107,6 +107,13 @@ When the host's only public web server is nginx and every target it forwards to 
 reaches is `isolated`. `via-container` and `via-host-proxy` stay open because the routes of a proxy container and of
 web servers other than nginx are not read yet: a route that cannot be ruled out is not closed.
 
+Inside a container the collector also reads the application's own dependencies: lock files (as on the host, see
+`docs/app-profiles.md#dependency-lock-files`) in its working directory and the usual application directories, and
+Python packages pip installed (`/usr/local/lib/python3*`, virtualenvs under `/opt`, `/app`, `/usr/src/app`). A
+dependency of the application a container runs is in the request path whenever input gets into the container: it is
+`unverified` on any open route and `unreachable` when the container is `isolated` or has no network. At most 20 lock
+files and 8 MB a container, 32 MB for all containers.
+
 rpm databases inside containers are not read: querying one can create lock files in the container. Such a container
 gets a warning; inventory its image instead (`reachability = { method = "docker", image = … }`).
 
@@ -130,7 +137,7 @@ matched by their usual ports and the result is `unverified`.
 - **The web application layer.** Applications and their extensions are found by profiles
   (`docs/app-profiles.md`). Next: tie each site root to the nginx `server` block that serves it.
 - **Proxy routes** of a proxy container (Traefik, Caddy, nginx in a container) and of Apache/HAProxy on the host,
-  so `via-container` and `via-host-proxy` become decided per container. Also: rpm databases and language packages inside containers,
+  so `via-container` and `via-host-proxy` become decided per container. Also: rpm databases inside containers,
   Kubernetes (containerd through `crictl`), rootless Podman of other users.
 - **Loaded PHP extensions** per fpm pool, so an extension that is installed but not loaded is not counted as
   reached.
