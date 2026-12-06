@@ -1,0 +1,103 @@
+# Application profiles
+
+Web applications such as WordPress, Drupal or Nextcloud are files under a site root, not packages. fleetvuln does
+not hard-code them. It reads **application profiles**: short declarative files that describe
+- what an application looks like on disk;
+- where it writes its version;
+- where its extensions live;
+- how vulnerability records name them.
+
+The catalog ships in `fleetvuln/data/apps/*.app` and grows by adding a file. An administrator can add their own
+profiles, and declare where their applications live, on the host in `/etc/fleetvuln/apps.d/*.app`.
+
+## Where each part runs
+
+- **The collector** executes the parts it needs: marker, subdirectories, version, component, extensions,
+  instances. It runs only six fixed extractors, with paths relative to the site root that may not leave it.
+  It is read-only and bounded: at most 50 sites per application, and at most 300 entries per extension
+  directory.
+- **The server** reads the same files for the rest: how NVD and CNA records name the extensions, and which runtime
+  serves the application (for reachability).
+- **Delivery:** on `ssh`, `local` and `docker` collection, the server sends the catalog with the collector
+  (`FV_APPS=…` after its first line). `collect.sh` itself does not change when the catalog grows.
+  `fleetvuln collect --print-script` prints the same thing for push hosts.
+
+## Format
+
+One directive per line, with fields separated by a TAB. `#` starts a comment. Quotes and control characters are
+not allowed. `apps.parse()` validates a profile, and a test loads the whole catalog.
+
+| Directive | Fields | Meaning |
+|---|---|---|
+| `app` | name | starts a profile (`[a-z0-9_-]`) |
+| `title` | text | display name |
+| `marker` | relative path | a file whose presence identifies a site root |
+| `subdir` | relative path | also look in `<root>/<subdir>` (repeatable) |
+| `search` | absolute glob | extra places to look (repeatable). nginx `root` directives and the usual web directories are always searched |
+| `version` | extractor, relative file, field | where the application's version is written |
+| `component` | `cpe` vendor:product, or `ecosystem` name [package] | how vulnerability records name the application itself |
+| `runtime` | `php`, `proxy`, `static` or `unknown` | how a request reaches it (reachability) |
+| `ext` | ecosystem, directory glob, extractor, file glob, version field [, title field] | extensions: each entry under the glob (a directory, or a single file matching the file glob) is one component of that ecosystem, named by its directory or file name (the slug) |
+| `cna-collection` | ecosystem, text | a CNA record whose `collectionURL` contains the text names an extension of this ecosystem by its `packageName` |
+| `cpe-target-sw` | value, ecosystem | an NVD CPE with this `target_sw` is an extension of this ecosystem |
+| `ref-slug` | ecosystem, regex | a reference URL matching the regex names the extension's slug (group 1) |
+| `text-kind` | ecosystem, regex | a description matching the regex is about an extension of this ecosystem |
+
+The extractors read the version the way the application itself writes it:
+
+| Extractor | Reads | Example |
+|---|---|---|
+| `php-assign` | `$field = '1.2.3';` | WordPress `wp-includes/version.php`, `wp_version` |
+| `php-const` | `const FIELD = '1.2.3'` or `define('FIELD', '1.2.3')` | Drupal `VERSION`, MediaWiki `MW_VERSION` |
+| `header` | `Field: 1.2.3` in the first 60 lines (comment markers allowed) | WordPress plugin `Version` |
+| `json` | `"field": "1.2.3"` | `composer.json`, `package.json` |
+| `xml-tag` | `<field>1.2.3</field>` | Joomla manifest `version` |
+| `line` | the first line | a `VERSION` file |
+
+## Declaring where an application lives
+
+Searching finds the usual layouts. For anything else, the administrator (or the AI agent operating fleetvuln)
+declares instances on the host:
+
+```
+# /etc/fleetvuln/apps.d/local.app
+instance	wordpress	/srv/sites/shop
+instance	mediawiki	/opt/wiki
+```
+
+A declared instance whose marker is missing is reported as a collector warning, so a stale declaration does not
+pass silently. A profile for an application not in the catalog can go in the same directory. Better still,
+contribute it to the catalog.
+
+## Matching
+
+- **The application itself** matches like any other upstream component: by its CPE (or its OSV ecosystem). The
+  remediation is `upgrade-application`.
+- **Extensions** have no CPE of their own that fleetvuln can predict. The NVD records it already holds are
+  re-keyed by slug with the profile's rules (`apps.rekey`): a CNA `packageName` in the profile's collection, else
+  the one slug the record's references name, else the CPE product with `_` read as `-`. Records stored before a
+  catalog change are re-keyed once at the next NVD sync.
+
+There is no new source and no new outbound destination. Some extension vulnerabilities have no NVD data yet
+(NVD's backlog), and those are not matched. A slug-keyed feed would close that gap, and each such feed is an owner
+decision.
+
+## Reachability
+
+From the attacker's side every file under a site root can be requested directly, so an installed extension counts
+whether or not it is enabled. For `runtime php` the state is:
+- `reachable` when a public web listener serves the host and nginx hands PHP requests to a running pool;
+- `unreachable` when no public web listener serves it, nginx passes nothing to FastCGI, or every pool it passes
+  to is down;
+- `unverified` when the wiring is unknown.
+
+Other runtimes are `unverified` until their wiring is read.
+
+## Adding a profile
+
+1. Write `fleetvuln/data/apps/<name>.app`. Check the marker and the version file against a real release.
+2. Add a test in `tests/test_app_profiles.py` with a synthetic site: the marker, the version file and one
+   extension.
+3. Run the collector against that site in a container under dash, bash and busybox sh.
+
+A profile changes what the collector reads on every host and how findings are matched, so it needs the owner.

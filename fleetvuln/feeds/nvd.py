@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
 
 from ..db import dumps, loads, now, parse_ts
+from .. import apps
 from .base import FeedError, Source, shrinks
 
 API = "https://services.nvd.nist.gov/rest/json/cves/2.0"
@@ -30,7 +31,8 @@ def parse_cpe(cpe: str) -> Optional[dict]:
     p = cpe.split(":")
     if len(p) < 6 or p[0] != "cpe" or p[1] != "2.3":
         return None
-    return {"part": p[2], "vendor": p[3], "product": p[4], "version": p[5], "update": p[6] if len(p) > 6 else "*"}
+    return {"part": p[2], "vendor": p[3], "product": p[4], "version": p[5], "update": p[6] if len(p) > 6 else "*",
+            "target_sw": p[10] if len(p) > 10 else "*"}
 
 
 def _cpe_rows(cve: dict) -> list[dict]:
@@ -49,6 +51,8 @@ def _cpe_rows(cve: dict) -> list[dict]:
                 row = rows.setdefault(key, {"kind": "upstream", "ecosystem": "cpe", "package": key, "scheme": "generic",
                                             "ranges": [], "versions": [], "status": "affected",
                                             "meta": {"part": c["part"], "conditional": False}})
+                if c["target_sw"] not in ("*", "-", ""):
+                    row["meta"]["target_sw"] = c["target_sw"]  # the platform an extension runs on
                 if conf_and:
                     row["meta"]["conditional"] = True  # applies only in combination with another platform
                 has_range = any(k in m for k in ("versionStartIncluding", "versionStartExcluding",
@@ -106,7 +110,9 @@ def _cna_rows(cve: dict) -> list[dict]:
             rows.append({"kind": "cna", "ecosystem": "cna", "package": prod, "scheme": "generic", "ranges": ranges,
                          "versions": versions[:500], "status": "affected",
                          "meta": {"vendor": a.get("vendor"), "product": a.get("product"),
-                                  "default_status": a.get("defaultStatus")}})
+                                  "default_status": a.get("defaultStatus"),
+                                  **({"package_name": a["packageName"], "collection_url": a.get("collectionURL")}
+                                     if a.get("packageName") else {})}})
     return rows
 
 
@@ -129,6 +135,7 @@ def normalize(cve: dict) -> tuple[str, list[dict], dict]:
               "refs": [r["url"] for r in (cve.get("references") or [])[:20] if r.get("url")]}
     fields.update(_metrics(cve))
     rows = _cpe_rows(cve) + _cna_rows(cve)
+    rows += apps.rekey(rows, fields["summary"], fields["refs"])  # application extensions (data/apps profiles)
     return cve["id"], rows, fields
 
 
@@ -153,6 +160,7 @@ class NVDSource(Source):
         return changed
 
     def import_dir(self, path: str, log=print) -> dict:
+        apps.rekey_backfill(self.db, log)
         files = sorted(glob.glob(os.path.join(path, "*.json"))) if os.path.isdir(path) else [path]
         n = changed = 0
         for f in files:
@@ -164,6 +172,7 @@ class NVDSource(Source):
         return {"records": n, "changed": changed}
 
     def sync(self, full: bool = False, log=print) -> dict:
+        apps.rekey_backfill(self.db, log)  # records stored before (or under an older) application catalog
         st = self.state()
         cursor = None if full else st.get("cursor")
         key = os.environ.get("FLEETVULN_NVD_API_KEY") or self.cfg.get("api_key")

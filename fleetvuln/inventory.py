@@ -194,8 +194,12 @@ def parse_collector_output(text: str) -> dict:
                               "version": f[2], "path": f[3] if len(f) > 3 else "",
                               "cpe": f[4] if len(f) > 4 else "", "detection": f[5] if len(f) > 5 and f[5] else "host manifest"})
             elif t == "L":
-                comps.append({"class": "ecosystem", "ecosystem": f[1], "name": f[2], "version": f[3],
-                              "path": f[4] if len(f) > 4 else "", "detection": "language package metadata"})
+                c = {"class": "ecosystem", "ecosystem": f[1], "name": f[2], "version": f[3],
+                     "path": f[4] if len(f) > 4 else "", "detection": "language package metadata"}
+                if len(f) > 6 and f[6].strip():  # an application's extension, found by its profile
+                    c["detection"] = f"app profile {f[6].strip()[:40]} (extension)"
+                    c["extra"] = {"app": f[6].strip()[:40], "title": f[5].strip()[:200]}
+                comps.append(c)
             elif t == "S":
                 if len(listeners) < MAX_LISTENERS:
                     listeners.append({"proto": f[1][:8], "address": f[2][:64], "port": int(f[3]),
@@ -478,7 +482,8 @@ def component_key(c: dict) -> str:
 def _enrich_component(c: dict) -> dict:
     c = dict(c)
     c.setdefault("version", "")
-    if c["class"] in ("source-build", "firmware", "kernel") or (c["class"] == "package" and not c.get("source_name")):
+    if c["class"] in ("source-build", "firmware", "kernel", "application") or (
+            c["class"] == "package" and not c.get("source_name")):
         ident = upstream_identity(c.get("upstream") or c["name"])
         c.setdefault("upstream", ident["upstream"])
         if not c.get("cpe") and ident["cpe"]:
@@ -507,7 +512,7 @@ def resolve_host_id(db: Database, manifest: dict, host_id: Optional[str] = None)
 
 # what a push collector (inventory-only token) may assert about its host: observations, not decisions
 PUSH_FACTS_ALLOWED = {"container"}
-PUSH_FACT_PREFIXES_ALLOWED = ("kmod.", "nginx.", "php.")  # observations of the host's own state
+PUSH_FACT_PREFIXES_ALLOWED = ("kmod.", "nginx.", "php.", "apps.")  # observations of the host's own state
 
 
 def restrict_push_manifest(manifest: dict) -> dict:
@@ -606,7 +611,7 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
         facts = loads(old["facts"], {}) if old else {}
         exp = _clean_exposure(manifest.get("exposure"))
         if exp is not None:  # a collector that reports exposure reports all of it: drop what it no longer sees
-            facts = {k: v for k, v in facts.items() if not k.startswith(("kmod.", "nginx.", "php."))}
+            facts = {k: v for k, v in facts.items() if not k.startswith(("kmod.", "nginx.", "php.", "apps."))}
             facts["exposure"] = dict(exp, at=now())
         elif manifest.get("collector"):
             facts.pop("exposure", None)  # collected without it (FV_EXPOSURE=0, an older collector)

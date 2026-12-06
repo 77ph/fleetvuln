@@ -26,9 +26,18 @@ from .db import Actor, Database, SYSTEM, loads, now
 COLLECTOR = os.path.join(os.path.dirname(__file__), "collectors", "collect.sh")
 
 
-def collector_script() -> str:
+def collector_script(with_apps: bool = True) -> str:
+    """The collector as hosts receive it: collect.sh with the application-profile catalog (FV_APPS) set after
+    its first line. collect.sh itself is unchanged; the catalog is data (fleetvuln/data/apps, docs/app-profiles.md)."""
     with open(COLLECTOR, encoding="utf-8") as f:
-        return f.read()
+        script = f.read()
+    if not with_apps:
+        return script
+    from .apps import collector_preamble
+    head, sep, rest = script.partition("\n")
+    if head.startswith("#!"):
+        return head + sep + collector_preamble() + rest
+    return collector_preamble() + script
 
 
 def _run(cmd: list[str], timeout: int, stdin: Optional[str] = None) -> str:
