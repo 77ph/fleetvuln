@@ -90,6 +90,13 @@ CREATE TABLE IF NOT EXISTS vulns (
   seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_vuln_seq ON vulns(seq);
+-- exploit availability per CVE (feeds/exploits.py): public attack code, scanners, claimed proofs of concept
+CREATE TABLE IF NOT EXISTS signals (
+  vuln_id TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL,
+  title TEXT, published TEXT, first_seen TEXT NOT NULL,
+  PRIMARY KEY (vuln_id, source, ref)
+);
+CREATE INDEX IF NOT EXISTS ix_signals_source ON signals(source);
 CREATE INDEX IF NOT EXISTS ix_vuln_pub ON vulns(published);
 CREATE TABLE IF NOT EXISTS revoked_sessions (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL);
 
@@ -309,6 +316,11 @@ class Database:
         if "scope" not in cols:  # migration: policy escalations per remediation unit, reopened on new findings
             self.conn.execute("ALTER TABLE escalations ADD COLUMN scope TEXT")
             self.conn.execute("ALTER TABLE escalations ADD COLUMN reopens INTEGER NOT NULL DEFAULT 0")
+            self.conn.commit()
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(vulns)")}
+        if "exploit" not in cols:  # migration: strongest public exploit signal (feeds/exploits.py)
+            self.conn.execute("ALTER TABLE vulns ADD COLUMN exploit TEXT")
+            self.conn.execute("ALTER TABLE vulns ADD COLUMN exploit_first_seen TEXT")
             self.conn.commit()
         with self.tx() as c:
             c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))

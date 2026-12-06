@@ -177,6 +177,14 @@ Each finding on an internet-facing host says why in its explanation notes ("reac
 follow the listeners on the next cycle. A policy that still uses `labels: {exposure: internet}` in its rules keeps
 the old behaviour: every finding on the host.
 
+**Public attack code.** The `exploit` level of a vulnerability is the strongest public attack code found for
+it: `weaponized` (a Metasploit exploit module), `public` (an Exploit Database entry), `scanner` (a nuclei
+template or a Metasploit auxiliary module: it can be found and hit at internet scale), `poc` (a GitHub
+repository claiming a proof of concept; unverified, some are fake or malicious). By default a high-severity
+affected finding that is reachable from the internet with `public` or stronger code is P1. The note
+"public attack code: … (exploit)" names the sources. A PoC alone changes no priority: it says someone claims
+one. The level never changes a verdict.
+
 Raise your own when a decision is the human's: `POST /api/v1/escalations {subject, reason,
 finding_id}`. Clear them with a reason once handled; these are never answered automatically.
 

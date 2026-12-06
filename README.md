@@ -128,7 +128,9 @@ language ecosystems), the Debian security tracker's per-release triage (why a re
 Canonical's VEX archive (ignored, deferred, needs triage, not affected), Red Hat CSAF/VEX statements for
 the RHEL family (affected, fix deferred, will not fix, not affected; every update signature-verified,
 [docs](docs/feeds-redhat-vex.md)), NVD API 2.0 (CPE ranges and CNA data; key optional), CISA KEV, FIRST EPSS
-(optional), and your own OSV-format advisories from local directories (vendor bulletins,
+(optional), public exploit availability (Metasploit modules, the Exploit Database index, nuclei
+templates, PoC-in-GitHub: a weaponized or published exploit makes a reachable high-severity finding P1), and
+your own OSV-format advisories from local directories (vendor bulletins,
 appliances, in-house findings). New sources are plugins (`fleetvuln.sources` entry point).
 
 ## Relation to OpenCVE and CVE-Notifier

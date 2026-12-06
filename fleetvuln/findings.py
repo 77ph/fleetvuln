@@ -197,6 +197,12 @@ class Findings:
             if why:  # internet-facing host: say whether this finding is reachable from there (policy 'reachable')
                 expl["notes"] = expl["notes"] + [("reachable from the internet: " if ok else "not reachable from the "
                                                   "internet: ") + why + " (reachability)"]
+        if ev.verdict != "not-affected" and ctx.get("exploit"):
+            from .feeds.exploits import signals_for
+            sig = signals_for(self.db, ev.vuln_id, 3)
+            expl["notes"] = expl["notes"] + [
+                f"public attack code: {ctx['exploit']} ("
+                + ", ".join(f"{x['source']} {x['ref']}" for x in sig) + ") (exploit)"]
         prio = priority(eff, ctx) if ev.verdict != "not-affected" else "below-threshold"
         ts = now()
         with self.db.tx() as c:
@@ -615,7 +621,7 @@ class Findings:
                      and "kernel_subsystem_absent_cap" not in n and "module_not_loadable_cap" not in n
                      and "feature_off_cap" not in n and "distro_no_dsa_cap" not in n
                      and "vendor_low_impact_cap" not in n and "distro_rating_max_steps" not in n
-                     and not n.endswith("(reachability)")]
+                     and not n.endswith("(reachability)") and not n.endswith("(exploit)")]
             ev = Evaluation(f["vuln_id"], f["verdict"], f["strategy"], expl.get("confidence", "high"), expl.get("rule", ""),
                             expl.get("checks", []), expl.get("evidence", []), notes, f["fix_version"],
                             loads(f["remediation"]), expl.get("basis_verdict"), expl.get("distro_rating"),

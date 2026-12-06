@@ -78,6 +78,13 @@ def _sync_feeds_locked(db: Database, cfg: dict, workdir: str, only: Optional[lis
                           (f"feed_breaker:{name}", dumps(brk)))
             else:
                 c.execute("DELETE FROM meta WHERE key=?", (f"feed_breaker:{name}",))
+    try:  # vulnerabilities first seen in this sync get the exploit level their CVE already has
+        from .feeds.exploits import refresh_levels
+        n = refresh_levels(db)
+        if n:
+            log(f"exploit levels: {n} vulnerabilities changed")
+    except Exception as e:  # never fail the sync on it
+        log(f"exploit levels: {e}")
     return results
 
 

@@ -73,6 +73,8 @@ URL_HOSTS = {
     "salsa.debian.org",            # Debian security tracker data/CVE/list (owner, 2026-12-05)
     "security.access.redhat.com",  # Red Hat CSAF/VEX (owner, 2026-12-05)
     "security-metadata.canonical.com",  # Ubuntu VEX (owner, 2026-12-06)
+    "raw.githubusercontent.com",   # exploit indexes: Metasploit, nuclei-templates, PoC-in-GitHub (owner, 2026-12-06)
+    "gitlab.com",                  # Exploit Database index files_exploits.csv (owner, 2026-12-06)
     "fleetvuln.example",  # documentation placeholder
 }
 

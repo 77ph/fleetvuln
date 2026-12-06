@@ -13,6 +13,8 @@ must *all* hold:
   groups: [str] (any)           component_class: str | [str]
   min_epss: 0.0-1.0             eol: true|false
   watched: true|false           hosts: [host ids]
+  exploit: weaponized|public|scanner|poc -- public attack code of at least this strength exists (feeds/exploits.py:
+      a Metasploit exploit module > a published exploit > a scanner template or attack tool > a claimed PoC)
   reachable: true|false -- reachable from the internet: the host's exposure is internet (its label, else what its
       listeners show), the flaw is network-exploitable or unscored, and the component listens on a public address
       or is reached through the host's public listeners (exposure.reachable)
@@ -51,6 +53,8 @@ DEFAULT_POLICY: dict = {
         "priority_rules": [
             {"if": {"kev": True, "verdict": ["affected", "possibly-affected"]}, "priority": "P1"},
             {"if": {"min_severity": "critical", "reachable": True}, "priority": "P1"},
+            {"if": {"min_severity": "high", "reachable": True, "exploit": "public", "verdict": "affected"},
+             "priority": "P1"},
             {"if": {"min_severity": "critical"}, "priority": "P2"},
             {"if": {"min_severity": "high", "reachable": True}, "priority": "P2"},
             {"if": {"watched": True}, "priority": "P2"},
@@ -158,6 +162,11 @@ def cond_holds(cond: dict, ctx: dict) -> bool:
         elif k == "watched":
             if bool(ctx.get("watched")) != bool(v):
                 return False
+        elif k == "exploit":
+            from .feeds.exploits import RANK
+            have = ctx.get("exploit")
+            if have not in RANK or v not in RANK or RANK[have] > RANK[v]:
+                return False
         elif k == "reachable":
             if bool(ctx["reachable"]()[0]) != bool(v):
                 return False
@@ -200,7 +209,8 @@ def finding_context(host, comp, vuln, verdict: str, effective_severity: str, eff
             "host_id": host["id"], "component_class": comp["class"] if comp is not None else None,
             "epss": vuln["epss"] if vuln is not None else None, "eol": bool(host["eol"]),
             "watched": is_watched(eff, comp, vuln["id"] if vuln is not None else ""),
-            "distro_priority": distro_priority, "reachable": _reachability(host, comp, vuln)}
+            "distro_priority": distro_priority, "reachable": _reachability(host, comp, vuln),
+            "exploit": (vuln["exploit"] if vuln is not None and "exploit" in vuln.keys() else None)}
 
 
 def _reachability(host, comp, vuln):
@@ -234,7 +244,8 @@ def validate_policy(p: dict) -> list[str]:
     """Return a list of problems (empty == valid)."""
     errs = []
     known = {"kev", "min_severity", "verdict", "labels", "groups", "hosts", "component_class", "min_epss", "eol", "watched",
-             "min_distro_priority", "max_distro_priority", "reachable"}
+             "min_distro_priority", "max_distro_priority", "reachable",
+             "exploit"}
     sev = {"low", "medium", "high", "critical", "none", "unknown"}
     if not isinstance(p, dict):
         return ["policy must be an object"]
@@ -255,6 +266,9 @@ def validate_policy(p: dict) -> list[str]:
                 for k in (r.get("if") or {}):
                     if k not in known:
                         errs.append(f"{where}.{listname}[{i}]: unknown condition '{k}'")
+                if "exploit" in (r.get("if") or {}) and (r.get("if") or {})["exploit"] not in \
+                        ("weaponized", "public", "scanner", "poc"):
+                    errs.append(f"{where}.{listname}[{i}]: exploit must be weaponized|public|scanner|poc")
                 for k in ("min_distro_priority", "max_distro_priority"):
                     if k in (r.get("if") or {}) and (r.get("if") or {})[k] not in ("low", "medium", "high", "critical"):
                         errs.append(f"{where}.{listname}[{i}]: {k} must be low|medium|high|critical")
