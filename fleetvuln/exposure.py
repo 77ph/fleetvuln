@@ -278,7 +278,8 @@ def _container_reach(comp, names: set, route: str, why: str, data: dict) -> tupl
 def container_routes(parent_facts: dict, by_label: bool, containers: list) -> dict:
     """{container name: (route, why)}: how input from the internet can reach each running container, judged from
     the host. 'published' (a port on a public address; or any non-loopback one when an operator label says the host
-    is reached through NAT), 'via-container' (a network shared with a published container, which may route to it),
+    is reached through NAT), 'proxied' (nginx on the host forwards to it), 'via-container' (a network shared with
+    a published container, which may route to it),
     'via-host-proxy' (a public web server on the host may forward to it), 'host-network', 'shared-netns',
     'isolated' or 'no-network'. A route that cannot be ruled out stays open."""
     e = _host_exposure(parent_facts)
@@ -289,6 +290,28 @@ def container_routes(parent_facts: dict, by_label: bool, containers: list) -> di
     host_web = [x for x in e["listeners"] if (x["reach"] == "public" or (by_label and x["reach"] == "private"))
                 and (_listener_names(x) & web_names or (not (x.get("exe") or x.get("process")) and x.get("port") in web_ports))
                 and not _listener_names(x) & {"docker-proxy", "rootlessport", "conmon"}]
+    # nginx's forwarding targets (collectors since proxy targets); None: not collected, so any web server may forward
+    proxy = parent_facts.get("nginx.proxy")
+    targets = None if proxy is None else str(proxy).split()
+    nginx_web = [x for x in host_web if "nginx" in _listener_names(x)]
+    other_web = [x for x in host_web if x not in nginx_web]
+    local_names = {"127.0.0.1", "localhost", "0.0.0.0", "::1", "::"} | set(addrs)
+    host_may_forward = bool(other_web) or (bool(nginx_web) and (
+        targets is None or any(t in ("variable", "unresolved") for t in targets)))
+    forwarder = (other_web or nginx_web)[:1]
+
+    def proxied_to(c) -> Optional[str]:
+        ips = {n.get("ip") for n in c.get("networks") or [] if n.get("ip")}
+        hports = {p["port"] for p in c.get("ports") or []}
+        for t in targets or []:
+            h, _, port = t.rpartition(":")
+            h = h[1:-1] if h.startswith("[") and h.endswith("]") else h
+            if not port.isdigit():
+                continue
+            if h in ips or h == c["name"] or (h in local_names and int(port) in hports):
+                return t
+        return None
+
     out, pending = {}, []
     for c in containers:
         nm = c.get("network_mode") or ""
@@ -321,6 +344,10 @@ def container_routes(parent_facts: dict, by_label: bool, containers: list) -> di
                 out[c["name"]] = ("shared-netns", f"the container shares the network of another container ({ref[:12]})"
                                                   + (f": {r[1]}" if r else ", which is not resolved here"))
             continue
+        t = proxied_to(c)
+        if t:
+            out[c["name"]] = ("proxied", f"no public port of its own, but nginx on the host forwards to it ({t})")
+            continue
         mine = {n["name"] for n in c.get("networks") or []}
         peer = next((x for x in containers if x["name"] != c["name"] and out.get(x["name"], ("",))[0] == "published"
                      and mine & {n["name"] for n in x.get("networks") or []}), None)
@@ -328,12 +355,15 @@ def container_routes(parent_facts: dict, by_label: bool, containers: list) -> di
             shared = sorted(mine & {n["name"] for n in peer.get("networks") or []})[0]
             out[c["name"]] = ("via-container", f"no public port of its own, but it shares network {shared} with "
                                                f"{peer['name']}, which is published and may route to it")
-        elif host_web:
+        elif host_may_forward:
             out[c["name"]] = ("via-host-proxy", f"no public port of its own, but a public web server on the host "
-                                                f"({describe(host_web[0])}) may forward to it")
+                                                f"({describe(forwarder[0])}) may forward to it" + (
+                                                    "" if other_web or targets is None else
+                                                    " (a forwarding target is set at run time)"))
         else:
             out[c["name"]] = ("isolated", "nothing publishes the container on a public address, no published container "
-                                          "shares its networks and no public web server on the host could forward to it")
+                                          "shares its networks and no public web server on the host forwards to it" + (
+                                              f" (nginx forwards only to {' '.join(targets[:5])})" if targets else ""))
     return out
 
 

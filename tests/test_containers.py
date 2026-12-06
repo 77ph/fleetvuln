@@ -13,13 +13,15 @@ from fleetvuln.feeds.osv import OSVSource
 NET = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 
 
-def text(host_web=True, db_net="syn-net"):
+def text(host_web=True, db_net="syn-net", proxy=None):
     lines = ["#fleetvuln-inventory 1", "M\thostname\tsyn-dock", "M\tmachine_id\tmid-syn-dock",
              "M\tos.id\tdebian", "M\tos.version_id\t12", "M\taddresses\t203.0.113.61", "M\tkernel.release\t6.1.0-18-amd64",
              "P\tdeb\tdocker.io\t20.10.24+dfsg1-1\tdocker.io\tamd64", "M\texposure\t1",
              "S\ttcp\t0.0.0.0\t8080\t/usr/sbin/docker-proxy\tdocker-proxy\tdocker.io"]
     if host_web:
         lines.append("S\ttcp\t0.0.0.0\t443\t/usr/sbin/nginx\tnginx\tnginx-core")
+    if proxy is not None:
+        lines += ["M\tfact.nginx.conf_files\t3", f"M\tfact.nginx.proxy\t{proxy}"]
     lines += [
         "K\tbegin\tsyn-web\tsyn/web:1\tsha256:aaa\tbridge\t0.0.0.0|8080|80/tcp :::|8080|80/tcp \tbridge| ",
         "M\tos.id\talpine", "M\tos.version_id\t3.20.3", "M\tos.pretty\tAlpine Linux v3.20", "M\tfact.container\t1",
@@ -84,6 +86,29 @@ class RoutesTest(unittest.TestCase):
         r = {k: v[0] for k, v in container_routes(self.facts(web=False), False, self.ctrs()).items()}
         self.assertEqual((r["local"], r["side"], r["app"]), ("isolated", "isolated", "via-container"))
 
+    def test_nginx_proxy_targets(self):
+        """With nginx's forwarding targets known, a container it does not forward to is out of reach."""
+        def routes(proxy, extra=()):
+            f = self.facts()
+            f["nginx.proxy"] = proxy
+            f["exposure"]["listeners"] += list(extra)
+            return {k: v for k, v in container_routes(f, False, self.ctrs() + [
+                {"name": "api", "network_mode": "syn-back", "ports": [], "networks": [{"name": "syn-back", "ip": "fd12::7"}]},
+                {"name": "named", "network_mode": "syn-back", "ports": [], "networks": [{"name": "syn-back", "ip": ""}]}]).items()}
+        r = routes("127.0.0.1:5432 [fd12::7]:8000 named:3000 192.0.2.10:9000")
+        self.assertEqual((r["local"][0], r["named"][0], r["api"][0]), ("proxied", "proxied", "proxied"))
+        self.assertIn("127.0.0.1:5432", r["local"][1])
+        r = routes("127.0.0.1:5432 [fd12::7]:8000")
+        self.assertEqual((r["api"][0], r["named"][0]), ("proxied", "isolated"))
+        self.assertIn("nginx forwards only to", r["named"][1])
+        # nothing forwarded to it: out of reach, and so is the container sharing its namespace
+        r = routes("127.0.0.1:3000")
+        self.assertEqual((r["local"][0], r["side"][0], r["app"][0]), ("isolated", "isolated", "via-container"))
+        # a target set at run time, or another public web server whose routes are not read: the path stays open
+        self.assertEqual(routes("variable 127.0.0.1:3000")["local"][0], "via-host-proxy")
+        haproxy = {"proto": "tcp", "address": "0.0.0.0", "port": 80, "exe": "/usr/sbin/haproxy", "process": "haproxy"}
+        self.assertEqual(routes("127.0.0.1:3000", [haproxy])["local"][0], "via-host-proxy")
+
     def test_private_publish_counts_behind_nat_label(self):
         c = [{"name": "lan", "network_mode": "bridge", "ports": [{"address": "fd12::5", "port": 80, "container_port": "80/tcp"}],
               "networks": []}]
@@ -136,6 +161,13 @@ class EndToEndTest(unittest.TestCase):
             p = f[("syn-dock/syn-db", "CVE-2099-7502")]
             self.assertEqual(self.state(p), "unreachable")
             self.assertNotEqual(p["priority"], "P1")
+
+    def test_nginx_forwards_elsewhere(self):
+        with TempDir() as tmp:
+            db, res, f = self.run_case(tmp, proxy="127.0.0.1:3000")
+            p = f[("syn-dock/syn-db", "CVE-2099-7502")]
+            self.assertEqual(self.state(p), "unreachable")
+            self.assertIn("nginx forwards only to 127.0.0.1:3000", loads(p["explanation"])["reachability"]["why"])
 
     def test_reingest_is_stable(self):
         with TempDir() as tmp:
