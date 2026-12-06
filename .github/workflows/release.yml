@@ -1,33 +1,90 @@
 name: release
+# Merging a "Release X.Y.Z" PR (it bumps fleetvuln.__version__) is the owner's approval of the release:
+# this workflow then tags vX.Y.Z on the merge commit and publishes the release with checksums, taking the
+# notes from the PR description (between <!-- release-notes --> and <!-- /release-notes -->, or the whole
+# description when the markers are absent). A tag pushed by hand still releases as before.
 on:
   push:
+    branches: [main]
+    paths: ["fleetvuln/__init__.py"]
     tags: ["v*"]
 permissions:
   contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
 jobs:
   release:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: tag matches the package version
+      - name: which release
+        id: which
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           v=$(python3 -c 'import fleetvuln; print(fleetvuln.__version__)')
-          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != fleetvuln.__version__ $v"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != fleetvuln.__version__ $v"; exit 1; }
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "create_tag=no" >> "$GITHUB_OUTPUT"
+          elif gh release view "v$v" >/dev/null 2>&1; then
+            echo "v$v is already released: this push is not a release"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+          elif git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null; then
+            echo "v$v is tagged but has no release (an earlier run failed): releasing it"
+            echo "tag=v$v" >> "$GITHUB_OUTPUT"
+            echo "create_tag=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=v$v" >> "$GITHUB_OUTPUT"
+            echo "create_tag=yes" >> "$GITHUB_OUTPUT"
+          fi
       - name: guards
+        if: steps.which.outputs.tag != ''
         run: |
           python3 tools/check-supply-chain.py
           tools/check-public-safety.sh
           cd tests && python3 -m unittest
-      - name: checksums and release
+      - name: notes
+        if: steps.which.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git archive --format=tar.gz --prefix="fleetvuln-${GITHUB_REF_NAME}/" -o "fleetvuln-${GITHUB_REF_NAME}.tar.gz" "$GITHUB_REF_NAME"
-          cp fleetvuln/collectors/collect.sh collect.sh
-          sha256sum "fleetvuln-${GITHUB_REF_NAME}.tar.gz" collect.sh > SHA256SUMS
+          : > notes.md
+          if [ "$GITHUB_REF_TYPE" = branch ]; then
+            gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+              -q '[.[] | select(.merged_at != null)][0].body // ""' > pr-body.md
+            if grep -q '<!-- release-notes -->' pr-body.md; then
+              awk '/<!-- \/release-notes -->/{f=0} f; /<!-- release-notes -->/{f=1}' pr-body.md > notes.md
+            else
+              cat pr-body.md > notes.md
+            fi
+            [ -s notes.md ] && printf '\n' >> notes.md
+          fi
+          printf '%s\n' 'Verify before deploying: `sha256sum -c SHA256SUMS`. Compare collect.sh with what your server sends: `fleetvuln collect --print-script | sha256sum`.' >> notes.md
+      - name: tag
+        if: steps.which.outputs.create_tag == 'yes'
+        env:
+          TAG: ${{ steps.which.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$GITHUB_SHA" -m "fleetvuln ${TAG#v}"
+          git push origin "refs/tags/$TAG"
+      - name: checksums and release
+        if: steps.which.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.which.outputs.tag }}
+        run: |
+          git rev-parse -q --verify "refs/tags/$TAG" >/dev/null ||
+            git fetch --no-tags --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          git archive --format=tar.gz --prefix="fleetvuln-${TAG}/" -o "fleetvuln-${TAG}.tar.gz" "$TAG"
+          git show "$TAG:fleetvuln/collectors/collect.sh" > collect.sh
+          sha256sum "fleetvuln-${TAG}.tar.gz" collect.sh > SHA256SUMS
           cat SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
-            --notes "Verify before deploying: sha256sum -c SHA256SUMS. Compare collect.sh with what your server sends: fleetvuln collect --print-script | sha256sum" \
-            "fleetvuln-${GITHUB_REF_NAME}.tar.gz" collect.sh SHA256SUMS
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md \
+            "fleetvuln-${TAG}.tar.gz" collect.sh SHA256SUMS
