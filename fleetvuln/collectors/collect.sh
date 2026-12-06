@@ -34,6 +34,7 @@
 #         FV_CONTAINERS=0   do not inventory running Docker/Podman containers
 #         FV_LOCKFILES=0    do not send dependency lock files found under site roots
 #         FV_DEVTREES=1     also send lock files from developer and CI build trees (/home, runner workspaces)
+#         FV_GLOBALS=0      do not list globally installed tools (npm -g, pipx, pip --user, cargo install)
 
 FV_VERSION=1
 LC_ALL=C
@@ -660,6 +661,64 @@ for f in /etc/fleetvuln/components.d/*.tsv; do
         printf 'C\t%s\n' "$line"
     done
 done
+
+# ------------------------------------------------------------------ globally installed tools
+# what npm -g, pipx, pip --user and cargo install put on the host, with the dependencies they run with:
+# L <ecosystem> <name> <version> <root> '' '' <how installed>
+gl_dist() {   # Python distributions in a site-packages directory
+    for m in "$1"/*.dist-info; do
+        [ -d "$m" ] || continue
+        b=${m##*/}; b=${b%.dist-info}
+        printf 'L\tPyPI\t%s\t%s\t%s\t\t\t%s\n' "${b%%-[0-9]*}" "${b#*-}" "$2" "$3"
+    done
+}
+if [ "${FV_GLOBALS:-1}" = 1 ]; then
+    HOMES=$(for h in /root /home/*; do [ -d "$h" ] && ! [ -L "$h" ] && printf '%s\n' "$h"; done | head -n 200)
+    # npm: every package directory under a global node_modules (scoped and nested ones too); the name is the
+    # directory's, the version the manifest's first "version"
+    for nm in /usr/lib/node_modules /usr/local/lib/node_modules /opt/homebrew/lib/node_modules; do
+        [ -d "$nm" ] || continue
+        find "$nm" -name package.json -type f 2>/dev/null | head -n 5000 | while IFS= read -r f; do
+            d=${f%/package.json}; p=${d%/*}
+            case "${p##*/}" in
+                node_modules) n=${d##*/} ;;
+                @*) [ "$(basename "${p%/*}")" = node_modules ] || continue; n="${p##*/}/${d##*/}" ;;
+                *) continue ;;
+            esac
+            # the manifest's own top-level name and version (an alias such as string-width-cjs is string-width)
+            nv=$(awk '{ l = $0; t = l; gsub(/"([^"\\]|\\.)*"/, "s", t)
+                        if (dep == 1 && match(l, /^[[:space:]]*"(name|version)"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+                            k = l; sub(/^[[:space:]]*"/, "", k); sub(/".*/, "", k)
+                            v = l; sub(/^[^:]*:[[:space:]]*"/, "", v); sub(/".*/, "", v)
+                            if (!(k in got)) got[k] = v }
+                        dep += gsub(/[{]/, "", t) - gsub(/[}]/, "", t) }
+                      END { printf "%s\t%s", got["name"], got["version"] }' "$f")
+            v=${nv#*"$TAB"}
+            case "${nv%%"$TAB"*}" in ''|*[!A-Za-z0-9@/._-]*) ;; *) n=${nv%%"$TAB"*} ;; esac
+            [ -n "$v" ] && printf 'L\tnpm\t%s\t%s\t%s\t\t\tnpm-global\n' "$n" "$v" "$d"
+        done
+    done
+    for h in $HOMES; do
+        # pipx: one virtual environment per tool, and the shared one (pip, setuptools) they all load
+        for v in "$h"/.local/pipx/venvs/* "$h"/.local/share/pipx/venvs/* "$h"/.local/pipx/shared "$h"/.local/share/pipx/shared; do
+            [ -d "$v" ] && ! [ -L "$v" ] || continue
+            for sp in "$v"/lib/python3*/site-packages; do [ -d "$sp" ] && gl_dist "$sp" "$v" pipx; done
+        done
+        # pip install --user
+        for sp in "$h"/.local/lib/python3*/site-packages; do [ -d "$sp" ] && gl_dist "$sp" "$sp" pip-user; done
+        # cargo install: the crates it built, from its own records (registry crates only)
+        for cr in "$h"/.cargo/.crates2.json "$h"/.cargo/.crates.toml; do
+            [ -f "$cr" ] || continue
+            grep -o '"[A-Za-z0-9_-]\{1,64\} [0-9][^ "]\{0,40\} (registry+[^)"]*)"' "$cr" 2>/dev/null | head -n 500 |
+                awk -v r="$h/.cargo" '{ gsub(/"/, ""); printf "L\tcrates.io\t%s\t%s\t%s\t\t\tcargo-install\n", $1, $2, r }'
+            break
+        done
+    done | awk '!s[$0]++'
+    for d in /opt/pipx/venvs/* /opt/pipx/shared; do
+        [ -d "$d" ] && ! [ -L "$d" ] || continue
+        for sp in "$d"/lib/python3*/site-packages; do [ -d "$sp" ] && gl_dist "$sp" "$d" pipx; done
+    done
+fi
 
 # ------------------------------------------------------------------ language ecosystems (opt-in)
 if [ "${FV_ECOSYSTEMS:-0}" = 1 ]; then

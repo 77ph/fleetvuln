@@ -143,6 +143,7 @@ def _parse_rpm_source(srpm: str) -> tuple[str, str]:
 
 
 MAX_CONTAINERS = 200
+GLOBAL_INSTALLS = ("npm-global", "pipx", "pip-user", "cargo-install")
 _CTR_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
@@ -254,6 +255,9 @@ def parse_collector_output(text: str) -> dict:
                 if len(f) > 6 and f[6].strip():  # an application's extension, found by its profile
                     c["detection"] = f"app profile {f[6].strip()[:40]} (extension)"
                     c["extra"] = {"app": f[6].strip()[:40], "title": f[5].strip()[:200]}
+                elif len(f) > 7 and f[7].strip() in GLOBAL_INSTALLS:  # a globally installed tool or its dependency
+                    c["detection"] = f"global install ({f[7].strip()})"
+                    c["extra"] = {"install": f[7].strip()}
                 comps.append(c)
             elif t == "S":
                 if len(listeners) < MAX_LISTENERS:
