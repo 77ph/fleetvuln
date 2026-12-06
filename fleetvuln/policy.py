@@ -52,6 +52,8 @@ DEFAULT_POLICY: dict = {
             {"if": {"min_severity": "high"}, "priority": "P3"},
             {"if": {}, "priority": "P4"},
         ],
+        "escalate_attack_paths": "P1",       # raise one escalation per host with an attack path of this priority
+                                             # or more urgent (P1, P2, P3; null: off); cleared when the path is gone
         "escalate": [
             {"name": "known-exploited", "if": {"kev": True, "verdict": "affected"}},
             {"name": "critical-internet", "if": {"min_severity": "critical", "verdict": "affected",
@@ -226,6 +228,8 @@ def validate_policy(p: dict) -> list[str]:
         steps = blk.get("distro_rating_max_steps")
         if steps is not None and (isinstance(steps, bool) or not isinstance(steps, int) or not 0 <= steps <= 3):
             errs.append(f"{where}.distro_rating_max_steps: an integer 0-3, or null")
+        if blk.get("escalate_attack_paths") not in (None, "P1", "P2", "P3"):
+            errs.append(f"{where}.escalate_attack_paths: P1, P2, P3 or null")
         for listname in ("priority_rules", "escalate"):
             for i, r in enumerate(blk.get(listname) or []):
                 for k in (r.get("if") or {}):

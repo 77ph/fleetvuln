@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from .cvss import sev_rank
-from .db import Database, loads, parse_ts
+from .db import SYSTEM, Database, dumps, loads, now as now_ts, parse_ts
 from .inventory import _load as _load_data, upstream_identity
 
 DATA = _load_data("attack_paths.json")
@@ -171,3 +171,87 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
     out.sort(key=lambda p: (order[p["priority"]], p["kind"] != "remote-to-root", not p["fresh"], not p["kev"],
                             p["host"]))
     return out
+
+
+RULE = "attack-path"
+_ORDER = {"P1": 0, "P2": 1, "P3": 2}
+
+
+def _reason(p: dict) -> str:
+    fixes = ", ".join(p["fix_units"]["entry"][:3])
+    return (f"{p['priority']} {p['kind']}: {p['story']}. Break it: fix the entry ({fixes or 'see entries'})"
+            + (" or every escalation" if p["escalation_count"] else "") + "; GET /api/v1/attack-paths?host="
+            + p["host"])
+
+
+def _lag(p: dict, now: datetime) -> str:
+    age = _age_days(p["newest_entry_published"], now)
+    return f" The newest entry CVE was published {age * 24:.0f} h before this escalation." if age != float("inf") else ""
+
+
+def sync_escalations(db: Database, log=None, now: Optional[datetime] = None) -> dict:
+    """One escalation per host whose attack path reaches the policy's escalate_attack_paths priority.
+
+    Raised when the path appears, reopened when it comes back, cleared when it is gone (the entry fixed or
+    mitigated, the exposure changed). Its reason carries the path's story and how long ago the entry CVE was
+    published, so a notification reads like an incident note."""
+    from .findings import Findings
+    now = now or datetime.now(timezone.utc)
+    fs = Findings(db)
+    paths = find(db, now=now)
+    want: dict = {}
+    hosts = {}
+    for p in paths:
+        if p["host"] not in hosts:
+            hosts[p["host"]] = db.one("SELECT * FROM hosts WHERE id=?", (p["host"],))
+        h = hosts[p["host"]]
+        thr = fs.effective(h).get("escalate_attack_paths", "P1") if h is not None else None
+        if thr and _ORDER[p["priority"]] <= _ORDER.get(thr, -1):
+            want[p["host"]] = p
+    stats = {"paths": len(paths), "raised": 0, "reopened": 0, "cleared": 0, "updated": 0}
+    lags = []
+    for hid, p in want.items():
+        key = f"{RULE}:{hid}"
+        core = _reason(p)[:900]  # the stored reason is cut at 1000
+        subject = f"attack path ({p['kind']}) on {hid}"
+        r = db.one("SELECT * FROM escalations WHERE dedupe_key=?", (key,))
+        if r is not None and r["state"] == "open":
+            if not (r["reason"] or "").startswith(core) or r["subject"] != subject:  # the path changed: say so,
+                with db.tx() as c:                                                    # without re-notifying
+                    c.execute("UPDATE escalations SET subject=?, reason=?, seq=? WHERE id=?",
+                              (subject, (core + _lag(p, now))[:1000], db.next_seq(), r["id"]))
+                stats["updated"] += 1
+            continue
+        reason = (core + _lag(p, now))[:1000]
+        with db.tx() as c:
+            seq = db.next_seq()
+            if r is None:
+                cur = c.execute("INSERT INTO escalations(finding_id, subject, reason, rule, raised_by, created_at,"
+                                " dedupe_key, seq, scope) VALUES (?,?,?,?,?,?,?,?,?)",
+                                (p["entries"][0]["finding_id"], subject, reason, RULE, SYSTEM.name, now_ts(), key, seq,
+                                 dumps({"host": hid, "attack_path": True})))
+                db.audit(SYSTEM, "escalation.raise", "escalation", cur.lastrowid, None,
+                         {"rule": RULE, "host": hid, "kind": p["kind"]}, reason)
+                stats["raised"] += 1
+            else:  # answered earlier, and the path is back
+                c.execute("UPDATE escalations SET state='open', subject=?, reason=?, cleared_at=NULL, cleared_by=NULL,"
+                          " clear_reason=NULL, reopens=reopens+1, seq=? WHERE id=?", (subject, reason, seq, r["id"]))
+                db.audit(SYSTEM, "escalation.reopen", "escalation", r["id"], {"state": "cleared"}, {"state": "open"},
+                         reason)
+                stats["reopened"] += 1
+        age = _age_days(p["newest_entry_published"], now)
+        if age != float("inf"):
+            lags.append(age * 24)
+    for e in db.q("SELECT * FROM escalations WHERE rule=? AND state='open'", (RULE,)):
+        hid = (loads(e["scope"], {}) or {}).get("host")
+        if hid not in want:
+            fs.clear_escalation(SYSTEM, e["id"], "no attack path at the escalated priority on this host any more: the "
+                                "entry was fixed or mitigated, the escalations were fixed, or the exposure changed")
+            stats["cleared"] += 1
+    if lags:
+        # for paths raised or reopened now: how long after the entry CVE's publication they reached a human,
+        # the number to keep in hours, not days
+        stats["max_hours_since_entry_published"] = round(max(lags), 1)
+    if log and (stats["raised"] or stats["reopened"]):
+        log(f"attack paths: {stats['raised']} raised, {stats['reopened']} reopened, {stats['cleared']} cleared")
+    return stats
