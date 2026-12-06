@@ -29,10 +29,11 @@ from ..versions import compare, in_range
 
 # Bump when matching/evaluation logic changes in a way that can change existing findings: the next cycle then
 # re-evaluates every host once (data-table changes are detected automatically, see cycle.rules_fingerprint).
-RULES_VERSION = 6  # 2: distribution triage notes (Debian tracker); 3: vendor statements (Red Hat VEX);
+RULES_VERSION = 7  # 2: distribution triage notes (Debian tracker); 3: vendor statements (Red Hat VEX);
 #                   4: package origin (third-party packages are not judged by the distribution), snap stubs;
 #                   5: builds of backporting vendors (deb.sury.org, PPAs) matched upstream are possibly-affected
 #                   6: kernel flaws in blocked protocol modules, flaws in optional modules not enabled (weak evidence)
+#                   7: a kernel module or subsystem is attributed from the fix's subsystem path, not a passing mention
 
 KERNEL_SUBSYSTEMS = _load_data("kernel_subsystems.json")["subsystems"]
 AUTOLOAD_MODULES = [dict(m, _re=[re.compile(p, re.I) for p in m["patterns"]])
@@ -714,9 +715,12 @@ class Correlator:
         if not m or v is None or not v["summary"]:
             return
         running = (int(m.group(1)), int(m.group(2)))
+        from ..exposure import kernel_fix_prefix
+        # the fix's subsystem path when the description has one; a passing mention elsewhere must not cap a flaw
+        text = kernel_fix_prefix(v["summary"]) or v["summary"]
         for sub in KERNEL_SUBSYSTEMS:
             intro = tuple(int(x) for x in sub["introduced"].split("."))
-            if running < intro and any(p.search(v["summary"]) for p in sub["_re"]):
+            if running < intro and any(p.search(text) for p in sub["_re"]):
                 ev.weak_evidence = ev.weak_evidence or "subsystem-absent"
                 ev.notes.append(f"the description names {sub['name']}, introduced in Linux {sub['introduced']}; the "
                                 f"running kernel is based on {running[0]}.{running[1]} and does not contain it")
@@ -731,7 +735,9 @@ class Correlator:
         v = self.vuln(vid)
         if v is None or not v["summary"]:
             return
-        named = [m for m in AUTOLOAD_MODULES if any(p.search(v["summary"]) for p in m["_re"])]
+        from ..exposure import kernel_fix_prefix
+        prefix = kernel_fix_prefix(v["summary"])  # the fix's subsystem path, never a passing mention
+        named = [m for m in AUTOLOAD_MODULES if prefix and any(p.search(prefix) for p in m["_re"])]
         states = {m["module"]: ctx.facts.get(f"kmod.{m['module']}") for m in named}
         if named and all(st in ("blocked", "absent") for st in states.values()):
             ev.weak_evidence = "module-not-loadable"

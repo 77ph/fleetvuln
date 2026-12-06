@@ -24,9 +24,12 @@ def text(facts):
     return "\n".join(lines) + "\n"
 
 
-KERNEL = {"CVE-2099-7300": "In the Linux kernel: sctp: fix a use-after-free in sctp_sendmsg",
-          "CVE-2099-7301": "In the Linux kernel: tipc: fix a use-after-free in the bearer code",
-          "CVE-2099-7302": "In the Linux kernel: netfilter: nf_tables: fix a use-after-free"}
+KERNEL = {"CVE-2099-7300": "In the Linux kernel, the following vulnerability has been resolved: sctp: fix a use-after-free in sctp_sendmsg",
+          "CVE-2099-7301": "In the Linux kernel, the following vulnerability has been resolved: tipc: fix a use-after-free in the bearer code",
+          "CVE-2099-7302": "In the Linux kernel, the following vulnerability has been resolved: netfilter: nf_tables: fix a use-after-free",
+          # core IPv4 code; sctp is named only in passing, so the blocked sctp module says nothing about it
+          "CVE-2099-7303": "In the Linux kernel, the following vulnerability has been resolved: ipv4: fix a leak in "
+                           "ip_options_echo(), which sctp also calls"}
 NGINX = {"CVE-2099-7310": "A flaw in the HTTP/2 implementation of nginx allows a remote attacker to execute code",
          "CVE-2099-7311": "A flaw in the ngx_mail module of nginx allows memory disclosure",
          "CVE-2099-7312": "A flaw in the HTTP/2 and HTTP/3 code of nginx",
@@ -61,6 +64,7 @@ class HostGatesTest(unittest.TestCase):
             self.assertEqual(g["CVE-2099-7300"], ("module-not-loadable", "low", "below-threshold"))
             self.assertEqual(g["CVE-2099-7301"][0], None)   # a blacklist line does not stop autoloading
             self.assertEqual(g["CVE-2099-7302"][0], None)   # not a protocol module
+            self.assertEqual(g["CVE-2099-7303"][0], None)   # sctp only in passing: the fix is in ipv4
             self.assertEqual(g["CVE-2099-7310"], ("feature-off", "low", "below-threshold"))
             self.assertEqual(g["CVE-2099-7311"][0], "feature-off")
             self.assertEqual(g["CVE-2099-7312"], (None, "critical", "P1"))  # HTTP/3 is on
