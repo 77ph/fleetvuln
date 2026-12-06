@@ -264,8 +264,32 @@ def _fcgi_key(addr: str) -> str:
     if a.startswith("unix:"):
         a = a[5:]
     if a.startswith("/"):
-        return a
+        return "/run/" + a[len("/var/run/"):] if a.startswith("/var/run/") else a  # /var/run is /run
     return ":" + a.rsplit(":", 1)[-1]
+
+
+_SOCK_BRANCH = re.compile(r"php-?(\d)\.?(\d)(?!\d)")
+_DEFAULT_SOCKS = ("php-fpm.sock", "php-fpm", "www.sock")
+
+
+def _target_branches(target: str, pools: dict) -> list:
+    """[(branch, status)] a fastcgi_pass target reaches: the pool listening there; else the branch the socket path
+    names (php8.1-fpm.sock, remi's php81); else, for the distribution's default socket (php-fpm.sock, an
+    alternatives link), the only pool that is up. [] when it cannot be mapped."""
+    if target in ("unresolved", "variable"):
+        return []
+    key = _fcgi_key(target)
+    if key in pools:
+        return pools[key]
+    if key.startswith("/"):
+        m = _SOCK_BRANCH.search(key)
+        if m:
+            return [(f"{m.group(1)}.{m.group(2)}", "")]
+        if key.rsplit("/", 1)[-1] in _DEFAULT_SOCKS:
+            up = {v for lst in pools.values() for v, st in lst if st == "up"}
+            if len(up) == 1:
+                return [(up.pop(), "up")]
+    return []
 
 
 def _php_wiring(host, comp, names: set, web: list) -> Optional[tuple]:
@@ -289,11 +313,12 @@ def _php_wiring(host, comp, names: set, web: list) -> Optional[tuple]:
         parts = p.split("|")
         if len(parts) >= 2:
             pools.setdefault(_fcgi_key(parts[1]), []).append((parts[0], parts[2] if len(parts) > 2 else ""))
-    fronted = {v for t in targets if t not in ("unresolved", "variable") for v, _ in pools.get(_fcgi_key(t), [])}
-    unresolved = [t for t in targets if t in ("unresolved", "variable") or _fcgi_key(t) not in pools]
+    reach = {t: _target_branches(t, pools) for t in targets}
+    fronted = {v for lst in reach.values() for v, _ in lst}
+    unresolved = [t for t in targets if not reach[t]]
     shown = " ".join(targets[:3])
     if branch in fronted or (branch == "default" and fronted):
-        mine = [(t, st) for t in targets for v, st in pools.get(_fcgi_key(t), []) if branch in (v, "default")]
+        mine = [(t, st) for t in targets for v, st in reach[t] if branch in (v, "default")]
         why = f"nginx passes PHP requests to this branch's php-fpm ({' '.join(t for t, _ in mine[:3]) or shown})"
         if mine and all(st == "down" for _, st in mine):
             # wired in the configuration but not running at collection: it comes back with a restart or a reboot

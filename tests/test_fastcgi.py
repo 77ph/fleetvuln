@@ -54,6 +54,27 @@ class FastCGIWiringTest(unittest.TestCase):
         self.assertNotIn("not running", why)
         self.assertNotIn("php8.1", why)
 
+    def test_target_spelling(self):
+        """Targets that do not string-match a pool line still map: /var/run is /run, a socket that names its branch,
+        the distribution's default socket when one pool is up. Every other branch is then not reached."""
+        pools = "8.3|/run/php/php8.3-fpm.sock|up 7.4|/run/php/php7.4-fpm.sock|down 8.2|/run/php/php8.2-fpm.sock|down"
+        for target in ("unix:/var/run/php/php8.3-fpm.sock", "unix:/run/php/php-fpm.sock",
+                       "unix:/run/php/php8.3-fpm.sock unix:/var/run/php/php8.1-fpm.sock"):
+            h = host({"nginx.upstreams": "fastcgi", "nginx.fastcgi": target, "php.fpm_pools": pools})
+            self.assertTrue(reachable(h, comp("php8.3-fpm", "php8.3"), NET)[0], target)
+            for other in ("7.4", "8.2"):
+                ok, why = reachable(h, comp(f"php{other}-fpm", f"php{other}"), NET)
+                self.assertFalse(ok, (target, other))
+                self.assertIn("only to PHP", why)
+        h = host({"nginx.upstreams": "fastcgi", "php.fpm_pools": pools,
+                  "nginx.fastcgi": "unix:/run/php/php8.3-fpm.sock unix:/var/run/php/php8.1-fpm.sock"})
+        self.assertTrue(reachable(h, comp("php8.1-common", "php8.1"), NET)[0])  # named by its socket
+        # the default socket with two pools up: cannot tell which, so nothing becomes unreachable
+        two_up = pools.replace("7.4|/run/php/php7.4-fpm.sock|down", "7.4|/run/php/php7.4-fpm.sock|up")
+        h = host({"nginx.upstreams": "fastcgi", "nginx.fastcgi": "unix:/run/php/php-fpm.sock",
+                  "php.fpm_pools": two_up})
+        self.assertTrue(reachable(h, comp("php8.2-fpm", "php8.2"), NET)[0])
+
     def test_tcp_pool_and_upstream(self):
         h = host({"nginx.upstreams": "fastcgi", "nginx.fastcgi": "127.0.0.1:9000",
                   "php.fpm_pools": "8.2|9000|up 7.4|/run/php/php7.4-fpm.sock|up"})
