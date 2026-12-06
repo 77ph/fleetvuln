@@ -168,6 +168,7 @@ def _unit_key(f, rem: Optional[dict] = None, comp: Optional[dict] = None) -> tup
 UNIT_IDS_LISTED = 200   # finding ids carried by a unit in the briefing (the rest: by its "unit" id)
 UNIT_VULNS_LISTED = 25
 LIST_LIMIT = 50          # escalations, review_due
+PATHS_LISTED = 20        # attack paths (most urgent first)
 
 
 def unit_id(key: tuple) -> str:
@@ -282,12 +283,20 @@ def build(db: Database, since: Optional[int] = None, limit: int = 40) -> dict:
     if changes_total > len(changes):
         truncated["state_changes"] = {"listed": len(changes), "total": changes_total,
                                       "more": "GET /api/v1/changes?since=<cursor.since>"}
+    from . import attack_paths
+    paths = attack_paths.find(db)
+    if len(paths) > PATHS_LISTED:
+        truncated["attack_paths"] = {"listed": PATHS_LISTED, "total": len(paths), "more": "GET /api/v1/attack-paths"}
     big = [u["unit"] for u in listed if u["finding_ids_truncated"]]
     misses = db.one("SELECT COUNT(*) FROM findings WHERE miss=1")[0]
     cov = coverage(db)
     cov_summary = {k: (len(v) if isinstance(v, (list, dict)) else v) for k, v in cov.items()}
     last_cycle = db.one("SELECT * FROM cycles ORDER BY id DESC LIMIT 1")
     hints = []
+    if paths and paths[0]["priority"] == "P1":
+        hints.append(f"{sum(1 for p in paths if p['priority'] == 'P1')} P1 attack path(s): a remote entry on an "
+                     "internet-facing host (with a local escalation to root, a KEV entry, or a fresh one). Fix or "
+                     "mitigate their fix_units first; patch in hours, not days")
     if needs:
         hints.append("triage needs_decision units: POST /api/v1/findings/{id}/triage with rationale.checks")
     if big:
@@ -309,7 +318,11 @@ def build(db: Database, since: Optional[int] = None, limit: int = 40) -> dict:
                     # decisions, not rows: one kernel upgrade with thousands of CVEs is one decision
                     "needs_decision": unit_totals["units"], "needs_decision_by_priority": unit_totals["units_by_priority"],
                     "needs_decision_findings": len(needs), "open_escalations": esc_total, "review_due": review_total,
-                    "misses_recorded": misses, "hosts": db.one("SELECT COUNT(*) FROM hosts")[0]},
+                    "misses_recorded": misses, "hosts": db.one("SELECT COUNT(*) FROM hosts")[0],
+                    "attack_paths": len(paths),
+                    "attack_paths_by_priority": {k: sum(1 for p in paths if p["priority"] == k) for k in ("P1", "P2", "P3")
+                                                 if any(p["priority"] == k for p in paths)}},
+        "attack_paths": paths[:PATHS_LISTED],
         "needs_decision": listed,
         "truncated": truncated,
         "state_changes": changes,
@@ -334,6 +347,8 @@ def compact(b: dict) -> dict:
         "last_cycle": {k: b["last_cycle"].get(k) for k in ("id", "status", "started_at", "finished_at")}
         if b.get("last_cycle") else None,
         "summary": b["summary"],
+        "attack_paths": [{k: p.get(k) for k in ("host", "kind", "priority", "exposure", "story", "fresh", "kev")}
+                         for p in b.get("attack_paths", [])],
         "needs_decision": [dict({k: u.get(k) for k in COMPACT_UNIT_KEYS}, host_count=len(u.get("hosts") or []))
                            for u in b["needs_decision"]],
         "state_changes": len(b["state_changes"]) if isinstance(b["state_changes"], list) else b["state_changes"],

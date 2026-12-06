@@ -1,0 +1,13 @@
+{
+  "_comment": "Attack paths (briefing): a finding is an ENTRY when its CVSS vector says network, no privileges, no user interaction and a high confidentiality or integrity impact, AND its component is a network-facing service (matched by component name, source package name or their upstream identity). It is an ESCALATION when its vector says local, at most low privileges, no user interaction, high confidentiality and integrity impact, AND its component is the running kernel (component class 'kernel'; kernel packages such as headers are not) or a privilege boundary listed here (setuid helpers, the C library, session and policy daemons). Kernel CVEs often have no CVSS for days: an unscored kernel finding counts as an escalation when its description names a memory-safety flaw that usually means privilege escalation. A path is an entry plus an escalation on the same host: remote code execution to root. Names are matched case-insensitively; a name ending in '*' is a prefix.",
+  "network_services": ["nginx", "apache2", "httpd", "lighttpd", "haproxy", "varnish", "varnishd", "squid", "tomcat*",
+                       "php", "php-fpm", "node", "nodejs", "openssh", "sshd", "postfix", "exim", "exim4", "dovecot",
+                       "bind", "bind9", "samba", "openvpn", "asterisk", "kamailio", "mysql*", "mariadb*", "postgresql*",
+                       "redis", "memcached", "openssl", "gnutls28", "rsync", "zabbix_agentd", "vsftpd", "proftpd",
+                       "pure-ftpd", "cups", "unbound", "dnsmasq", "named", "jetty*", "caddy", "traefik", "envoy"],
+  "privilege_boundaries": ["sudo", "polkit", "policykit-1", "glibc", "systemd", "dbus", "util-linux",
+                           "shadow", "pam", "udisks2", "snapd", "pkexec", "ntfs-3g", "fuse", "fuse3"],
+  "unscored_kernel_escalation": ["use-after-free", "double[- ]free", "out-of-bounds write", "heap[- ]overflow",
+                                 "buffer overflow", "privilege escalation", "arbitrary (kernel )?(code|write)",
+                                 "type confusion", "refcount (underflow|overflow)"]
+}
