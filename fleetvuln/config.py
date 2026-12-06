@@ -74,8 +74,46 @@ def install_aliases(db: Database) -> None:
         inventory.KNOWN[name] = e
 
 
+TOP_LEVEL = CONFIG_SECTIONS + ("aliases", "policy", "hosts", "components")
+# sections whose keys are fixed; feeds, notify (channel names) and plugins are keyed by name
+SECTION_KEYS = {"server": tuple(DEFAULTS["server"]), "collect": tuple(DEFAULTS["collect"])}
+
+
+def validate_doc(doc) -> list[str]:
+    """Structural problems of a config document: a misplaced or misspelt key is reported, not silently ignored.
+
+    Keys starting with '_' are comments and always allowed."""
+    if not isinstance(doc, dict):
+        return ["the config document must be an object"]
+    errs = []
+
+    def where_else(k: str) -> str:
+        return f"; '{k}' is a top-level section" if k in TOP_LEVEL else ""
+    for k in doc:
+        if not k.startswith("_") and k not in TOP_LEVEL:
+            errs.append(f"unknown top-level key '{k}' (known: {', '.join(TOP_LEVEL)})")
+    for sec in CONFIG_SECTIONS:
+        if sec in doc and not isinstance(doc[sec], dict):
+            errs.append(f"{sec} must be an object")
+    for sec, keys in SECTION_KEYS.items():
+        for k in (doc.get(sec) or {}) if isinstance(doc.get(sec), dict) else ():
+            if not k.startswith("_") and k not in keys:
+                errs.append(f"{sec}: unknown key '{k}' (known: {', '.join(keys)}){where_else(k)}")
+    notify = doc.get("notify")
+    if isinstance(notify, dict):
+        for name, ch in notify.items():
+            if name.startswith("_"):
+                continue
+            if not isinstance(ch, dict) or not ch.get("type"):
+                errs.append(f"notify.{name}: a channel needs a 'type' (webhook, email, command or a plugin's)")
+    return errs
+
+
 def apply(db: Database, doc: dict, actor: Actor, source: str = "file") -> dict:
     """Apply a declarative config document.  Returns a summary of changes."""
+    errs = validate_doc(doc)
+    if errs:
+        raise ConfigError("invalid config: " + "; ".join(errs))
     summary: dict = {"hosts": 0, "components": 0, "sections": [], "policy": False}
     pol = doc.get("policy")
     if pol is not None:

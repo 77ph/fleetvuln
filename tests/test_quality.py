@@ -478,3 +478,33 @@ class AgentAnswersTest(unittest.TestCase):
             self.assertFalse(unknown["known"])
             self.assertIn("unknown vulnerability id", unknown["summary"])
             self.assertIn("osv:Debian", [f["source"] for f in unknown["feeds"]])
+
+
+class ConfigStructureTest(unittest.TestCase):
+    """A misplaced key (e.g. a notify channel under [server]) was stored and silently ignored: now refused."""
+
+    def test_misplaced_and_unknown_keys_are_refused(self):
+        from helpers import HUMAN
+        from fleetvuln import config
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+            bad = {"server": {"notify": {"sink": {"type": "command", "argv": ["true"]}}}}
+            with self.assertRaises(config.ConfigError) as cm:
+                config.apply(db, bad, HUMAN)
+            self.assertIn("'notify' is a top-level section", str(cm.exception))
+            self.assertIsNone(db.get_config("server"))  # nothing was written
+            for doc, part in (({"notfy": {}}, "unknown top-level key 'notfy'"),
+                              ({"collect": {"paralel": 2}}, "collect: unknown key 'paralel'"),
+                              ({"notify": {"sink": {"argv": ["true"]}}}, "notify.sink: a channel needs a 'type'"),
+                              ({"server": []}, "server must be an object")):
+                self.assertTrue(any(part in e for e in config.validate_doc(doc)), (doc, config.validate_doc(doc)))
+            good = {"_comment": "x", "server": {"listen": "127.0.0.1:8470", "_note": "y"},
+                    "notify": {"sink": {"type": "command", "argv": ["true"], "events": ["escalation"]}},
+                    "feeds": {"anything": {"enabled": False}}, "plugins": {"x": {}}}
+            self.assertEqual(config.validate_doc(good), [])
+            config.apply(db, good, HUMAN)
+            self.assertIn("sink", db.get_config("notify"))
+            if config.tomllib is not None:  # TOML needs Python 3.11+
+                here = os.path.dirname(os.path.abspath(__file__))
+                example = config.read_file(os.path.join(here, "..", "examples", "fleet.toml"))
+                self.assertEqual(config.validate_doc(example), [])

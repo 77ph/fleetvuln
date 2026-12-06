@@ -350,7 +350,7 @@ def cmd_config(args):
     elif args.config_cmd == "check":
         from .policy import validate_policy
         doc = config.read_file(args.file)
-        errs = validate_policy(doc.get("policy", {})) if "policy" in doc else []
+        errs = config.validate_doc(doc) + (validate_policy(doc.get("policy", {})) if "policy" in doc else [])
         _out(args, {"valid": not errs, "problems": errs})
         sys.exit(0 if not errs else 1)
 
