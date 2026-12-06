@@ -320,6 +320,21 @@ def _versions_compatible(a: str, b: str) -> bool:
     return n > 0 and ta[:n] == tb[:n]
 
 
+def _supersede_siblings(pkg: dict, patterns: list, packages: list, path: str, version: str) -> None:
+    """The rest of the replaced install: packages of the same source and version named in the product's
+    superseded_siblings (metapackage, configuration, dynamic modules the new build does not load)."""
+    if not patterns:
+        return
+    src, srcv = pkg.get("source_name") or pkg["name"], pkg.get("source_version") or pkg.get("version")
+    for c in packages:
+        if c is pkg or (c.get("source_name") or c["name"]) != src or (c.get("source_version") or c.get("version")) != srcv:
+            continue
+        n = c["name"]
+        if any(n == w or (w.endswith("*") and n.startswith(w[:-1])) for w in patterns):
+            c.setdefault("extra", {}).setdefault("superseded_by_binary",
+                                                 {"path": path, "version": version, "via": pkg["name"]})
+
+
 def probe_components(p: dict, packages: Optional[list] = None) -> list[dict]:
     """Components derived from one binary probe.
 
@@ -360,6 +375,7 @@ def probe_components(p: dict, packages: Optional[list] = None) -> list[dict]:
                             "extra": {"probe_output": p.get("output", "")[:300], "drift_from_package": pkg["name"],
                                       "package_version": pkg["version"]}})
                 pkg.setdefault("extra", {})["superseded_by_binary"] = {"path": p["path"], "version": version}
+                _supersede_siblings(pkg, entry.get("superseded_siblings") or [], packages or [], p["path"], version)
             else:
                 # an application package shipping its own copy (e.g. an interpreter): the distro does not
                 # track that copy; the package itself is still evaluated normally
