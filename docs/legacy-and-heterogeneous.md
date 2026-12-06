@@ -220,6 +220,12 @@ with the owning package:
 All of these appear under `coverage.package_binary_drift` in the briefing, with a hint that distribution
 updates will not fix them.
 
+A rebuild replaces the whole install, not one package: for products listed with `superseded_siblings` in
+`fleetvuln/data/known_components.json` (nginx: the metapackage, `nginx-*`, `libnginx-mod-*`; Apache httpd), the
+packages of the same source and version are superseded with the binary's owner, and their findings close
+with that reason. Libraries other programs still load (`libssl*` next to a rebuilt `openssl`) are never
+listed: the rebuilt tool does not replace them.
+
 ## Unbounded CPE matches
 
 Some NVD records list a product without any version constraint (`cpe:...:php:php:*`). For a current

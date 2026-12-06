@@ -60,8 +60,14 @@ def correlate_host(db: Database, host, findings: Findings, correlator: Correlato
             stats["remediated"] += findings.component_gone(host, f["component_key"])
             continue
         from .engine import Evaluation
-        ev = Evaluation(f["vuln_id"], "not-affected", f["strategy"], "medium",
-                        "advisory data no longer lists this component as affected (withdrawn or revised)")
+        sup = loads(comp["extra"], {}).get("superseded_by_binary")
+        if sup:
+            ev = Evaluation(f["vuln_id"], "not-affected", f["strategy"], "medium",
+                            f"package superseded: its program was rebuilt or replaced in place ({sup.get('path')} reports "
+                            f"{sup.get('version')}); the binary's own component carries the findings")
+        else:
+            ev = Evaluation(f["vuln_id"], "not-affected", f["strategy"], "medium",
+                            "advisory data no longer lists this component as affected (withdrawn or revised)")
         r = findings.apply_evaluation(host, comp, ev)
         if r:
             stats[r] = stats.get(r, 0) + 1
