@@ -131,6 +131,12 @@ Before a distribution's feed has synced for the first time, packages on that OS 
 upstream-checked (that would flood the queue with noise); the host appears under
 `coverage_gaps.awaiting_distro_feed` instead.
 
+Application dependencies (lock files, pip packages, extensions) are matched against OSV's language ecosystems
+(Packagist, npm, PyPI, crates.io, ...). The `osv` feed fetches an ecosystem once the inventory has a component in
+it (`ecosystems: ["auto"]`), so it starts at the next `fleetvuln feeds sync osv` after the first such inventory.
+Until then those components are listed under `coverage_gaps.awaiting_ecosystem_feed`: zero findings there means
+not checked yet, not clean.
+
 ### Packages the distribution did not build
 
 A package installed from a vendor's own repository (for example `nodejs` from NodeSource, Docker, a PPA, an

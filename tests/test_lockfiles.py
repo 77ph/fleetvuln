@@ -117,6 +117,24 @@ def dev_text():
     return "\n".join(lines) + "\n"
 
 
+class CoverageTest(unittest.TestCase):
+    def test_awaiting_ecosystem_feed(self):
+        """Dependencies of an ecosystem whose OSV data never arrived are a coverage gap, not a clean result."""
+        from fleetvuln.briefing import coverage
+        with TempDir() as tmp:
+            db = make_db(tmp)
+            config.apply(db, {"hosts": [{"id": "syn-lk"}]}, HUMAN)
+            inventory.ingest_text(db, text(), SYSTEM, host_id="syn-lk")
+            o = OSVSource(db, {}, Fetcher(offline=True), tmp)
+            self.assertIn("Packagist", o.auto_ecosystems())    # the next osv sync fetches it
+            gap = {x["ecosystem"]: x for x in coverage(db)["awaiting_ecosystem_feed"]}
+            self.assertEqual(set(gap), {"Packagist", "npm"})
+            self.assertEqual((gap["Packagist"]["components"], gap["Packagist"]["hosts"]), (2, 1))
+            self.assertIn("feeds sync osv", gap["npm"]["hint"])
+            o.save_state("osv:Packagist", last_success="2026-12-07T00:00:00Z", status="ok")
+            self.assertEqual([x["ecosystem"] for x in coverage(db)["awaiting_ecosystem_feed"]], ["npm"])
+
+
 class DevTreeTest(unittest.TestCase):
     def test_dev_tree(self):
         with TempDir() as tmp:
