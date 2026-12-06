@@ -51,7 +51,7 @@ def coverage(db: Database) -> dict:
     out: dict = {"stale_inventory": [], "never_inventoried": [], "collect_errors": [], "no_distro_feed": [],
                  "eol_hosts": [], "unidentified_components": [], "versionless_components": [],
                  "unknown_findings": 0, "unchecked_packages_on_uncovered_hosts": {}, "collector_warnings": {},
-                 "reboot_pending": [], "duplicate_machine_ids": [], "awaiting_distro_feed": [], "feeds_never_synced": [], "package_binary_drift": [],
+                 "reboot_pending": [], "duplicate_machine_ids": [], "awaiting_distro_feed": [], "awaiting_ecosystem_feed": [], "feeds_never_synced": [], "package_binary_drift": [],
                  "third_party_packages": [], "livepatched_hosts": [], "public_listeners": [],
                  "replaced_binaries_running": [], "autoload_kernel_modules": [], "exposure_not_collected": []}
     _third_party_packages(db, corr, out["third_party_packages"])
@@ -88,6 +88,21 @@ def coverage(db: Database) -> dict:
             out["feeds_never_synced"].append({"feed": "redhat-vex", "status": st["status"] if st else "never run",
                                               "impact": "unfixed and won't-fix CVEs on RHEL-family hosts are not shown",
                                               "hint": BOOTSTRAP_HINT})
+    # application dependencies (lock files, pip, extensions) of an ecosystem whose OSV data never arrived: they are
+    # not checked yet, and their zero findings must not read as clean
+    from .feeds.osv import _ECOSYSTEM
+    osv_on = (feeds_cfg.get("osv") or {}).get("enabled", True)
+    for r in db.q("SELECT ecosystem, COUNT(*) AS n, COUNT(DISTINCT host_id) AS h FROM components"
+                  " WHERE class='ecosystem' AND ecosystem IS NOT NULL GROUP BY ecosystem ORDER BY ecosystem"):
+        if not _ECOSYSTEM.fullmatch(r["ecosystem"]):
+            continue  # not an OSV ecosystem (WordPress:Plugin and the like come from NVD)
+        st = db.one("SELECT last_success, status FROM feed_state WHERE source=?", (f"osv:{r['ecosystem']}",))
+        if st is None or not st["last_success"]:
+            out["awaiting_ecosystem_feed"].append({
+                "ecosystem": r["ecosystem"], "components": r["n"], "hosts": r["h"],
+                "status": st["status"] if st else "never run",
+                "hint": ("fleetvuln feeds sync osv" if osv_on else "the osv feed is disabled: enable it, then "
+                         "fleetvuln feeds sync osv") + "; these components are not checked until then"})
     from .exposure import describe, host_exposure
     for h in db.q("SELECT id, kind, labels, facts FROM hosts ORDER BY id"):
         if h["kind"] == "image":
