@@ -94,6 +94,12 @@ class PackageOriginTest(unittest.TestCase):
                 ("syn-rocky", "nodejs"): "Example Vendor",      # rpm Vendor not the distribution's
                 ("syn-rocky", "libx"): None, ("syn-rocky", "liby"): None})
 
+    def test_shipped_vendor_domains(self):
+        """nginx.org's own packages name an F5 address as maintainer since F5 bought NGINX: both domains are
+        vendors (matching an address against the table is tested above with vendor.example.com)."""
+        doms = ORIGINS["deb"]["vendor_domains"]
+        self.assertEqual((doms.get("f5.com"), doms.get("nginx.com")), ("NGINX (F5)", "NGINX"))
+
     def test_verdicts(self):
         with TempDir() as tmp:
             db = self.build(tmp)

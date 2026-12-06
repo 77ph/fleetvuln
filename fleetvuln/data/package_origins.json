@@ -7,7 +7,7 @@
     "vendor_domains": {"nodesource.com": "NodeSource", "docker.com": "Docker", "chromium.org": "Google Chrome",
                        "microsoft.com": "Microsoft", "mongodb.com": "MongoDB", "elastic.co": "Elastic",
                        "grafana.com": "Grafana Labs", "hashicorp.com": "HashiCorp", "influxdata.com": "InfluxData",
-                       "nginx.com": "NGINX", "oss.oracle.com": "Oracle", "lists.mariadb.org": "MariaDB",
+                       "nginx.com": "NGINX", "f5.com": "NGINX (F5)", "oss.oracle.com": "Oracle", "lists.mariadb.org": "MariaDB",
                        "percona.com": "Percona", "zabbix.com": "Zabbix", "gitlab.com": "GitLab"},
     "version_markers": {"nodesource": "NodeSource", "pgdg": "PostgreSQL (PGDG)", "deb.sury.org": "deb.sury.org",
                         "~ppa": "a Launchpad PPA", "+maria~": "MariaDB"},
