@@ -125,6 +125,23 @@ compromise of the host and of what it builds.
 A Packagist dependency is reached the way the PHP site is (nginx to a running PHP-FPM pool). How a Node application is
 served is not read yet, so an npm dependency on an internet-facing host with a public web listener is `unverified`.
 
+## Globally installed tools
+
+Tools installed for the whole host or one user are listed with the dependencies they run with (`FV_GLOBALS=0`
+turns this off):
+
+| How installed | Read from | Ecosystem |
+|---|---|---|
+| `npm -g` | every package directory under `/usr/lib/node_modules`, `/usr/local/lib/node_modules` (scoped and nested; the manifest's own name, so an alias is the real package) | npm |
+| pipx | each tool's environment and the shared one, under `~/.local/pipx`, `~/.local/share/pipx` and `/opt/pipx` | PyPI |
+| `pip install --user` | `~/.local/lib/python3*/site-packages` | PyPI |
+| `cargo install` | `~/.cargo/.crates2.json` or `.crates.toml` (registry crates; not their dependencies) | crates.io |
+
+Homes are `/root` and `/home/*`. Such code runs when someone invokes it, so a finding in it is `conditional`, unless a
+public listener runs from where it is installed, or runs its runtime (`node` for npm, `python` for pipx and pip),
+which may have loaded it: then `unverified`. A dependency compiled into a Rust binary (cargo-auditable) is not read
+yet.
+
 ## Adding a profile
 
 1. Write `fleetvuln/data/apps/<name>.app`. Check the marker and the version file against a real release.

@@ -222,6 +222,9 @@ def reach_state(host, comp, vuln) -> tuple:
         return _app_reach(host, comp, {"app": "lockfile", "runtime": "php" if eco == "Packagist" else "unknown",
                                        "what": f"a dependency ({lock.get('lockfile', '').rsplit('/', 1)[-1]}) of the "
                                                f"application at {lock.get('root', '?')}"}, src, data)
+    install = _global_install_of(comp)
+    if install is not None:
+        return _global_reach(host, comp, install, src)
     if any(fnmatchcase((comp["name"] or "").lower(), w) for w in data.get("not_services") or []):
         return "unreachable", "a client or tool package: it does not listen"
     e = host_exposure(host["facts"])
@@ -574,6 +577,43 @@ def _target_branches(target: str, pools: dict) -> list:
             if len(up) == 1:
                 return [(up.pop(), "up")]
     return []
+
+
+_GLOBAL_WHAT = {"npm-global": ("installed with npm -g", ("node", "nodejs")),
+                "pipx": ("in a pipx environment", ("python",)),
+                "pip-user": ("installed with pip --user", ("python",)),
+                "cargo-install": ("built by cargo install", ())}
+
+
+def _global_install_of(comp) -> Optional[str]:
+    if comp["class"] != "ecosystem" or "extra" not in comp.keys() or not comp["extra"]:
+        return None
+    ex = comp["extra"] if isinstance(comp["extra"], dict) else loads(comp["extra"], {}) or {}
+    return ex.get("install") if ex.get("install") in _GLOBAL_WHAT else None
+
+
+def _global_reach(host, comp, install: str, src: str) -> tuple:
+    """A tool installed for the whole host or a user (npm -g, pipx, pip --user, cargo install), or a dependency it
+    runs with. Its code runs when someone invokes it; it is open to the internet only when a public listener runs
+    from where it is installed, or runs its runtime (node, python), which may have loaded it."""
+    how, runtimes = _GLOBAL_WHAT[install]
+    path = comp["path"] or ""
+    root = path.split("/node_modules/", 1)[0] + "/node_modules" if "/node_modules/" in path else path
+    what = f"a package {how} ({root})"
+    e = host_exposure(host["facts"])
+    if e["derived"] == "unknown":
+        return "unverified", f"{what} on an internet-facing host (listeners not collected)"
+    cands = [x for x in e["listeners"] if x["reach"] == "public" or (src == "label" and x["reach"] == "private")]
+    for x in cands:
+        exe = (x.get("exe") or "").replace(" (deleted)", "")
+        if root and exe.startswith(root.rstrip("/") + "/"):
+            return "unverified", f"{what}: a public listener runs from there ({describe(x)})"
+    for x in cands:
+        if any(n.startswith(r) for n in _listener_names(x) for r in runtimes):
+            return "unverified", f"{what}: a public listener runs {sorted(_listener_names(x))[0]}, which may have " \
+                                 f"loaded it ({describe(x)})"
+    return "conditional", (f"{what}: its code runs when a user or a job invokes it; no public listener runs from "
+                           "there or runs its runtime")
 
 
 def _app_reach(host, comp, prof: dict, src: str, data: dict) -> tuple:
