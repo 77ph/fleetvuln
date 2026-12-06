@@ -80,6 +80,15 @@ A third-party package is compared with **upstream** version ranges, like a sourc
 such package is listed under `coverage_gaps.third_party_packages`, with `upstream_data: false` when no
 upstream identity is known and so no vulnerability data applies to it.
 
+Some repackagers keep older branches patched without changing the upstream version: `deb.sury.org` carries
+security fixes into end-of-life PHP branches, and PPAs often do the same (`backporting_vendors` in the
+table). On their builds an upstream range match is only `possibly-affected` (`weak_evidence:
+vendor-backports`, confidence `low`), and the note says how to check: the CVE id in the package changelog
+(`zgrep CVE-… /usr/share/doc/<package>/changelog.Debian.gz`) means this build has the fix. The default
+`known-exploited` escalation needs `affected`, so these findings are not escalated. The KEV priority rule
+still makes them P1 so that they are checked first. Vendors that ship upstream releases as they are
+(NodeSource, Docker, PGDG, …) stay `affected` on a version match.
+
 Ubuntu's transitional debs that only install a snap (version `1snap1`, e.g. `chromium-browser`, `firefox`)
 carry no code: they are `not-affected`, with that reason in `explain`. The snap itself is not inventoried.
 

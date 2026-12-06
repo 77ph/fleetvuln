@@ -10,7 +10,9 @@
                        "nginx.com": "NGINX", "oss.oracle.com": "Oracle", "lists.mariadb.org": "MariaDB",
                        "percona.com": "Percona", "zabbix.com": "Zabbix", "gitlab.com": "GitLab"},
     "version_markers": {"nodesource": "NodeSource", "pgdg": "PostgreSQL (PGDG)", "deb.sury.org": "deb.sury.org",
-                        "~ppa": "a Launchpad PPA", "+maria~": "MariaDB"}
+                        "~ppa": "a Launchpad PPA", "+maria~": "MariaDB"},
+    "_backports_comment": "Repackagers that carry security fixes into older branches without changing the upstream version (deb.sury.org keeps end-of-life PHP branches patched; PPAs often do the same). An upstream range match on their builds is only possibly-affected: the package changelog says whether the fix is in.",
+    "backporting_vendors": ["deb.sury.org", "a Launchpad PPA"]
   },
   "rpm": {
     "distribution_vendors": {
