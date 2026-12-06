@@ -178,11 +178,13 @@ def run_cycle(db: Database, workdir: str, feeds: bool = True, collect: bool = Fa
                        dumps(stats), dumps(errors), cid))
         db.audit(SYSTEM, "cycle.run", "cycle", cid, None, {"status": status, "from_seq": since, "to_seq": to_seq})
         brief = briefing.build(db, since=since or 0)
+        # every open escalation, not the briefing's capped list: the oldest must not go unsent behind newer ones;
+        # each is sent once per channel (and again when reopened), so listing them every cycle costs nothing
         events = [{"type": "escalation", "title": e["subject"],
                    # a reopened escalation is news again
                    "dedupe_key": f"escalation:{e['id']}" + (f":{e['reopens']}" if e.get("reopens") else ""),
                    "text": f"{e['subject']}\nreason: {e['reason']}\nraised by: {e['raised_by']}", "escalation": e}
-                  for e in brief["escalations"]]
+                  for e in (dict(r) for r in db.q("SELECT * FROM escalations WHERE state='open' ORDER BY id"))]
         if brief["summary"]["needs_decision"] and status == "ok":
             events.append({"type": "cycle", "dedupe_key": f"cycle:{cid}", "title": f"cycle {cid}: "
                            f"{brief['summary']['needs_decision']} decisions needed "
