@@ -32,7 +32,12 @@ def parse_cpe(cpe: str) -> Optional[dict]:
     if len(p) < 6 or p[0] != "cpe" or p[1] != "2.3":
         return None
     return {"part": p[2], "vendor": p[3], "product": p[4], "version": p[5], "update": p[6] if len(p) > 6 else "*",
-            "target_sw": p[10] if len(p) > 10 else "*"}
+            "sw_edition": p[9] if len(p) > 9 else "*", "target_sw": p[10] if len(p) > 10 else "*"}
+
+
+# a CPE's software edition that is the free product (the one an extension directory carries); any other names a
+# separate product line, often with its own version numbering (a 'pro' edition fixed in 4.5 is not the free 1.5)
+FREE_EDITIONS = ("*", "-", "", "free", "lite", "community", "basic", "standard", "core")
 
 
 def _cpe_rows(cve: dict) -> list[dict]:
@@ -48,9 +53,12 @@ def _cpe_rows(cve: dict) -> list[dict]:
                 if not c:
                     continue
                 key = f"{c['vendor']}:{c['product']}"
-                row = rows.setdefault(key, {"kind": "upstream", "ecosystem": "cpe", "package": key, "scheme": "generic",
-                                            "ranges": [], "versions": [], "status": "affected",
-                                            "meta": {"part": c["part"], "conditional": False}})
+                ed = c["sw_edition"].lower()
+                row = rows.setdefault(key if ed in FREE_EDITIONS else f"{key}#{ed}", {
+                    "kind": "upstream", "ecosystem": "cpe", "package": key, "scheme": "generic", "ranges": [],
+                    "versions": [], "status": "affected", "meta": {"part": c["part"], "conditional": False}})
+                if ed not in FREE_EDITIONS:
+                    row["meta"]["sw_edition"] = ed[:40]
                 if c["target_sw"] not in ("*", "-", ""):
                     row["meta"]["target_sw"] = c["target_sw"]  # the platform an extension runs on
                 if conf_and:
