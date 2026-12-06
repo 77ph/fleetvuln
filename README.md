@@ -124,7 +124,8 @@ least-privilege tokens (`read`, `inventory`, `agent`, `admin`).
 
 OSV bulk exports (Debian, Ubuntu incl. Pro, Alpine, Rocky, AlmaLinux, Red Hat, SUSE/openSUSE and
 language ecosystems), the Debian security tracker's per-release triage (why a release has no fix:
-`no-dsa`, `ignored`, `undetermined`, … with the security team's reason), Red Hat CSAF/VEX statements for
+`no-dsa`, `ignored`, `undetermined`, … with the security team's reason), Ubuntu's per-release decisions from
+Canonical's VEX archive (ignored, deferred, needs triage, not affected), Red Hat CSAF/VEX statements for
 the RHEL family (affected, fix deferred, will not fix, not affected; every update signature-verified,
 [docs](docs/feeds-redhat-vex.md)), NVD API 2.0 (CPE ranges and CNA data; key optional), CISA KEV, FIRST EPSS
 (optional), and your own OSV-format advisories from local directories (vendor bulletins,

@@ -142,6 +142,8 @@ what it covers as a mitigation. KernelCare does not use this interface and is no
 * Red Hat VEX: verify and import the archive once (`zstd -dc csaf_vex_<date>.tar.zst | fleetvuln feeds import
   redhat-vex -`), then mirror the documents with their `.asc` files and set `feeds.redhat-vex.base_url` and
   `key_file` ([details](feeds-redhat-vex.md)).
+* Ubuntu VEX: copy `https://security-metadata.canonical.com/vex/vex-all.tar.xz` and set
+  `feeds.ubuntu-vex.url = "file:///srv/mirror/vex-all.tar.xz"`.
 * NVD: save API pages (JSON) and `fleetvuln feeds import nvd /srv/mirror/nvd/`.
 * KEV: `fleetvuln feeds import kev known_exploited_vulnerabilities.json`.
 * Local advisories (OSV format, any ecosystem, `cpe` for vendor:product) from `feeds.local.paths`.
@@ -181,7 +183,7 @@ queryable (`weak_evidence: unbounded` in the explanation); set the cap to `null`
 
 OSV says a Debian package is affected with no fix, but not *why*. The Debian security tracker says it,
 per release, and fleetvuln keeps it (`feeds.debian-tracker`, on by default when the fleet has Debian-family
-hosts; the file is fetched again only when it changed):
+hosts; the file is fetched again only when it changed). Ubuntu: [below](#ubuntu).
 
 | tracker status | what fleetvuln does |
 |---|---|
@@ -198,6 +200,26 @@ note, and `distro_status` works as a filter and group-by dimension:
 For the RHEL family the same role is played by Red Hat's VEX statements (fix deferred, will not fix, out of
 support scope, not affected), used when the host's own distribution has no statement: see
 [feeds-redhat-vex.md](feeds-redhat-vex.md).
+
+### Ubuntu
+
+For Ubuntu the same decisions come from Canonical's VEX archive (`feeds.ubuntu-vex`, on by default when the
+fleet has Ubuntu hosts). It is one file of about 85 MB, read as a stream, about 3–4 minutes once a day. Only
+the fleet's releases and installed package names are kept, and the archive is read again when the
+fleet gains a release or a package. The Ubuntu Pro (ESM) statement of a release applies to hosts with Pro
+enabled, the main archive's to the others.
+
+| Ubuntu's statement | note | what fleetvuln does |
+|---|---|---|
+| not affected, with the team's reason | `not-affected` | verdict `not-affected` |
+| under investigation (the tracker's `needs-triage`) | `undetermined` | verdict `possibly-affected` |
+| deferred | `postponed` | verdict kept; capped at `distro_no_dsa_cap` |
+| decided to not fix it (`ignored`) | `ignored` | verdict kept, **no cap**: Ubuntu also uses it for superseded HWE kernels and unmaintained packages, where the remedy is to move to another package |
+| no longer supported | `end-of-life` | verdict kept, no cap |
+| being actively worked on | `pending` | verdict kept; the note says a fix is coming |
+| needs fixing, fixed, not in the archive | — | nothing to add to OSV |
+
+The archive carries no signature: see [feed-authenticity.md](feed-authenticity.md).
 
 ## The distribution's own rating
 

@@ -72,6 +72,7 @@ URL_HOSTS = {
     "epss.empiricalsecurity.com",
     "salsa.debian.org",            # Debian security tracker data/CVE/list (owner, 2026-12-05)
     "security.access.redhat.com",  # Red Hat CSAF/VEX (owner, 2026-12-05)
+    "security-metadata.canonical.com",  # Ubuntu VEX (owner, 2026-12-06)
     "fleetvuln.example",  # documentation placeholder
 }
 

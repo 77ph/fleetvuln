@@ -183,24 +183,26 @@ class DebianTrackerSource(Source):
         self.save_state(last_success=now(), status="ok", error=None, stats=res)
         return res
 
-    def import_rows(self, rows: Iterable[tuple], log=print, force: bool = False) -> dict:
+    def import_rows(self, rows: Iterable[tuple], log=print, force: bool = False, in_scope=None) -> dict:
         """Replace this source's notes; mark vulnerabilities whose notes changed so the next cycle re-evaluates them.
 
         Refuses (unless ``force``) a file that would drop more than half of the stored notes: the tracker only
-        grows, so that is a truncated download or a broken or tampered mirror, not a real change.
+        grows, so that is a truncated download or a broken or tampered mirror, not a real change.  ``in_scope``
+        (optional, (ecosystem, package, vuln_id) -> bool) limits that count to notes the import still covers.
         """
         new: dict = {}
         for r in rows:
             if len(new) >= MAX_ROWS:
-                raise FeedError(f"debian-tracker: more than {MAX_ROWS} notes; refusing the file")
+                raise FeedError(f"{self.name}: more than {MAX_ROWS} notes; refusing the file")
             new[(r[0], r[1], r[2])] = r[3:]
         with self.db.tx() as c:
             old = {(r["ecosystem"], r["package"], r["vuln_id"]): (r["status"], r["reason"], r["urgency"])
                    for r in c.execute("SELECT * FROM distro_notes WHERE source=?", (self.name,))}
-            if not force and len(old) >= SHRINK_MIN_ROWS and len(new) < len(old) * SHRINK_LIMIT:
-                raise FeedError(f"debian-tracker: the file has {len(new)} notes, the stored data {len(old)}; refusing "
+            kept = len(old) if in_scope is None else sum(1 for k in old if in_scope(k))
+            if not force and kept >= SHRINK_MIN_ROWS and len(new) < kept * SHRINK_LIMIT:
+                raise FeedError(f"{self.name}: the file has {len(new)} notes, the stored data {kept}; refusing "
                                 f"to drop more than {int((1 - SHRINK_LIMIT) * 100)}% (truncated or tampered file?). "
-                                f"If the change is real: fleetvuln feeds sync --full debian-tracker")
+                                f"If the change is real: fleetvuln feeds sync --full {self.name}")
             changed = {k for k in new.keys() | old.keys() if new.get(k) != old.get(k)}
             for k in changed:
                 if k in new:
@@ -216,6 +218,6 @@ class DebianTrackerSource(Source):
                 for i in range(0, len(vids), 500):
                     chunk = vids[i:i + 500]
                     c.execute(f"UPDATE vulns SET seq=? WHERE id IN ({','.join('?' * len(chunk))})", (seq, *chunk))
-        log(f"debian-tracker: {len(new)} notes, {len(changed)} changed ({len(vids)} vulnerabilities)")
+        log(f"{self.name}: {len(new)} notes, {len(changed)} changed ({len(vids)} vulnerabilities)")
         return {"mode": "full", "rows": len(new), "changed": len(changed), "vulns": len(vids)}
 

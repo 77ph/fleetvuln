@@ -83,6 +83,7 @@ NOTE_MEANING = {
     "end-of-life": "the package no longer receives security support in this release",
     "undetermined": "the security team has not yet determined whether this release is affected",
     "not-affected": "the security team states this release is not affected",
+    "pending": "the security team is preparing a fix for this release",
     # vendor statements (Red Hat CSAF/VEX)
     "affected": "the vendor lists this release as affected and has no fix yet",
     "fix-deferred": "the vendor has deferred the fix; it may come with a later update",
@@ -245,8 +246,13 @@ class Correlator:
             return None
         names = [n for n in (comp["source_name"], comp["name"]) if n]
         fams = {e.split(":", 1)[0] for e in rels}
+        # one release can have a statement for its main archive and one for its Ubuntu Pro (ESM) packages:
+        # the Pro one applies where Pro is enabled, the main archive's everywhere else
+        pro_first = bool((loads(ctx.host["facts"], {}) or {}).get("ubuntu_pro"))
+        order = {e: (0 if (":Pro:" in e) == pro_first else 1, i) for i, e in enumerate(rels)}
         for name in names:
-            rel = next((r for r in rows if r["package"] == name and r["ecosystem"] in rels), None)
+            rel = min((r for r in rows if r["package"] == name and r["ecosystem"] in order),
+                      key=lambda r: order[r["ecosystem"]], default=None)
             fam = next((r for r in rows if r["package"] == name and r["ecosystem"] in fams), None)
             if rel is None and fam is None:
                 continue
