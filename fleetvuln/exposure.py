@@ -8,6 +8,7 @@ listener is 'private', and the exposure label of the host stays the operator's s
 from __future__ import annotations
 
 import ipaddress
+from fnmatch import fnmatchcase
 from functools import lru_cache
 from typing import Optional
 
@@ -159,6 +160,8 @@ def reachable(host, comp, vuln) -> tuple:
         if av == "N":
             return True, "a network-exploitable kernel flaw on an internet-facing host"
         return False, "a kernel flaw with no attack vector published yet"
+    if any(fnmatchcase((comp["name"] or "").lower(), w) for w in data.get("not_services") or []):
+        return False, "a client or tool package: it does not listen"
     e = host_exposure(host["facts"])
     services, served = data["network_services"], data.get("served_through_listeners") or []
     if e["derived"] == "unknown":
@@ -175,8 +178,34 @@ def reachable(host, comp, vuln) -> tuple:
     if own:
         more = f" and {len(own) - 1} more" if len(own) > 1 else ""
         return True, f"listens: {describe(own[0])}{more}"
+    anon = [x for x in cands if not (x.get("exe") or x.get("process") or x.get("package"))]
     if _matches(names, served):
-        return True, f"served through the host's public listeners ({describe(cands[0])})"
-    if _matches(names, services) and any(not (x.get("exe") or x.get("process") or x.get("package")) for x in cands):
-        return True, "a network service, and a public listener's process is not visible (collector without root)"
+        web_ports = set(data.get("web_ports") or [])
+        web_names = set(data.get("web_servers") or [])
+        web = [x for x in cands if (x.get("proto") == "tcp" or x.get("port") == 443) and (
+            _listener_names(x) & web_names or (x in anon and x.get("port") in web_ports))]
+        if web:
+            return True, f"served through the host's public web listener ({describe(web[0])})"
+        return False, "no public web listener to serve it through"
+    if _matches(names, services) and anon:
+        ports = _service_ports(names, data.get("service_ports") or {})
+        hit = [x for x in anon if ports is None or x.get("port") in ports]
+        if hit:
+            return True, (f"a network service, and a public listener on its port is not attributed (collector without "
+                          f"root): {describe(hit[0])}" if ports else
+                          "a network service, and a public listener's process is not visible (collector without root)")
     return False, "does not listen on a public address"
+
+
+def _listener_names(x: dict) -> set:
+    exe = (x.get("exe") or "").replace(" (deleted)", "")
+    return {n.lower() for n in (exe.rsplit("/", 1)[-1], x.get("process") or "", x.get("package") or "") if n}
+
+
+def _service_ports(names: set, table: dict) -> Optional[set]:
+    """The usual ports of a service matched by name; None when the table does not know it."""
+    out = set()
+    for pat, ports in table.items():
+        if _matches(names, [pat]):
+            out |= set(ports)
+    return out or None

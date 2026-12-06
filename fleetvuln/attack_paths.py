@@ -12,6 +12,7 @@ memory-safety flaw. Everything listed carries finding ids and remediation units 
 from __future__ import annotations
 
 import re
+from fnmatch import fnmatchcase
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -81,7 +82,8 @@ def classify(row) -> Optional[tuple]:
     """('entry'|'escalation', basis) for one finding row, or None."""
     m = vector(row["cvss_vector"])
     names = _names(row)
-    if is_entry_vector(m) and _matches(names, DATA["network_services"]):
+    client = any(fnmatchcase((row["comp_name"] or "").lower(), w) for w in DATA.get("not_services") or [])
+    if is_entry_vector(m) and not client and _matches(names, DATA["network_services"]):
         return "entry", "cvss"
     kernel = row["comp_class"] == "kernel"
     if kernel or _matches(names, DATA["privilege_boundaries"]):
@@ -167,6 +169,8 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
         kind = "remote-to-root" if to_root else "remote-entry"
         priority = "P1" if internet and (to_root or any(e["kev"] for e in entries) or fresh) else \
             "P2" if internet or to_root else "P3"
+        if priority == "P1" and not any(e["verdict"] == "affected" for e in entries):
+            priority = "P2"  # only possibly-affected entries (e.g. a backporting vendor's build): not an incident yet
         e0 = entries[0]
         story = (f"{e0['component']} {e0['vuln']} (network, no authentication)"
                  + (f" then {escal[0]['component']} {escal[0]['vuln']} (local privilege escalation)" if to_root else "")

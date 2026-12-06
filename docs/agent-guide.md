@@ -44,7 +44,7 @@ Authorization: Bearer <agent token>
 | field | use |
 |---|---|
 | `cursor.next` | store it; pass as `?since=` next time (or use `GET /changes?since=`) |
-| `attack_paths[]` | **read first.** Per host, a remote unauthenticated entry (network, no privileges, no user interaction, high impact, in a network-facing service) combined with local escalations to root (the running kernel, setuid helpers, the C library) found on the same host. `kind` is `remote-to-root` or `remote-entry`, and `story` is one line. `P1` means an internet-facing host (label or public listeners) whose entry service is reachable from the internet (see §7), with an escalation, a KEV entry, or an entry published in the last 14 days. `fix_units` are the `needs_decision` units that break the path: fixing the entry or every escalation is enough. `confidence: low` means a possibly-affected verdict, or a kernel escalation judged by its description because it has no CVSS yet. All paths: `GET /api/v1/attack-paths` |
+| `attack_paths[]` | **read first.** Per host, a remote unauthenticated entry (network, no privileges, no user interaction, high impact, in a network-facing service) combined with local escalations to root (the running kernel, setuid helpers, the C library) found on the same host. `kind` is `remote-to-root` or `remote-entry`, and `story` is one line. `P1` means an internet-facing host (label or public listeners) whose entry service is reachable from the internet (see §7) and at least one entry is `affected` (possibly-affected entries alone give `P2`), with an escalation, a KEV entry, or an entry published in the last 14 days. `fix_units` are the `needs_decision` units that break the path: fixing the entry or every escalation is enough. `confidence: low` means a possibly-affected verdict, or a kernel escalation judged by its description because it has no CVSS yet. All paths: `GET /api/v1/attack-paths` |
 | `needs_decision[]` | **remediation units**: one action (`upgrade-package`, `rebuild-or-upgrade-upstream`, `reboot`, `no-fix-available`, `upgrade-or-replace`, `investigate`) on one target, with all affected hosts, vulns and `finding_ids`. Each unit has a `unit` id. A unit lists at most 200 `finding_ids` and 25 `vulns`; `finding_count` and `vuln_count` are the totals, and `finding_ids_truncated` says the list is partial |
 | `state_changes[]` | what the system did on its own (remediated after an upgrade, reopened on regression, verdict changes) |
 | `review_due[]` | deferred / accepted-risk findings past their review date |
@@ -166,7 +166,11 @@ internet-facing host:
   through the host's public listeners (TLS and HTTP/2 libraries, PHP and other runtimes behind a web server;
   `served_through_listeners` in `data/attack_paths.json`). A network-exploitable flaw in the running kernel is
   reachable. When listeners were not collected, the component's name decides (`network_services`). With an
-  `exposure: internet` label, listeners on private addresses count too, since NAT is invisible from the host.
+  `exposure: internet` label, listeners on private addresses count too, since NAT is invisible from the host;
+- a collector without root cannot see who owns other users' listeners: then a service counts only through a
+  listener on one of its usual ports (`service_ports`), and libraries and runtimes only through a web port;
+- client and tool packages (`openssh-client`, `*-utils`, client libraries; `not_services`) never count, and are
+  never attack-path entries. Run the collector as root (or via sudo) for exact attribution.
 
 Each finding on an internet-facing host says why in its explanation notes ("reachable from the internet: listens:
 /usr/sbin/nginx tcp 0.0.0.0:443 (public)", or "not reachable …: does not listen on a public address"). Priorities
