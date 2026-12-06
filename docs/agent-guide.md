@@ -44,7 +44,7 @@ Authorization: Bearer <agent token>
 | field | use |
 |---|---|
 | `cursor.next` | store it; pass as `?since=` next time (or use `GET /changes?since=`) |
-| `attack_paths[]` | **read first.** Per host, a remote unauthenticated entry (network, no privileges, no user interaction, high impact, in a network-facing service) combined with local escalations to root (the running kernel, setuid helpers, the C library) found on the same host. `kind` is `remote-to-root` or `remote-entry`, and `story` is one line. `P1` means an internet-facing host with an escalation, a KEV entry, or an entry published in the last 14 days. `fix_units` are the `needs_decision` units that break the path: fixing the entry or every escalation is enough. `confidence: low` means a possibly-affected verdict, or a kernel escalation judged by its description because it has no CVSS yet. All paths: `GET /api/v1/attack-paths` |
+| `attack_paths[]` | **read first.** Per host, a remote unauthenticated entry (network, no privileges, no user interaction, high impact, in a network-facing service) combined with local escalations to root (the running kernel, setuid helpers, the C library) found on the same host. `kind` is `remote-to-root` or `remote-entry`, and `story` is one line. `P1` means an internet-facing host (label or public listeners) whose entry service is reachable from the internet (see §7), with an escalation, a KEV entry, or an entry published in the last 14 days. `fix_units` are the `needs_decision` units that break the path: fixing the entry or every escalation is enough. `confidence: low` means a possibly-affected verdict, or a kernel escalation judged by its description because it has no CVSS yet. All paths: `GET /api/v1/attack-paths` |
 | `needs_decision[]` | **remediation units**: one action (`upgrade-package`, `rebuild-or-upgrade-upstream`, `reboot`, `no-fix-available`, `upgrade-or-replace`, `investigate`) on one target, with all affected hosts, vulns and `finding_ids`. Each unit has a `unit` id. A unit lists at most 200 `finding_ids` and 25 `vulns`; `finding_count` and `vuln_count` are the totals, and `finding_ids_truncated` says the list is partial |
 | `state_changes[]` | what the system did on its own (remediated after an upgrade, reopened on regression, verdict changes) |
 | `review_due[]` | deferred / accepted-risk findings past their review date |
@@ -138,13 +138,14 @@ briefing and kept with the original rationale for lessons learned. Do not hide t
 
 ## 7. Escalate per policy
 
-Policy rules raise escalations automatically (e.g. KEV + affected, critical on internet-facing
-hosts). A policy escalation is one decision: one per remediation unit on a host (action + target) and rule,
+Policy rules raise escalations automatically (e.g. KEV + affected, critical and reachable from the
+internet). A policy escalation is one decision: one per remediation unit on a host (action + target) and rule,
 not one per finding. Its `scope` names the host and unit. It is answered by itself, with the decision
 carried into `clear_reason`, once none of its findings waits for a decision any more (all deferred,
 accepted, mitigated, remediated or closed). It also lapses, with "rule … no longer applies" in
 `clear_reason`, when its rule matches none of its waiting findings any more (a verdict became
-possibly-affected, the CVE left KEV, the host lost its `exposure: internet` label, or the policy changed).
+possibly-affected, the CVE left KEV, the component stopped being reachable from the internet, or the policy
+changed).
 Those findings stay open for normal triage. It reopens when a finding of the unit needs a decision again
 under the rule.
 
@@ -155,6 +156,22 @@ the cycle when the path is gone (the entry fixed or mitigated, every escalation 
 reopened, and notified again, if it comes back. Do not clear it by hand to silence it: break the path, or mitigate
 the entry with a recorded mitigation. Cycle stats carry `attack_paths.max_hours_since_entry_published` for the paths
 raised in that cycle: the detection lag, to be kept in hours.
+
+**Reachable from the internet.** The default rules give internet priority (critical → P1, high → P2, the
+`critical-internet` escalation) only to findings with `reachable: true`, not to every finding on an
+internet-facing host:
+- the host's exposure is `internet`: its `exposure` label or, without one, a listener on a public address;
+- the flaw is exploitable over the network (CVSS `AV:N`) or has no vector yet;
+- the component listens on a public address (matched by executable, process or owning package), or is reached
+  through the host's public listeners (TLS and HTTP/2 libraries, PHP and other runtimes behind a web server;
+  `served_through_listeners` in `data/attack_paths.json`). A network-exploitable flaw in the running kernel is
+  reachable. When listeners were not collected, the component's name decides (`network_services`). With an
+  `exposure: internet` label, listeners on private addresses count too, since NAT is invisible from the host.
+
+Each finding on an internet-facing host says why in its explanation notes ("reachable from the internet: listens:
+/usr/sbin/nginx tcp 0.0.0.0:443 (public)", or "not reachable …: does not listen on a public address"). Priorities
+follow the listeners on the next cycle. A policy that still uses `labels: {exposure: internet}` in its rules keeps
+the old behaviour: every finding on the host.
 
 Raise your own when a decision is the human's: `POST /api/v1/escalations {subject, reason,
 finding_id}`. Clear them with a reason once handled; these are never answered automatically.

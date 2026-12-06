@@ -8,6 +8,7 @@ listener is 'private', and the exposure label of the host stays the operator's s
 from __future__ import annotations
 
 import ipaddress
+from functools import lru_cache
 from typing import Optional
 
 from .db import loads
@@ -48,9 +49,20 @@ def scope(address: str) -> str:
     return "public" if ip.is_global or any(ip in n for n in DOC_NETS if n.version == ip.version) else "private"
 
 
+@lru_cache(maxsize=256)
+def _host_exposure_text(facts: str) -> dict:
+    return _host_exposure(loads(facts, {}))
+
+
 def host_exposure(facts) -> dict:
-    """{'derived': internet|internal|local-only|unknown, 'public': [...], 'listeners': [...], 'note': str}."""
-    f = loads(facts, {}) if isinstance(facts, (str, bytes)) or facts is None else facts
+    """{'derived': internet|internal|local-only|unknown, 'public': [...], 'listeners': [...], 'note': str}.
+    The result is shared between callers (cached per facts text): do not modify it."""
+    if isinstance(facts, str):
+        return _host_exposure_text(facts)
+    return _host_exposure(loads(facts, {}) if isinstance(facts, bytes) or facts is None else facts)
+
+
+def _host_exposure(f) -> dict:
     exp = (f or {}).get("exposure")
     if not isinstance(exp, dict):
         return {"derived": "unknown", "public": [], "listeners": [], "note": "listeners not collected"}
@@ -99,3 +111,72 @@ def describe(x: dict) -> str:
     addr = f"[{addr}]" if ":" in addr else addr
     who = (x.get("exe") or x.get("process") or "?")
     return f"{who} {x.get('proto')} {addr}:{x.get('port')} ({x.get('reach', '?')})"
+
+
+def _vector(v: Optional[str]) -> dict:
+    out = {}
+    for part in (v or "").split("/"):
+        k, _, val = part.partition(":")
+        if k and val and k != "CVSS":
+            out[k] = val
+    return out
+
+
+def _matches(names: set, wanted: list) -> bool:
+    for w in wanted:
+        w = w.lower()
+        if (w.endswith("*") and any(n.startswith(w[:-1]) for n in names)) or w in names:
+            return True
+    return False
+
+
+def component_names(comp) -> set:
+    from .inventory import upstream_identity
+    out = set()
+    for n in (comp["name"], comp["source_name"], comp["upstream"]):
+        if n:
+            out.add(n.lower())
+            out.add(upstream_identity(n)["upstream"].lower())
+    return out
+
+
+def reachable(host, comp, vuln) -> tuple:
+    """(reachable from the internet?, why): the host's exposure is internet AND the flaw is network-exploitable (or
+    unscored) AND the component faces the network: it listens on a public address, or it is reached through the
+    host's public listeners (a TLS library, a runtime behind a web server). Without collected listeners the
+    component's name decides (data/attack_paths.json network_services). (False, '') on hosts not facing the internet.
+    """
+    from .inventory import _load
+    data = _load("attack_paths.json")
+    exp, src = effective_exposure(host)
+    if exp != "internet" or comp is None:
+        return False, ""
+    av = _vector(vuln["cvss_vector"] if vuln is not None else None).get("AV")
+    if av and av != "N":
+        return False, f"not exploitable over the network (CVSS AV:{av})"
+    names = component_names(comp)
+    if comp["class"] == "kernel":
+        if av == "N":
+            return True, "a network-exploitable kernel flaw on an internet-facing host"
+        return False, "a kernel flaw with no attack vector published yet"
+    e = host_exposure(host["facts"])
+    services, served = data["network_services"], data.get("served_through_listeners") or []
+    if e["derived"] == "unknown":
+        if _matches(names, services) or _matches(names, served):
+            return True, "a network service on an internet-facing host (listeners not collected)"
+        return False, "not a network service (listeners not collected: judged by name)"
+    # a label saying internet covers NAT and port forwarding the host cannot see: private listeners count too
+    cands = [x for x in e["listeners"] if x["reach"] == "public" or (src == "label" and x["reach"] == "private")]
+    if not cands:
+        return False, "nothing listens on a public address"
+    own = listeners_of({"listeners": cands}, names, comp["name"])
+    path = (comp["path"] or "") if "path" in comp.keys() else ""
+    own += [x for x in cands if path and (x.get("exe") or "").replace(" (deleted)", "") == path and x not in own]
+    if own:
+        more = f" and {len(own) - 1} more" if len(own) > 1 else ""
+        return True, f"listens: {describe(own[0])}{more}"
+    if _matches(names, served):
+        return True, f"served through the host's public listeners ({describe(cands[0])})"
+    if _matches(names, services) and any(not (x.get("exe") or x.get("process") or x.get("package")) for x in cands):
+        return True, "a network service, and a public listener's process is not visible (collector without root)"
+    return False, "does not listen on a public address"
