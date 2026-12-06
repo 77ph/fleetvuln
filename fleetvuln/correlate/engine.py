@@ -33,6 +33,7 @@ RULES_VERSION = 7  # 2: distribution triage notes (Debian tracker); 3: vendor st
 #                   4: package origin (third-party packages are not judged by the distribution), snap stubs;
 #                   5: builds of backporting vendors (deb.sury.org, PPAs) matched upstream are possibly-affected
 #                   6: kernel flaws in blocked protocol modules, flaws in optional modules not enabled (weak evidence)
+#                   7: a kernel module or subsystem is attributed from the fix's subsystem path, not a passing mention
 
 KERNEL_SUBSYSTEMS = _load_data("kernel_subsystems.json")["subsystems"]
 AUTOLOAD_MODULES = [dict(m, _re=[re.compile(p, re.I) for p in m["patterns"]])
