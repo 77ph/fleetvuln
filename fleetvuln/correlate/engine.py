@@ -360,7 +360,7 @@ class Correlator:
                                          [*ctx.vendor, *names], vuln_ids))
         # packages fall back to upstream data only when their distro feed has synced (and lacks a statement);
         # before the first sync that would only produce noise -- it is reported as a coverage gap instead
-        if cls in ("source-build", "firmware") or (cls == "kernel" and not comp["pkg_type"]) or (
+        if cls in ("source-build", "firmware", "application") or (cls == "kernel" and not comp["pkg_type"]) or (
                 is_pkg and comp["upstream"] in KNOWN and not ctx.awaiting) or (
                 third_party and self.has_upstream_identity(comp)):
             cpes, cna = self.upstream_keys(comp)
@@ -396,6 +396,8 @@ class Correlator:
             ev = self._eval_third_party(ctx, comp, vid, rows, package_origin(comp, ctx.host["os_id"] or ""))
         elif cls == "package" or (cls == "kernel" and comp["pkg_type"]):
             ev = self._eval_distro(ctx, comp, vid, rows)
+        elif cls == "application":
+            ev = self._eval_upstream(ctx, comp, vid, rows, origin="application")
         else:
             ev = self._eval_upstream(ctx, comp, vid, rows, origin="source-build")
         if cls == "kernel":
@@ -616,9 +618,13 @@ class Correlator:
                        version: Optional[str] = None) -> Evaluation:
         version = version if version is not None else (comp["version"] or "")
         ev = Evaluation(vid, NOT_AFFECTED, "upstream")
-        if origin == "source-build":
-            ev.notes.append("source-built/custom component: distribution patches cannot remediate it; "
-                            "upgrade or rebuild from upstream")
+        if origin == "application":
+            ev.notes.append(f"web application found by its profile ({comp['detection'] or 'app profile'}): "
+                            "distribution updates do not cover it; update it from its vendor")
+        if origin in ("source-build", "application"):
+            if origin == "source-build":
+                ev.notes.append("source-built/custom component: distribution patches cannot remediate it; "
+                                "upgrade or rebuild from upstream")
             ev.checks.append({"check": "component", "result": f"{comp['name']} {version or '?'}",
                               "evidence": f"{comp['path'] or ''} ({comp['detection'] or 'unknown detection'})".strip()})
         upstream_rows = rows.get("upstream", [])
@@ -663,6 +669,10 @@ class Correlator:
             ev.notes.append("range is unbounded, platform-conditional, or the version could not be ordered with certainty")
         if all(m and m.get("all_versions") for _, m in hits):
             ev.weak_evidence = "unbounded"  # no version constraint at all: weakest possible match
+        if origin == "application":
+            last = [m["last_affected"] for _, m in hits if m and m.get("last_affected")]
+            ev.remediation = {"action": "upgrade-application", "component": comp["name"], "path": comp["path"],
+                              "to": fix or (f"> {last[0]}" if last else None)}
         if origin == "source-build":
             last = [m["last_affected"] for _, m in hits if m and m.get("last_affected")]
             ev.remediation = {"action": "rebuild-or-upgrade-upstream", "component": comp["name"], "path": comp["path"],

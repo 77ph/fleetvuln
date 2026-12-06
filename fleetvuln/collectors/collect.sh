@@ -314,6 +314,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGFILES=0
     NGFCGI=""
     NGUP=""
+    NGROOTS=""
     for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
         [ -r "$c" ] || continue
         d=${c%/*}
@@ -331,6 +332,10 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         printf '%s\n' "$body" | grep -qE '^[[:space:]]*mail[[:space:]]*\{' && NGF="$NGF mail"
         printf '%s\n' "$body" | grep -qE '^[[:space:]]*mirror[[:space:]]+[^o[:space:]]' && NGF="$NGF mirror"
         printf '%s\n' "$body" | grep -qE '^[[:space:]]*ssi[[:space:]]+on' && NGF="$NGF ssi"
+        # document roots: where application profiles look for sites (a root set from a variable cannot be read)
+        NGROOTS="$NGROOTS $(printf '%s\n' "$body" | tr ';{}' '\n\n\n' |
+                             sed -n 's/^[[:space:]]*root[[:space:]]\{1,\}\([^$[:space:]]*\)[[:space:]]*$/\1/p' |
+                             sort -u | head -n 200 | tr '\n' ' ')"
         # where nginx hands requests on: FastCGI targets (an upstream name is resolved to its servers), and
         # whether it proxies at all (a pure reverse proxy runs no local application code)
         for t in $(printf '%s\n' "$body" | sed -n 's/.*fastcgi_pass[[:space:]]\{1,\}\([^;[:space:]]*\).*/\1/p' | sort -u); do
@@ -383,6 +388,94 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     done
     [ -n "$FPM" ] && meta fact.php.fpm_pools "$(printf '%s\n' $FPM | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
 fi
+
+# ------------------------------------------------------------------ applications (profiles)
+# Web applications are files, not packages. What an application looks like, where its version is written and
+# where its extensions live comes from application profiles (data, not code: docs/app-profiles.md): the
+# catalog the server sends in FV_APPS, plus /etc/fleetvuln/apps.d/*.app (the administrator's own profiles, and
+# 'instance <app> <root>' lines declaring where an application lives). Only fixed extractors run; paths are
+# relative to the site root and may not leave it. Read-only, bounded.
+app_extract() {  # app_extract <kind> <file> <field>: a version (or title) as the application itself writes it
+    case "$1" in
+        php-assign) sed -n "s/^[[:space:]]*\$$3[[:space:]]*=[[:space:]]*['\"]\([^'\"]*\)['\"].*/\1/p" "$2" ;;
+        php-const) sed -n -e "s/.*const[[:space:]]\{1,\}$3[[:space:]]*=[[:space:]]*['\"]\([^'\"]*\)['\"].*/\1/p" \
+                          -e "s/.*define([[:space:]]*['\"]$3['\"][[:space:]]*,[[:space:]]*['\"]\([^'\"]*\)['\"].*/\1/p" "$2" ;;
+        header) head -n 60 "$2" | tr -d '\r' | sed -n "s/^[[:space:]*#@/]*$3:[[:space:]]*//p" ;;
+        json) sed -n "s/.*\"$3\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$2" ;;
+        xml-tag) sed -n "s/.*<$3>[[:space:]]*\([^<]*\)<\/$3>.*/\1/p" "$2" ;;
+        line) head -n 1 "$2" ;;
+    esac 2>/dev/null | head -n 1 | tr -d '\r' | tr '\t' ' ' | cut -c1-200 | sed 's/[[:space:]]*$//'
+}
+app_safe() {  # a profile path: relative, no parent directories, no metacharacters beyond a glob star
+    case "$1" in ""|/*|*..*|*[!A-Za-z0-9_./*-]*) return 1 ;; esac
+}
+app_field() {  # a field or variable name an extractor puts into a sed expression: letters, digits, _ - and space
+    case "$1" in ""|*[!A-Za-z0-9_\ -]*) return 1 ;; esac
+}
+APPS=$(printf '%s\n' "${FV_APPS:-}"; cat /etc/fleetvuln/apps.d/*.app 2>/dev/null)
+APPS=$(printf '%s\n' "$APPS" | grep -v '^[[:space:]]*#' | grep "$(printf '\t')")
+APPN=0
+APPFOUND=""
+for app in $(printf '%s\n' "$APPS" | awk -F'\t' '$1 == "app" && $2 ~ /^[a-z0-9_-]+$/ { print $2 }' | sort -u); do
+    prof=$(printf '%s\n' "$APPS" | awk -F'\t' -v a="$app" '$1 == "app" { cur = $2; next } cur == a')
+    get() { printf '%s\n' "$prof" | awk -F'\t' -v k="$1" '$1 == k' | head -n "${2:-1}"; }
+    marker=$(get marker | cut -f2); app_safe "$marker" || continue
+    vline=$(get version); vkind=$(printf '%s' "$vline" | cut -f2); vfile=$(printf '%s' "$vline" | cut -f3)
+    vfield=$(printf '%s' "$vline" | cut -f4)
+    comp=$(get component); ckind=$(printf '%s' "$comp" | cut -f2); cid=$(printf '%s' "$comp" | cut -f3)
+    cname=$(printf '%s' "$comp" | cut -f4)
+    title=$(get title | cut -f2)
+    subs=". $(get subdir 10 | cut -f2 | tr '\n' ' ')"
+    search=$(get search 10 | cut -f2 | tr '\n' ' ')
+    declared=$(printf '%s\n' "$APPS" | awk -F'\t' -v a="$app" '$1 == "instance" && $2 == a { print $3 }')
+    seen=""; found=0
+    # shellcheck disable=SC2086
+    for r in $declared ${NGROOTS:-} $search /var/www /var/www/* /var/www/*/* /srv/www/* /srv/http /usr/share/nginx/html \
+             /home/*/public_html /home/*/www; do
+        for sd in $subs; do
+            [ "$sd" = . ] || app_safe "$sd" || continue
+            w=$r; [ "$sd" = . ] || w="$r/$sd"
+            [ -r "$w/$marker" ] || continue
+            case " $seen " in *" $w "*) continue ;; esac
+            seen="$seen $w"; found=$((found + 1)); APPN=$((APPN + 1))
+            [ "$found" -gt 50 ] && break 2
+            v=""; app_safe "$vfile" && app_field "$vfield" && v=$(app_extract "$vkind" "$w/$vfile" "$vfield")
+            case "$ckind" in
+                cpe) printf 'C\t%s\t%s\t%s\t%s\tapp profile %s\tapplication\n' "$app" "$v" "$w" "$cid" "$app" ;;
+                ecosystem) printf 'L\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cid" "${cname:-$app}" "$v" "$w" "$title" "$app" ;;
+            esac
+            printf '%s\n' "$prof" | awk -F'\t' '$1 == "ext"' | head -n 10 | while IFS="$(printf '\t')" read -r _ eco eglob ekind efile efield etitle; do
+                app_safe "$eglob" && app_safe "$efile" && app_field "$efield" || continue
+                [ -z "$etitle" ] || app_field "$etitle" || continue
+                n=0
+                for d in $w/$eglob; do
+                    n=$((n + 1)); [ "$n" -gt 300 ] && break
+                    if [ -d "$d" ]; then
+                        main=""
+                        for f in $d/$efile; do
+                            [ -f "$f" ] || continue
+                            if [ -n "$etitle" ]; then grep -q -s "$etitle:" "$f" || continue; fi
+                            main=$f; break
+                        done
+                    else
+                        case "${d##*/}" in $efile) ;; *) continue ;; esac
+                        main=$d
+                        [ -z "$etitle" ] || grep -q -s "$etitle:" "$main" || continue
+                    fi
+                    [ -n "$main" ] || continue
+                    slug=${d##*/}; [ -d "$d" ] || slug=${slug%.*}
+                    t=""; [ -n "$etitle" ] && t=$(app_extract "$ekind" "$main" "$etitle")
+                    printf 'L\t%s\t%s\t%s\t%s\t%s\t%s\n' "$eco" "$slug" "$(app_extract "$ekind" "$main" "$efield")" "$d" "$t" "$app"
+                done
+            done
+        done
+    done
+    for r in $declared; do
+        case " $seen " in *" $r "*|*" $r/"*) ;; *) printf 'W\tdeclared %s at %s: %s not found\n' "$app" "$r" "$marker" ;; esac
+    done
+    [ "$found" -gt 0 ] && APPFOUND="$APPFOUND $app:$found"
+done
+[ -n "$APPFOUND" ] && meta fact.apps.found "${APPFOUND# }"
 
 # ------------------------------------------------------------------ declared components
 # /etc/fleetvuln/components.d/*.tsv:  name<TAB>version<TAB>path<TAB>cpe<TAB>detection<TAB>class

@@ -105,6 +105,11 @@ def rules_fingerprint() -> str:
         if fn.endswith(".json"):
             with open(os.path.join(data, fn), "rb") as f:
                 h.update(fn.encode() + b"\0" + f.read())
+    apps_dir = os.path.join(data, "apps")  # application profiles: how extensions are named in advisories
+    for fn in sorted(os.listdir(apps_dir)) if os.path.isdir(apps_dir) else []:
+        if fn.endswith(".app"):
+            with open(os.path.join(apps_dir, fn), "rb") as f:
+                h.update(b"apps/" + fn.encode() + b"\0" + f.read())
     return h.hexdigest()
 
 

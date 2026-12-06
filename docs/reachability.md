@@ -93,8 +93,8 @@ matched by their usual ports and the result is `unverified`.
 
 ## What is next
 
-- **The web application layer.** WordPress core and plugins are files, not packages. Their inventory per site
-  root, and the site behind each vhost, is the next collector step.
+- **The web application layer.** Applications and their extensions are found by profiles
+  (`docs/app-profiles.md`). Next: tie each site root to the nginx `server` block that serves it.
 - **Loaded PHP extensions** per fpm pool, so an extension that is installed but not loaded is not counted as
   reached.
 - **Foothold chaining** across the whole host: one reachable entry makes the host's `conditional` local flaws and
