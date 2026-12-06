@@ -17,6 +17,7 @@ from typing import Optional
 
 from .cvss import sev_rank
 from .db import SYSTEM, Database, dumps, loads, now as now_ts, parse_ts
+from .exposure import effective_exposure, reachable
 from .inventory import _load as _load_data, upstream_identity
 
 DATA = _load_data("attack_paths.json")
@@ -91,8 +92,15 @@ def classify(row) -> Optional[tuple]:
     return None
 
 
+def _entry_reachable(db: Database, host, e: dict) -> bool:
+    comp = db.one("SELECT * FROM components WHERE host_id=? AND key=?", (host["id"], e["component_key"]))
+    vuln = db.one("SELECT * FROM vulns WHERE id=?", (e["vuln"],))
+    return reachable(host, comp, vuln)[0]
+
+
 def _item(row, basis: str) -> dict:
     return {"finding_id": row["id"], "vuln": row["vuln_id"], "component": row["comp_name"],
+            "component_key": row["component_key"],
             "verdict": row["verdict"], "state": row["state"], "severity": row["severity"],
             "cvss": row["cvss_score"], "vector": row["cvss_vector"], "kev": bool(row["kev"]),
             "published": row["published"], "basis": basis}
@@ -136,14 +144,21 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
         h["units"][c[0]].add(unit_id(_unit_key(r)))
     if not by_host:
         return []
-    hosts = {r["id"]: r for r in db.q("SELECT id, labels, eol FROM hosts WHERE id IN (%s)" % ",".join("?" * len(by_host)),
+    hosts = {r["id"]: r for r in db.q("SELECT * FROM hosts WHERE id IN (%s)" % ",".join("?" * len(by_host)),
                                       list(by_host))}
     out = []
     for hid, h in by_host.items():
         if not h["entry"]:
             continue  # local escalations alone are not a path from outside
-        labels = loads(hosts[hid]["labels"], {}) if hid in hosts else {}
-        exposure = (labels or {}).get("exposure") or "unknown"
+        host = hosts.get(hid)
+        exposure, source = effective_exposure(host) if host is not None else ("unknown", "none")
+        if exposure == "internet":
+            # an entry is from the internet only if its service is reachable there (listeners, when collected)
+            reach = [e for e in h["entry"] if _entry_reachable(db, host, e)]
+            if not reach:
+                exposure = "internet (entry service not listening publicly)"
+            else:
+                h["entry"] = reach
         entries = _ordered(h["entry"])
         escal = _ordered(h["escalation"])
         fresh = [e for e in entries if _age_days(e["published"], now) < FRESH_DAYS]
@@ -158,7 +173,8 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
                  + (": remote code execution to root" if to_root else ": remote compromise of the service")
                  + ("" if internet else f"; exposure '{exposure}'"))
         out.append({
-            "host": hid, "kind": kind, "priority": priority, "exposure": exposure, "story": story,
+            "host": hid, "kind": kind, "priority": priority, "exposure": exposure, "exposure_source": source,
+            "story": story,
             "fresh": bool(fresh), "newest_entry_published": max((e["published"] or "" for e in entries), default="") or None,
             "kev": any(i["kev"] for i in entries + escal),
             "entries": entries[:LISTED], "entry_count": len(entries),

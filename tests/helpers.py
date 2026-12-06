@@ -172,3 +172,20 @@ class TempDir:
 
     def __exit__(self, *a):
         shutil.rmtree(self.path, ignore_errors=True)
+
+
+# The label-only internet rules (policies written before the 'reachable' condition): tests of escalation and
+# capping mechanics use them so that their fictitious packages need not look like network services.
+LABEL_INTERNET_RULES = {"defaults": {
+    "priority_rules": [
+        {"if": {"kev": True, "verdict": ["affected", "possibly-affected"]}, "priority": "P1"},
+        {"if": {"min_severity": "critical", "labels": {"exposure": "internet"}}, "priority": "P1"},
+        {"if": {"min_severity": "critical"}, "priority": "P2"},
+        {"if": {"min_severity": "high", "labels": {"exposure": "internet"}}, "priority": "P2"},
+        {"if": {"watched": True}, "priority": "P2"},
+        {"if": {"min_severity": "high"}, "priority": "P3"},
+        {"if": {}, "priority": "P4"}],
+    "escalate": [
+        {"name": "known-exploited", "if": {"kev": True, "verdict": "affected"}},
+        {"name": "critical-internet", "if": {"min_severity": "critical", "verdict": "affected",
+                                             "labels": {"exposure": "internet"}}}]}}

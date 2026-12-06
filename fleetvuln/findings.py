@@ -185,6 +185,11 @@ class Findings:
                     f"the distribution rates this '{dsev}': effective severity capped at '{ceiling}' "
                     f"({steps} step(s) above it) by policy (distro_rating_max_steps); KEV or the watchlist lift it"]
         ctx = finding_context(host, comp, vuln, ev.verdict, eff_sev, eff, dsev)
+        if ev.verdict != "not-affected":
+            ok, why = ctx["reachable"]()
+            if why:  # internet-facing host: say whether this finding is reachable from there (policy 'reachable')
+                expl["notes"] = expl["notes"] + [("reachable from the internet: " if ok else "not reachable from the "
+                                                  "internet: ") + why + " (reachability)"]
         prio = priority(eff, ctx) if ev.verdict != "not-affected" else "below-threshold"
         ts = now()
         with self.db.tx() as c:
@@ -601,7 +606,8 @@ class Findings:
             expl = loads(f["explanation"], {})
             notes = [n for n in expl.get("notes", []) if "distro_negligible_cap" not in n and "unbounded_match_cap" not in n
                      and "kernel_subsystem_absent_cap" not in n and "distro_no_dsa_cap" not in n
-                     and "vendor_low_impact_cap" not in n and "distro_rating_max_steps" not in n]
+                     and "vendor_low_impact_cap" not in n and "distro_rating_max_steps" not in n
+                     and not n.endswith("(reachability)")]
             ev = Evaluation(f["vuln_id"], f["verdict"], f["strategy"], expl.get("confidence", "high"), expl.get("rule", ""),
                             expl.get("checks", []), expl.get("evidence", []), notes, f["fix_version"],
                             loads(f["remediation"]), expl.get("basis_verdict"), expl.get("distro_rating"),

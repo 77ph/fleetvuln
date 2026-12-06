@@ -21,9 +21,10 @@ def ubuntu_rec(cid, pkg, ubuntu_priority):
 class DistroRatingTest(unittest.TestCase):
     def build(self, tmp, extra_policy=None):
         db = make_db(tmp)
-        pol = {"hosts": [{"id": "syn-noble", "labels": {"exposure": "internet"}}]}
-        if extra_policy:
-            pol["policy"] = extra_policy
+        from helpers import LABEL_INTERNET_RULES
+        from fleetvuln.policy import deep_merge
+        pol = {"hosts": [{"id": "syn-noble", "labels": {"exposure": "internet"}}],
+               "policy": deep_merge(LABEL_INTERNET_RULES, extra_policy or {})}
         config.apply(db, pol, HUMAN)
         pk = [{"class": "package", "pkg_type": "deb", "name": n, "version": "1.0-1", "source_name": n,
                "source_version": "1.0-1", "arch": "amd64"} for n in ("libmed", "libcrit", "libkev", "libwatch", "libnone")]

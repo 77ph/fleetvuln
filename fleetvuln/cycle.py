@@ -102,13 +102,19 @@ def rules_fingerprint() -> str:
 
 
 def reprioritize_if_inputs_changed(db: Database, log=print) -> Optional[int]:
-    """Priority depends on inputs that do not bump change cursors (the policy, EPSS scores).  Unchanged
+    """Priority depends on inputs that do not bump change cursors (the policy, EPSS scores, listeners).  Unchanged
     hosts are no longer fully re-correlated each cycle, so recompute open findings when those inputs moved."""
     import hashlib
     from .findings import Findings
     from .policy import load_policy
     epss = db.one("SELECT last_success FROM feed_state WHERE source='epss'")
-    fp = hashlib.sha256((dumps(load_policy(db)) + "|" + str(epss["last_success"] if epss else "")).encode()).hexdigest()
+    from .exposure import host_exposure
+    # what each host exposes feeds the 'reachable' condition, and listeners change without a re-correlation
+    listening = [(h["id"], sorted((x["proto"], x["address"], x["port"], x["exe"], x["package"], x["reach"])
+                                  for x in host_exposure(h["facts"])["listeners"]))
+                 for h in db.q("SELECT id, facts FROM hosts ORDER BY id")]
+    fp = hashlib.sha256((dumps(load_policy(db)) + "|" + str(epss["last_success"] if epss else "") + "|"
+                         + dumps(listening)).encode()).hexdigest()
     prev = db.one("SELECT value FROM meta WHERE key='reprioritize_fingerprint'")
     if prev and prev["value"] == fp:
         return None

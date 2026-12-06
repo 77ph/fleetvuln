@@ -9,5 +9,8 @@
                            "shadow", "pam", "udisks2", "snapd", "pkexec", "ntfs-3g", "fuse", "fuse3"],
   "unscored_kernel_escalation": ["use-after-free", "double[- ]free", "out-of-bounds write", "heap[- ]overflow",
                                  "buffer overflow", "privilege escalation", "arbitrary (kernel )?(code|write)",
-                                 "type confusion", "refcount (underflow|overflow)"]
+                                 "type confusion", "refcount (underflow|overflow)"],
+  "served_through_listeners_comment": "Reachability (policy condition 'reachable'): components that do not listen themselves but are reached through a host's public listeners: TLS and HTTP/2 libraries, application runtimes behind a web server. Same matching as network_services.",
+  "served_through_listeners": ["openssl", "libssl*", "gnutls28", "libgnutls*", "nghttp2", "libnghttp2*", "php*",
+                               "tomcat*", "jetty*", "node", "nodejs"]
 }

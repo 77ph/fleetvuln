@@ -13,6 +13,9 @@ must *all* hold:
   groups: [str] (any)           component_class: str | [str]
   min_epss: 0.0-1.0             eol: true|false
   watched: true|false           hosts: [host ids]
+  reachable: true|false -- reachable from the internet: the host's exposure is internet (its label, else what its
+      listeners show), the flaw is network-exploitable or unscored, and the component listens on a public address
+      or is reached through the host's public listeners (exposure.reachable)
   min_distro_priority / max_distro_priority: low|medium|high|critical -- the host's distribution's own
       rating (Ubuntu priority, Debian urgency, Red Hat impact); never holds when the distribution has not rated it
 """
@@ -45,9 +48,9 @@ DEFAULT_POLICY: dict = {
                                              # findings are exempt (null: off)
         "priority_rules": [
             {"if": {"kev": True, "verdict": ["affected", "possibly-affected"]}, "priority": "P1"},
-            {"if": {"min_severity": "critical", "labels": {"exposure": "internet"}}, "priority": "P1"},
+            {"if": {"min_severity": "critical", "reachable": True}, "priority": "P1"},
             {"if": {"min_severity": "critical"}, "priority": "P2"},
-            {"if": {"min_severity": "high", "labels": {"exposure": "internet"}}, "priority": "P2"},
+            {"if": {"min_severity": "high", "reachable": True}, "priority": "P2"},
             {"if": {"watched": True}, "priority": "P2"},
             {"if": {"min_severity": "high"}, "priority": "P3"},
             {"if": {}, "priority": "P4"},
@@ -57,7 +60,7 @@ DEFAULT_POLICY: dict = {
         "escalate": [
             {"name": "known-exploited", "if": {"kev": True, "verdict": "affected"}},
             {"name": "critical-internet", "if": {"min_severity": "critical", "verdict": "affected",
-                                                 "labels": {"exposure": "internet"}}},
+                                                 "reachable": True}},
         ],
         "watch": {"components": [], "vulns": []},
     },
@@ -153,6 +156,9 @@ def cond_holds(cond: dict, ctx: dict) -> bool:
         elif k == "watched":
             if bool(ctx.get("watched")) != bool(v):
                 return False
+        elif k == "reachable":
+            if bool(ctx["reachable"]()[0]) != bool(v):
+                return False
         elif k in ("min_distro_priority", "max_distro_priority"):
             dp = ctx.get("distro_priority")
             if dp is None:  # the distribution has not rated it: the condition does not hold
@@ -192,7 +198,19 @@ def finding_context(host, comp, vuln, verdict: str, effective_severity: str, eff
             "host_id": host["id"], "component_class": comp["class"] if comp is not None else None,
             "epss": vuln["epss"] if vuln is not None else None, "eol": bool(host["eol"]),
             "watched": is_watched(eff, comp, vuln["id"] if vuln is not None else ""),
-            "distro_priority": distro_priority}
+            "distro_priority": distro_priority, "reachable": _reachability(host, comp, vuln)}
+
+
+def _reachability(host, comp, vuln):
+    """Computed on first use (a rule asks for it, or the explanation records it), then kept."""
+    memo: list = []
+
+    def get() -> tuple:
+        if not memo:
+            from .exposure import reachable
+            memo.append(reachable(host, comp, vuln))
+        return memo[0]
+    return get
 
 
 def priority(eff: dict, ctx: dict) -> str:
@@ -214,7 +232,7 @@ def validate_policy(p: dict) -> list[str]:
     """Return a list of problems (empty == valid)."""
     errs = []
     known = {"kev", "min_severity", "verdict", "labels", "groups", "hosts", "component_class", "min_epss", "eol", "watched",
-             "min_distro_priority", "max_distro_priority"}
+             "min_distro_priority", "max_distro_priority", "reachable"}
     sev = {"low", "medium", "high", "critical", "none", "unknown"}
     if not isinstance(p, dict):
         return ["policy must be an object"]

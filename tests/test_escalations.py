@@ -2,7 +2,7 @@
 import tempfile
 import unittest
 
-from helpers import aff, make_db, osv
+from helpers import LABEL_INTERNET_RULES, aff, make_db, osv
 
 from fleetvuln.feeds.osv import OSVSource
 
@@ -19,7 +19,8 @@ class EscalationPerUnitTest(unittest.TestCase):
         crit = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
         with tempfile.TemporaryDirectory() as tmp:
             db = make_db(tmp)
-            config.apply(db, {"hosts": [{"id": "syn-1", "labels": {"exposure": "internet"}}]}, HUMAN)
+            config.apply(db, {"hosts": [{"id": "syn-1", "labels": {"exposure": "internet"}}],
+                              "policy": LABEL_INTERNET_RULES}, HUMAN)
             pk = [{"class": "package", "pkg_type": "deb", "name": n, "version": "1.0-1", "source_name": n,
                    "source_version": "1.0-1", "arch": "amd64"} for n in ("libunit", "libother")]
             inventory.ingest(db, {"host": {"hostname": "syn-1", "machine_id": "mid-syn-1"},
@@ -64,7 +65,8 @@ class EscalationPerUnitTest(unittest.TestCase):
         crit = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
         with tempfile.TemporaryDirectory() as tmp:
             db = make_db(tmp)
-            config.apply(db, {"hosts": [{"id": "syn-1", "labels": {"exposure": "internet"}}]}, HUMAN)
+            config.apply(db, {"hosts": [{"id": "syn-1", "labels": {"exposure": "internet"}}],
+                              "policy": LABEL_INTERNET_RULES}, HUMAN)
             inventory.ingest(db, {"host": {"hostname": "syn-1", "machine_id": "mid-syn-1"},
                                   "os": {"id": "debian", "version_id": "12"},
                                   "components": [{"class": "package", "pkg_type": "deb", "name": "libold",
@@ -102,7 +104,8 @@ class EscalationRuleLapsedTest(unittest.TestCase):
             db = make_db(tmp)
 
             def host(exposure):
-                config.apply(db, {"hosts": [{"id": "syn-2", "labels": {"exposure": exposure}}]}, HUMAN)
+                config.apply(db, {"hosts": [{"id": "syn-2", "labels": {"exposure": exposure}}],
+                                  "policy": LABEL_INTERNET_RULES}, HUMAN)
             host("internet")
             pk = [{"class": "package", "pkg_type": "deb", "name": "liblapse", "version": "1.0-1",
                    "source_name": "liblapse", "source_version": "1.0-1", "arch": "amd64"}]
