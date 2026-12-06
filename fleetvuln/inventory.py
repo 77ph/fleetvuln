@@ -606,7 +606,7 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
         facts = loads(old["facts"], {}) if old else {}
         exp = _clean_exposure(manifest.get("exposure"))
         if exp is not None:  # a collector that reports exposure reports all of it: drop what it no longer sees
-            facts = {k: v for k, v in facts.items() if not k.startswith(("kmod.", "nginx."))}
+            facts = {k: v for k, v in facts.items() if not k.startswith(("kmod.", "nginx.", "php."))}
             facts["exposure"] = dict(exp, at=now())
         elif manifest.get("collector"):
             facts.pop("exposure", None)  # collected without it (FV_EXPOSURE=0, an older collector)
