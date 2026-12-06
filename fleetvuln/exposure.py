@@ -174,7 +174,16 @@ def reach_state(host, comp, vuln) -> tuple:
     names = component_names(comp)
     if comp["class"] == "kernel":
         if av == "N":
-            return "reachable", "a network-exploitable kernel flaw on an internet-facing host"
+            summary = (vuln["summary"] if vuln is not None and "summary" in vuln.keys() else None) or ""
+            sub, kind = kernel_subsystem(summary, data)
+            if kind == "local":
+                return "conditional", (f"a kernel flaw in {sub}, which takes no input from the network: reaching it "
+                                       "needs a foothold on the host, whatever the CVSS vector says")
+            if kind == "adjacent":
+                return "conditional", (f"a kernel flaw in {sub}: reaching it needs radio or link-layer proximity "
+                                       "(an adjacent network), not the internet")
+            return "reachable", "a network-exploitable kernel flaw on an internet-facing host" + (
+                f" ({sub})" if sub else "")
         return "conditional", "a kernel flaw with no attack vector published yet (most need a local foothold)"
     if any(fnmatchcase((comp["name"] or "").lower(), w) for w in data.get("not_services") or []):
         return "unreachable", "a client or tool package: it does not listen"
@@ -239,6 +248,25 @@ def _service_ports(names: set, table: dict) -> Optional[set]:
         if _matches(names, [pat]):
             out |= set(ports)
     return out or None
+
+
+_KERNEL_PREFIX = re.compile(r"has been resolved:\s*([^\s:][^:\n]{0,60}?):\s*(?:([^\s:][^:\n]{0,40}?):)?")
+
+
+def kernel_subsystem(summary: str, data: dict) -> tuple:
+    """(subsystem, 'remote' | 'local' | 'adjacent' | None) from a kernel CNA description ('In the Linux kernel, the
+    following vulnerability has been resolved: drm/amd/display: ...'). None when it does not parse or the
+    subsystem is in neither list: then the CVSS vector stands. Lists: data/attack_paths.json."""
+    m = _KERNEL_PREFIX.search(summary or "")
+    if not m:
+        return "", None
+    first = m.group(1).strip()
+    sub = first + (": " + m.group(2).strip() if m.group(2) else "")
+    for kind in ("remote", "adjacent", "local"):
+        for pat in data.get(f"kernel_{kind}_subsystems") or []:
+            if re.fullmatch(pat, sub, re.I) or re.fullmatch(pat, first, re.I):
+                return sub, kind
+    return sub, None
 
 
 _PHP_BRANCH = re.compile(r"^php(\d)\.?(\d)(?:[-.]|$)")
