@@ -35,31 +35,18 @@ triage and the briefing on top.
 | 0.1.0–0.1.2 | Core: collector, OSV/NVD/KEV/EPSS feeds, correlation, triage lifecycle, API, UI, briefing |
 | 0.1.3 | Security hardening (fuzzing and review), kernel subsystem gating, incremental correlation, feed circuit breaker, reliability |
 | 0.1.4 | `fleetvuln mcp` (MCP server, pseudonymised by default), compact output and `stats`, AGENTS.md |
+| 0.1.5 | Distribution decisions (Debian tracker, Red Hat VEX, Ubuntu VEX), CycloneDX SBOM import, feed data integrity checks, package origin, live patches, briefing and escalation fixes from external testing |
 
 ## Next
 
-### 1. SBOM import (CycloneDX)
-Accept CycloneDX JSON, as produced by Syft, Trivy or a build pipeline, as the inventory of a host or
-an image:
-- **Packages:** deb, rpm and apk packages map to `package`, with the source package where the SBOM
-  gives it.
-- **Language dependencies:** PyPI, npm, Go, Maven, crates.io, RubyGems, NuGet and Packagist map to
-  `ecosystem`.
-- **Everything else:** other components map to `source-build` with a CPE where present.
-- **The subject:** the SBOM's operating-system component sets the host's OS.
-
-This opens container images, Kubernetes workloads and any software that ships an SBOM, without
-fleetvuln scanning anything itself. It comes as a CLI command and through `POST /api/v1/inventory`.
-Inventory tokens stay bound to one host.
-
-### 2. Ansible
+### 1. Ansible
 - **Inventory import:** `ansible-inventory --list` JSON becomes fleet config. Groups map to groups,
   selected host variables map to labels, and `ansible_host`/`ansible_user` map to reachability (that
   last part needs the admin scope).
 - **Remediation export:** briefing decisions become Ansible groups or `--limit` lists, such as
   "upgrade openssh on these hosts", so that a playbook applies them. fleetvuln decides; Ansible acts.
 
-### 3. Cloud inventory import (AWS, Azure)
+### 2. Cloud inventory import (AWS, Azure)
 Import the JSON that the admin's own CLI produces (`aws ec2 describe-instances`, `az vm list`):
 - instance tags become labels;
 - region and account become labels;
@@ -68,20 +55,22 @@ Import the JSON that the admin's own CLI produces (`aws ec2 describe-instances`,
 Managed services (RDS, Lambda runtimes, the control plane of managed Kubernetes) are patched by the
 provider and stay out of scope.
 
-### 4. Kubernetes workload mapping
+### 3. Kubernetes workload mapping
 Import `kubectl get pods -A -o json` to learn which workloads run which image. Together with SBOMs for
-those images (item 1), findings can be answered by workload ("these 3 deployments run the affected
-image"). Nodes are ordinary Linux hosts and are already covered.
+those images (CycloneDX import, [docs/sbom.md](docs/sbom.md), since 0.1.5), findings can be answered by
+workload ("these 3 deployments run the affected image"). Nodes are ordinary Linux hosts and are already
+covered.
 
-### 5. Scope statement in the README
+### 4. Scope statement in the README
 A short "who this is for, and who it is not for" section, matching this file.
 
 ## Later, if pilots ask for it
 
 - **FreeBSD and other BSDs:** read `pkg info` in the collector. This needs an advisory source with
   good coverage of the ports tree (VuXML), because OSV coverage there is thin.
-- **VEX:** read vendor VEX statements (OpenVEX, CycloneDX VEX) as "not affected" evidence with a
-  source, and export fleetvuln's own triage decisions as VEX.
+- **VEX:** Red Hat's and Ubuntu's VEX are read since 0.1.5. Still open: other vendors' VEX (OpenVEX,
+  CycloneDX VEX) as "not affected" evidence with a source, and exporting fleetvuln's own triage decisions
+  as VEX.
 - **Ticketing hand-off:** turn decision units into issues, through a notifier plugin, not a built-in
   integration.
 
@@ -104,5 +93,5 @@ A short "who this is for, and who it is not for" section, matching this file.
   Our verdicts are compared with those of established scanners on the same input (differential
   testing). The differences are explained or fixed.
 - **Pilots:** a real fleet that uses the feature, retested on owner-merged commits, with private
-  reports. Items 2–4 need a pilot with Ansible, a cloud account or a Kubernetes cluster. Until then
+  reports. Items 1–3 need a pilot with Ansible, a cloud account or a Kubernetes cluster. Until then
   they are checked in a local lab.
