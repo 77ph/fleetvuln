@@ -52,6 +52,7 @@ jobs:
         if: steps.which.outputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.which.outputs.tag }}
         run: |
           : > notes.md
           if [ "$GITHUB_REF_TYPE" = branch ]; then
@@ -65,6 +66,7 @@ jobs:
             [ -s notes.md ] && printf '\n' >> notes.md
           fi
           printf '%s\n' 'Verify before deploying: `sha256sum -c SHA256SUMS`. Compare collect.sh with what your server sends: `fleetvuln collect --print-script | sha256sum`.' >> notes.md
+          printf '%s\n' "To rebuild the tarball from the tag, compare the uncompressed tar (gzip output differs between git versions): \`git archive --format=tar --prefix=fleetvuln-${TAG}/ ${TAG} | sha256sum\` = \`gunzip -c fleetvuln-${TAG}.tar.gz | sha256sum\`." >> notes.md
       - name: tag
         if: steps.which.outputs.create_tag == 'yes'
         env:
