@@ -31,7 +31,7 @@ collector reads:
 | `reachable` | the collected facts show a path from the internet | yes |
 | `unverified` | it would be reachable, but a fact needed to show or refute it is missing (a collector without root cannot attribute a listener; an older collector does not report nginx wiring) | yes |
 | `conditional` | a path exists only under a condition stated in the note: a foothold on the host (`AV:L`, `AV:P`), an adjacent network (`AV:A`), an application handing attacker input to a parser, a kernel flaw with no vector yet, or one in a kernel subsystem that takes no network input (below) | no, but chained after a foothold |
-| `unreachable` | the facts show no path from the internet: nothing listens publicly, a client or tool package, no public web listener, a PHP branch no `fastcgi_pass` reaches | no |
+| `unreachable` | the facts show no path from the internet: nothing listens publicly, a client or tool package, no public web listener, a PHP branch no `fastcgi_pass` reaches or whose pool was not running | no |
 | `not-exposed` | the host does not face the internet | no |
 
 Each finding on an internet-facing host carries the state and its reason in `explanation.reachability` and in a
