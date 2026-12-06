@@ -93,8 +93,8 @@ class ParseTest(unittest.TestCase):
                                                               {"name": "a/b", "version": "1;rm"}]}, ["a/b"])[0], set())
 
 
-def text(pool="up"):
-    lines = ["#fleetvuln-inventory 1", "M\thostname\tsyn-lk", "M\tmachine_id\tmid-syn-lk", "M\tos.id\tdebian",
+def text(pool="up", roots=None):
+    lines = ["#fleetvuln-inventory 1"] + ([f"M\tfact.nginx.roots\t{roots}"] if roots is not None else []) + [ "M\thostname\tsyn-lk", "M\tmachine_id\tmid-syn-lk", "M\tos.id\tdebian",
              "M\tos.version_id\t12", "M\taddresses\t203.0.113.71", "M\texposure\t1",
              "S\ttcp\t0.0.0.0\t443\t/usr/sbin/nginx\tnginx\tnginx-core",
              "M\tfact.nginx.conf_files\t4", "M\tfact.nginx.upstreams\tfastcgi",
@@ -157,10 +157,10 @@ class DevTreeTest(unittest.TestCase):
 
 
 class EndToEndTest(unittest.TestCase):
-    def run_case(self, tmp, pool="up"):
+    def run_case(self, tmp, pool="up", roots=None):
         db = make_db(tmp)
         config.apply(db, {"hosts": [{"id": "syn-lk"}]}, HUMAN)
-        inventory.ingest_text(db, text(pool), SYSTEM, host_id="syn-lk")
+        inventory.ingest_text(db, text(pool, roots), SYSTEM, host_id="syn-lk")
         o = OSVSource(db, {}, Fetcher(offline=True), tmp)
         o.import_record(osv("GHSA-syn1", ["CVE-2099-7601"], [aff("Packagist", "phpunit/phpunit", fixed="5.6.3")], severity=NET))
         o.import_record(osv("GHSA-syn2", ["CVE-2099-7602"], [aff("npm", "lodash", fixed="4.17.21")], severity=NET))
@@ -184,6 +184,18 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(unit["priority"], "P1")
             # how a Node application is served is not read yet: open, not closed
             self.assertEqual(self.reach(f["CVE-2099-7602"])["state"], "unverified")
+
+    def test_orphan_application(self):
+        """An application directory no nginx root serves does not inherit another site's PHP wiring (pilot)."""
+        with TempDir() as tmp:
+            f = self.run_case(tmp, roots="/var/www/syn-blog/public")
+            r = self.reach(f["CVE-2099-7601"])
+            self.assertEqual(r["state"], "unreachable")
+            self.assertIn("nginx serves /var/www/syn-blog/public", r["why"])
+            self.assertNotEqual(f["CVE-2099-7601"]["priority"], "P1")
+        with TempDir() as tmp:   # the application's own public/ is served
+            f = self.run_case(tmp, roots="/var/www/syn-shop/public")
+            self.assertEqual(self.reach(f["CVE-2099-7601"])["state"], "reachable")
 
     def test_php_not_running(self):
         with TempDir() as tmp:
