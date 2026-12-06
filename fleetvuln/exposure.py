@@ -142,63 +142,89 @@ def component_names(comp) -> set:
     return out
 
 
+# Reachability from the internet, as the attacker sees it (docs/reachability.md):
+#   reachable    a path from the internet is shown by collected facts
+#   unverified   it would be reachable, but a fact needed to show or refute it is missing: counted as reachable
+#   conditional  a path exists only under a stated condition (a foothold on the host, an adjacent network, the
+#                application routing attacker input to it)
+#   unreachable  the collected facts show no path from the internet (it may still be reached after a foothold)
+#   not-exposed  the host does not face the internet
+STATES = ("reachable", "unverified", "conditional", "unreachable", "not-exposed")
+COUNTS_AS_REACHABLE = ("reachable", "unverified")
+
+
 def reachable(host, comp, vuln) -> tuple:
-    """(reachable from the internet?, why): the host's exposure is internet AND the flaw is network-exploitable (or
-    unscored) AND the component faces the network: it listens on a public address, or it is reached through the
-    host's public listeners (a TLS library, a runtime behind a web server). Without collected listeners the
-    component's name decides (data/attack_paths.json network_services). (False, '') on hosts not facing the internet.
-    """
+    """(reachable from the internet?, why): reach_state() collapsed to the policy's boolean (unverified counts)."""
+    state, why = reach_state(host, comp, vuln)
+    return state in COUNTS_AS_REACHABLE, why
+
+
+def reach_state(host, comp, vuln) -> tuple:
+    """(state, why) for one finding: see STATES. A missing fact never makes anything unreachable."""
     from .inventory import _load
     data = _load("attack_paths.json")
     exp, src = effective_exposure(host)
     if exp != "internet" or comp is None:
-        return False, ""
+        return "not-exposed", ""
     av = _vector(vuln["cvss_vector"] if vuln is not None else None).get("AV")
+    if av == "A":
+        return "conditional", "needs an adjacent network (CVSS AV:A)"
     if av and av != "N":
-        return False, f"not exploitable over the network (CVSS AV:{av})"
+        return "conditional", f"needs a foothold on the host first (CVSS AV:{av})"
     names = component_names(comp)
     if comp["class"] == "kernel":
         if av == "N":
-            return True, "a network-exploitable kernel flaw on an internet-facing host"
-        return False, "a kernel flaw with no attack vector published yet"
+            return "reachable", "a network-exploitable kernel flaw on an internet-facing host"
+        return "conditional", "a kernel flaw with no attack vector published yet (most need a local foothold)"
     if any(fnmatchcase((comp["name"] or "").lower(), w) for w in data.get("not_services") or []):
-        return False, "a client or tool package: it does not listen"
+        return "unreachable", "a client or tool package: it does not listen"
     e = host_exposure(host["facts"])
     services, served = data["network_services"], data.get("served_through_listeners") or []
+    parsers = data.get("input_parsers") or []
     if e["derived"] == "unknown":
         if _matches(names, services) or _matches(names, served):
-            return True, "a network service on an internet-facing host (listeners not collected)"
-        return False, "not a network service (listeners not collected: judged by name)"
+            return "unverified", "a network service on an internet-facing host (listeners not collected)"
+        if _matches(names, parsers):
+            return "conditional", ("parses files an application may hand it (uploads, imports): reachable only if "
+                                   "the application routes attacker input to it (listeners not collected)")
+        return "conditional", "not a network service (listeners not collected: judged by name)"
     # a label saying internet covers NAT and port forwarding the host cannot see: private listeners count too
     cands = [x for x in e["listeners"] if x["reach"] == "public" or (src == "label" and x["reach"] == "private")]
     if not cands:
-        return False, "nothing listens on a public address"
+        return "unreachable", "nothing listens on a public address"
     own = listeners_of({"listeners": cands}, names, comp["name"])
     path = (comp["path"] or "") if "path" in comp.keys() else ""
     own += [x for x in cands if path and (x.get("exe") or "").replace(" (deleted)", "") == path and x not in own]
     if own:
         more = f" and {len(own) - 1} more" if len(own) > 1 else ""
-        return True, f"listens: {describe(own[0])}{more}"
+        return "reachable", f"listens: {describe(own[0])}{more}"
     anon = [x for x in cands if not (x.get("exe") or x.get("process") or x.get("package"))]
+    web_ports = set(data.get("web_ports") or [])
+    web_names = set(data.get("web_servers") or [])
+    web = [x for x in cands if (x.get("proto") == "tcp" or x.get("port") == 443) and (
+        _listener_names(x) & web_names or (x in anon and x.get("port") in web_ports))]
     if _matches(names, served):
-        web_ports = set(data.get("web_ports") or [])
-        web_names = set(data.get("web_servers") or [])
-        web = [x for x in cands if (x.get("proto") == "tcp" or x.get("port") == 443) and (
-            _listener_names(x) & web_names or (x in anon and x.get("port") in web_ports))]
         if not web:
-            return False, "no public web listener to serve it through"
+            return "unreachable", "no public web listener to serve it through"
         php = _php_wiring(host, comp, names, web)
         if php is not None:
-            return php
-        return True, f"served through the host's public web listener ({describe(web[0])})"
+            return ("reachable" if php[0] else "unreachable"), php[1]
+        if php_branch(comp) is not None:
+            return "unverified", (f"served through the host's public web listener ({describe(web[0])}); which PHP "
+                                  "branch it hands requests to is not known")
+        return "reachable", f"served through the host's public web listener ({describe(web[0])})"
     if _matches(names, services) and anon:
         ports = _service_ports(names, data.get("service_ports") or {})
         hit = [x for x in anon if ports is None or x.get("port") in ports]
         if hit:
-            return True, (f"a network service, and a public listener on its port is not attributed (collector without "
-                          f"root): {describe(hit[0])}" if ports else
-                          "a network service, and a public listener's process is not visible (collector without root)")
-    return False, "does not listen on a public address"
+            return "unverified", (f"a network service, and a public listener on its port is not attributed "
+                                  f"(collector without root): {describe(hit[0])}" if ports else
+                                  "a network service, and a public listener's process is not visible (collector "
+                                  "without root)")
+    if web and _matches(names, parsers):
+        return "conditional", ("parses files a web application may hand it (uploads, imports, fetched URLs): "
+                               "reachable only if the application routes attacker input to it")
+    return "unreachable", "does not listen on a public address"
 
 
 def _listener_names(x: dict) -> set:
@@ -262,12 +288,17 @@ def _php_wiring(host, comp, names: set, web: list) -> Optional[tuple]:
     for p in str(f.get("php.fpm_pools") or "").split():
         parts = p.split("|")
         if len(parts) >= 2:
-            pools.setdefault(_fcgi_key(parts[1]), []).append(parts[0])
-    fronted = {v for t in targets if t not in ("unresolved", "variable") for v in pools.get(_fcgi_key(t), [])}
+            pools.setdefault(_fcgi_key(parts[1]), []).append((parts[0], parts[2] if len(parts) > 2 else ""))
+    fronted = {v for t in targets if t not in ("unresolved", "variable") for v, _ in pools.get(_fcgi_key(t), [])}
     unresolved = [t for t in targets if t in ("unresolved", "variable") or _fcgi_key(t) not in pools]
     shown = " ".join(targets[:3])
     if branch in fronted or (branch == "default" and fronted):
-        return True, f"nginx passes PHP requests to this branch's php-fpm ({shown})"
+        mine = [(t, st) for t in targets for v, st in pools.get(_fcgi_key(t), []) if branch in (v, "default")]
+        why = f"nginx passes PHP requests to this branch's php-fpm ({' '.join(t for t, _ in mine[:3]) or shown})"
+        if mine and all(st == "down" for _, st in mine):
+            # wired in the configuration but not running at collection: it comes back with a restart or a reboot
+            why += "; its pool was not running when collected"
+        return True, why
     if unresolved:
         return None  # a target we cannot map to a pool may be this branch
     return False, (f"nginx passes FastCGI requests only to PHP {', '.join(sorted(fronted)) or '?'} ({shown}); "

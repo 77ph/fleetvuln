@@ -193,10 +193,14 @@ class Findings:
                     f"({steps} step(s) above it) by policy (distro_rating_max_steps); KEV or the watchlist lift it"]
         ctx = finding_context(host, comp, vuln, ev.verdict, eff_sev, eff, dsev, ev.weak_evidence)
         if ev.verdict != "not-affected":
-            ok, why = ctx["reachable"]()
-            if why:  # internet-facing host: say whether this finding is reachable from there (policy 'reachable')
-                expl["notes"] = expl["notes"] + [("reachable from the internet: " if ok else "not reachable from the "
-                                                  "internet: ") + why + " (reachability)"]
+            ok, why, state = ctx["reachable"]()
+            if why:  # internet-facing host: say whether this finding is reachable from there (policy 'reach')
+                expl["reachability"] = {"state": state, "why": why}
+                lead = {"reachable": "reachable from the internet: ",
+                        "unverified": "reachable from the internet, unverified: ",
+                        "conditional": "reachable from the internet only if a condition holds: "}.get(
+                    state, "not reachable from the internet: ")
+                expl["notes"] = expl["notes"] + [lead + why + " (reachability)"]
         if ev.verdict != "not-affected" and ctx["kev"] and ev.weak_evidence in CONFIG_RULED_OUT:
             expl["notes"] = expl["notes"] + [
                 "known exploited (KEV), but this host's configuration rules it out (" + ev.weak_evidence + "): "

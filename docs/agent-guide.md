@@ -177,6 +177,21 @@ Each finding on an internet-facing host says why in its explanation notes ("reac
 follow the listeners on the next cycle. A policy that still uses `labels: {exposure: internet}` in its rules keeps
 the old behaviour: every finding on the host.
 
+The explanation also carries `reachability: {state, why}`, one of five states (details: `docs/reachability.md`):
+- `reachable`: the collected facts show the path;
+- `unverified`: it would be reachable, but a fact that would show or refute it is missing (a collector without
+  root, an older collector). This counts as reachable: re-collect as root to settle it;
+- `conditional`: a path exists only under a stated condition (a foothold on the host for `AV:L`, an adjacent
+  network, the application handing attacker input to an image or XML library). It does not count as reachable
+  alone, but it is exactly what an attacker chains after the first foothold;
+- `unreachable`: the facts show no path from the internet (nothing public listens, a client package, a PHP branch
+  nginx never hands a request to);
+- `not-exposed`: the host does not face the internet.
+
+Policy rules can test the state directly with `reach: [conditional, unverified]`. `reachable: true` means
+`reach: [reachable, unverified]`. Do not report `unreachable` as safe: it is the absence of an internet path
+under the facts collected, not proof the flaw cannot be hit from inside.
+
 **Public attack code.** The `exploit` level of a vulnerability is the strongest public attack code found for
 it: `weaponized` (a Metasploit exploit module), `public` (an Exploit Database entry), `scanner` (a nuclei
 template or a Metasploit auxiliary module: it can be found and hit at internet scale), `poc` (a GitHub

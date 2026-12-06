@@ -1,0 +1,62 @@
+"""Reachability states (docs/reachability.md): a missing fact never makes anything unreachable."""
+import json
+import unittest
+
+import helpers  # noqa: F401  (puts the repository on sys.path)
+from fleetvuln import policy
+from fleetvuln.exposure import COUNTS_AS_REACHABLE, STATES, reach_state
+
+NET = {"cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}
+LOCAL = {"cvss_vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"}
+ADJ = {"cvss_vector": "CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}
+NGINX = {"proto": "tcp", "address": "0.0.0.0", "port": 443, "exe": "/usr/sbin/nginx", "process": "nginx",
+         "package": "nginx-core"}
+
+
+def host(facts=None, label="internet", listeners=(NGINX,)):
+    f = {"exposure": {"listeners": list(listeners), "addresses": ["203.0.113.41"]}}
+    if facts is not None:
+        f.update(facts)
+    return {"id": "syn-states", "labels": json.dumps({"exposure": label}), "facts": json.dumps(f)}
+
+
+def comp(name, source=None, cls="package"):
+    return {"name": name, "source_name": source or name, "upstream": source or name, "class": cls, "path": None}
+
+
+class ReachStatesTest(unittest.TestCase):
+    def test_states(self):
+        h = host()
+        self.assertEqual(reach_state(h, comp("nginx-core", "nginx"), NET)[0], "reachable")
+        self.assertEqual(reach_state(h, comp("libssl3", "openssl"), NET)[0], "reachable")
+        self.assertEqual(reach_state(h, comp("sudo"), LOCAL)[0], "conditional")      # needs a foothold
+        self.assertIn("foothold", reach_state(h, comp("sudo"), LOCAL)[1])
+        self.assertEqual(reach_state(h, comp("bluez"), ADJ)[0], "conditional")
+        self.assertEqual(reach_state(h, comp("linux-image", "linux", "kernel"), {"cvss_vector": None})[0],
+                         "conditional")
+        self.assertEqual(reach_state(h, comp("openssh-client", "openssh"), NET)[0], "unreachable")
+        self.assertEqual(reach_state(h, comp("libxml2"), NET)[0], "conditional")     # parses what an app hands it
+        self.assertEqual(reach_state(h, comp("bash"), NET)[0], "unreachable")
+        self.assertEqual(reach_state(host(label="internal"), comp("nginx-core", "nginx"), NET)[0], "not-exposed")
+
+    def test_unknown_is_unverified_not_unreachable(self):
+        # PHP behind nginx without the wiring facts (older collector): counted, but marked unverified
+        state, why = reach_state(host(), comp("php7.4-fpm", "php7.4"), NET)
+        self.assertEqual(state, "unverified")
+        self.assertIn("not known", why)
+        self.assertIn(state, COUNTS_AS_REACHABLE)
+        anon = {"proto": "tcp", "address": "0.0.0.0", "port": 22}  # collector without root: no process
+        self.assertEqual(reach_state(host(listeners=(anon,)), comp("openssh-server", "openssh"), NET)[0],
+                         "unverified")
+        self.assertEqual(set(STATES) - {"reachable", "unverified", "conditional", "unreachable"}, {"not-exposed"})
+
+    def test_policy_reach_condition(self):
+        ctx = {"reachable": lambda: (False, "needs a foothold", "conditional")}
+        self.assertTrue(policy.cond_holds({"reach": ["conditional", "reachable"]}, ctx))
+        self.assertFalse(policy.cond_holds({"reach": "reachable"}, ctx))
+        errs = policy.validate_policy({"defaults": {"priority_rules": [{"if": {"reach": "maybe"}, "priority": "P1"}]}})
+        self.assertTrue(any("reach must be" in e for e in errs))
+
+
+if __name__ == "__main__":
+    unittest.main()

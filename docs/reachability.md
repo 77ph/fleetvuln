@@ -1,0 +1,75 @@
+# Reachability
+
+How fleetvuln decides whether a vulnerability on a host can be reached by an attacker, and why the answer
+comes in states rather than as yes or no. Code: `fleetvuln/exposure.py` (`reach_state`), data:
+`fleetvuln/data/attack_paths.json`, policy conditions `reach` and `reachable`.
+
+## The attacker's point of view
+
+A vulnerability matters when an attacker can get from where they are to the vulnerable code. An attacker does not
+follow the defender's component list. They follow paths: the internet → a listening socket → the process behind
+it → whatever that process hands their input to → a local flaw once they run code on the host. Reachability is
+therefore a question about a path through the host, not a property of a package.
+
+Attack-graph work (MulVAL and its successors) puts this as monotonic rules over facts: the attacker can reach
+`X` if they can reach something that hands input to `X`. fleetvuln follows the same shape with the facts the
+collector reads:
+1. **Entry.** The host faces the internet (an `exposure` label, or a listener on a public address), the flaw is
+   network-exploitable, and the component either listens publicly or is reached through a public listener.
+2. **Hand-off.** A web server hands requests on to an application server: nginx `fastcgi_pass` to a php-fpm
+   pool, `proxy_pass` to a backend. Only what a hand-off reaches is exposed: a PHP branch nginx never passes a
+   request to is installed, not exposed.
+3. **Input parsers.** Libraries that parse what the application gives them (images, XML, archives, fetched
+   URLs) are reached only if the application routes attacker input to them.
+4. **Foothold.** Once the attacker runs code on the host, every local flaw (`AV:L`) and every loopback service is
+   reachable. Attack paths (`fleetvuln/attack_paths.py`) chain an entry with local escalations to root.
+
+## Five states
+
+| State | Meaning | Counts as reachable |
+|---|---|---|
+| `reachable` | the collected facts show a path from the internet | yes |
+| `unverified` | it would be reachable, but a fact needed to show or refute it is missing (a collector without root cannot attribute a listener; an older collector does not report nginx wiring) | yes |
+| `conditional` | a path exists only under a condition stated in the note: a foothold on the host (`AV:L`, `AV:P`), an adjacent network (`AV:A`), an application handing attacker input to a parser, a kernel flaw with no vector yet | no, but chained after a foothold |
+| `unreachable` | the facts show no path from the internet: nothing listens publicly, a client or tool package, no public web listener, a PHP branch no `fastcgi_pass` reaches | no |
+| `not-exposed` | the host does not face the internet | no |
+
+Each finding on an internet-facing host carries the state and its reason in `explanation.reachability` and in a
+note. The default policy uses the boolean `reachable` (`reachable` or `unverified`). Rules can test states
+directly: `{"if": {"reach": ["conditional"], "min_severity": "critical"}, "priority": "P2"}`.
+
+## Rules that keep it honest
+
+- **Unknown is never unreachable.** A missing fact gives `unverified`, which counts as reachable. Only a collected
+  fact can make a finding `unreachable`, for example a pool that nginx provably does not reach, or nothing
+  listening publicly.
+- **Configuration that rules a flaw out is evidence, not silence.** A disabled nginx module (`feature-off`) or a
+  blocked kernel module (`module-not-loadable`) caps priority, including for KEV. The finding stays listed with
+  the reason, and turning the feature on restores its priority on the next collection.
+- **`unreachable` is about the internet path only.** After a foothold, local flaws and loopback services are
+  reachable. That is why attack paths pair an entry with local escalations, and why `conditional` findings are
+  kept visible instead of dropped.
+- **Explain, don't hide.** No state removes a finding. States change priority according to policy, and the
+  reason is always in the explanation.
+
+## What the collector reads
+
+| Fact | Used for |
+|---|---|
+| `exposure.listeners` (address, port, executable, process, package) | entry: who listens where |
+| `nginx.upstreams`, `nginx.fastcgi`, `php.fpm_pools` | hand-off: which PHP branch nginx reaches |
+| `nginx.features`, `nginx.conf_files` | optional nginx modules switched on |
+| `kmod.*` | kernel modules that cannot be loaded |
+
+Run the collector as root (or through sudo) so listeners are attributed to processes. Without root, services are
+matched by their usual ports and the result is `unverified`.
+
+## What is next
+
+- **The web application layer.** WordPress core and plugins are files, not packages. Their inventory per site
+  root, and the site behind each vhost, is the next collector step.
+- **Loaded PHP extensions** per fpm pool, so an extension that is installed but not loaded is not counted as
+  reached.
+- **Foothold chaining** across the whole host: one reachable entry makes the host's `conditional` local flaws and
+  loopback services part of an attack path.
+- **Per-host roll-up** of kernel findings: one reboot fixes them all, so they belong in one decision.
