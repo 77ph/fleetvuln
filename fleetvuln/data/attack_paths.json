@@ -12,5 +12,18 @@
                                  "type confusion", "refcount (underflow|overflow)"],
   "served_through_listeners_comment": "Reachability (policy condition 'reachable'): components that do not listen themselves but are reached through a host's public listeners: TLS and HTTP/2 libraries, application runtimes behind a web server. Same matching as network_services.",
   "served_through_listeners": ["openssl", "libssl*", "gnutls28", "libgnutls*", "nghttp2", "libnghttp2*", "php*",
-                               "tomcat*", "jetty*", "node", "nodejs"]
+                               "tomcat*", "jetty*", "node", "nodejs"],
+  "not_services_comment": "Packages that match a network service by source or upstream name but do not listen: clients and tools (openssh-client is from the openssh source, like sshd). Never entries, never reachable by name. Shell-style patterns (* anywhere).",
+  "not_services": ["*-client", "*-clients", "*-client-*", "*-tools", "*-utils", "*-doc", "libpq*", "libmysqlclient*",
+                   "libmariadb*"],
+  "web_servers": ["nginx", "apache2", "httpd", "lighttpd", "haproxy", "varnishd", "caddy", "traefik", "envoy", "squid"],
+  "service_ports_comment": "When a collector without root cannot see who owns a public listener, a network service counts as reachable only through a listener on one of its usual ports; components served through listeners need a web port. Services not listed here keep the name match.",
+  "service_ports": {"openssh": [22], "sshd": [22], "nginx": [80, 443, 8080, 8443], "apache2": [80, 443, 8080, 8443],
+                    "httpd": [80, 443, 8080, 8443], "lighttpd": [80, 443], "haproxy": [80, 443],
+                    "postfix": [25, 465, 587], "exim*": [25, 465, 587], "dovecot": [110, 143, 993, 995],
+                    "bind*": [53], "named": [53], "unbound": [53], "dnsmasq": [53], "mysql*": [3306],
+                    "mariadb*": [3306], "postgresql*": [5432], "redis": [6379], "memcached": [11211],
+                    "samba": [139, 445], "vsftpd": [21], "proftpd": [21], "pure-ftpd": [21], "openvpn": [1194],
+                    "asterisk": [5060, 5061], "kamailio": [5060, 5061], "cups": [631], "rsync": [873]},
+  "web_ports": [80, 443, 8080, 8443]
 }

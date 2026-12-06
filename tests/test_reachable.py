@@ -90,7 +90,36 @@ class ReachableTest(unittest.TestCase):
             db = self.build(tmp, None, anon)
             p = self.prio(db)
             self.assertEqual((p["CVE-2099-7104"], p["CVE-2099-7102"]), ("P1", "P2"))
-            self.assertIn("not visible", self.notes(db, "CVE-2099-7104")[0])
+            self.assertIn("on its port is not attributed", self.notes(db, "CVE-2099-7104")[0])
+            # nothing on a web port: php and nginx are not reached through the database port
+            self.assertEqual((p["CVE-2099-7103"], p["CVE-2099-7100"]), ("P2", "P2"))
+        snmp = [("udp", "0.0.0.0", "161", "-", "-", "-")]
+        with TempDir() as tmp:
+            db = self.build(tmp, None, snmp)
+            self.assertEqual({k: v for k, v in self.prio(db).items() if v == "P1"}, {"CVE-2099-7106": "P1"})
+            self.assertIn("no public web listener", self.notes(db, "CVE-2099-7103")[0])
+        web = [("tcp", "0.0.0.0", "443", "-", "-", "-")]
+        with TempDir() as tmp:
+            db = self.build(tmp, None, web)
+            p = self.prio(db)
+            self.assertEqual((p["CVE-2099-7100"], p["CVE-2099-7101"], p["CVE-2099-7103"], p["CVE-2099-7104"]),
+                             ("P1", "P1", "P1", "P2"))
+
+    def test_client_package_is_not_a_service(self):
+        from fleetvuln.exposure import reachable
+        with TempDir() as tmp:
+            db = self.build(tmp, "internet", [("tcp", "0.0.0.0", "22", "-", "-", "-")])
+            host = db.one("SELECT * FROM hosts WHERE id='syn-front'")
+            comp = {"name": "openssh-client", "source_name": "openssh", "upstream": "openssh", "class": "package",
+                    "path": None}
+            server = dict(comp, name="openssh-server")
+            vuln = {"cvss_vector": NET}
+            self.assertEqual(reachable(host, comp, vuln), (False, "a client or tool package: it does not listen"))
+            self.assertTrue(reachable(host, server, vuln)[0])
+            row = {"comp_name": "openssh-client", "source_name": "openssh", "comp_class": "package",
+                   "cvss_vector": NET, "summary": ""}
+            self.assertIsNone(attack_paths.classify(row))  # a client is never an entry
+            self.assertEqual(attack_paths.classify(dict(row, comp_name="openssh-server")), ("entry", "cvss"))
 
     def test_nat_label_counts_private_listeners(self):
         with TempDir() as tmp:
@@ -126,6 +155,13 @@ class ReachableTest(unittest.TestCase):
             p = {x["host"]: x for x in attack_paths.find(db)}["syn-front"]
             self.assertEqual(p["priority"], "P2")
             self.assertIn("not listening publicly", p["exposure"])
+        with TempDir() as tmp:  # the only entry is possibly-affected: shown, not an incident
+            db = self.build(tmp, "internet", PUBLIC_NGINX)
+            with db.tx() as c:
+                c.execute("UPDATE findings SET verdict='possibly-affected' WHERE vuln_id IN ('CVE-2099-7100',"
+                          " 'CVE-2099-7101', 'CVE-2099-7103')")
+            p = {x["host"]: x for x in attack_paths.find(db)}["syn-front"]
+            self.assertEqual((p["kind"], p["priority"]), ("remote-to-root", "P2"))
 
 
 if __name__ == "__main__":
