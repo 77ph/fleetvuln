@@ -17,7 +17,7 @@
 #   F begin <kind> <path> <bytes>   a dependency lock file under a site root, line by line as 'X <line>'
 #   F installed <names>              what is actually installed next to it (vendor/, node_modules/)
 #   F end
-#   K begin <name> <image> <image-id> <network-mode> <published ports> <networks> <workdir>
+#   K begin <name> <image> <image-id> <network-mode> <published ports> <networks> <workdir> <routing hints>
 #   ...  the lines of one running container (M os.*, P, L, F, W), read from its root filesystem
 #   K end
 #   W <message>                               warning (collection degraded)
@@ -648,9 +648,25 @@ if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
             [ -n "$info" ] || { warn "$rt inspect failed for container $(printf '%.12s' "$id")"; continue; }
             cname=$(printf '%s' "$info" | cut -f1 | sed 's,^/,,')
             cpid=$(printf '%s' "$info" | cut -f4)
-            printf 'K\tbegin\t%s\t%s\n' "$cname" "$(printf '%s' "$info" | cut -f2-3,5-8)"
             R=/proc/$cpid/root
             case "$cpid" in ''|0|*[!0-9]*) R="" ;; esac
+            # how a proxy container routes to it (Traefik, caddy-docker-proxy, nginx-proxy): tokens only, never a
+            # label's or a variable's value
+            hints=$("$rt" inspect --format '{{range $k, $v := .Config.Labels}}L {{$k}}={{$v}}{{"\n"}}{{end}}{{range .Config.Env}}E {{.}}{{"\n"}}{{end}}{{range .Config.Cmd}}A {{.}}{{"\n"}}{{end}}{{range .Args}}A {{.}}{{"\n"}}{{end}}' "$id" 2>/dev/null |
+                awk '{ l = tolower($0) }
+                     l ~ /^l traefik\.enable=/ { v = substr(l, 18); print "traefik.enable=" (v == "true" || v == "false" ? v : "other") }
+                     l ~ /^l traefik\.(http|tcp|udp)\.routers\.[^.=]+\.rule=/ { print "traefik.router" }
+                     l ~ /^l caddy(_[0-9]+)?(\.[^=]*)?=/ { print "caddy" }
+                     l ~ /^e virtual_host=./ { print "virtual_host" }
+                     l ~ /^a .*providers\.docker\.exposedbydefault=false/ || l ~ /^e traefik_providers_docker_exposedbydefault=false/ { print "exposedbydefault=false" }' |
+                sort -u | tr '\n' ' ')
+            if [ -n "$R" ]; then
+                for tf in /etc/traefik/traefik.yml /etc/traefik/traefik.yaml /etc/traefik/traefik.toml /traefik.yml /traefik.toml; do
+                    tff=$(ctr_file "$R" "$tf") || continue
+                    grep -qiE 'exposedbydefault[[:space:]]*[:=][[:space:]]*false' "$tff" && hints="$hints exposedbydefault=false"
+                done
+            fi
+            printf 'K\tbegin\t%s\t%s\t%s\n' "$cname" "$(printf '%s' "$info" | cut -f2-3,5-8)" "$hints"
             if [ -z "$R" ] || ! [ -d "$R/etc" ]; then
                 warn "container $cname: root filesystem not readable (collector without root?)"
                 printf 'K\tend\n'

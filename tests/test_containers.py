@@ -23,7 +23,7 @@ def text(host_web=True, db_net="syn-net", proxy=None):
     if proxy is not None:
         lines += ["M\tfact.nginx.conf_files\t3", f"M\tfact.nginx.proxy\t{proxy}"]
     lines += [
-        "K\tbegin\tsyn-web\tsyn/web:1\tsha256:aaa\tbridge\t0.0.0.0|8080|80/tcp :::|8080|80/tcp \tbridge| \t/app",
+        "K\tbegin\tsyn-web\tsyn/web:1\tsha256:aaa\tbridge\t0.0.0.0|8080|80/tcp :::|8080|80/tcp \tbridge| \t/app\ttraefik.router ",
         "M\tos.id\talpine", "M\tos.version_id\t3.20.3", "M\tos.pretty\tAlpine Linux v3.20", "M\tfact.container\t1",
         "P\tapk\tnginx\t1.26.2-r0\tnginx\tx86_64", "P\tapk\tbusybox\t1.36.1-r29\tbusybox\tx86_64",
         "K\tend",
@@ -51,6 +51,7 @@ class ParseTest(unittest.TestCase):
         self.assertNotIn("postgresql-15", {c["name"] for c in m["components"]})
         self.assertTrue(any("unusable name" in w for w in m["warnings"]))
         self.assertEqual(web["workdir"], "/app")
+        self.assertEqual(web["routing"], ["traefik.router"])
         db = m["containers"][1]["manifest"]["components"]
         self.assertEqual(sorted((c.get("ecosystem"), c["name"]) for c in db if c["class"] == "ecosystem"),
                          [("PyPI", "Django"), ("npm", "lodash")])
@@ -115,6 +116,30 @@ class RoutesTest(unittest.TestCase):
         self.assertEqual(routes("variable 127.0.0.1:3000")["local"][0], "via-host-proxy")
         haproxy = {"proto": "tcp", "address": "0.0.0.0", "port": 80, "exe": "/usr/sbin/haproxy", "process": "haproxy"}
         self.assertEqual(routes("127.0.0.1:3000", [haproxy])["local"][0], "via-host-proxy")
+
+    def test_proxy_containers(self):
+        """A published proxy container routes by its own configuration on the target: read it, not assume it."""
+        def route(image, proxy_hints, target_hints):
+            cs = [{"name": "edge", "image": image, "network_mode": "syn-front", "routing": proxy_hints,
+                   "ports": [{"address": "0.0.0.0", "port": 443, "container_port": "443/tcp"}],
+                   "networks": [{"name": "syn-front", "ip": ""}]},
+                  {"name": "app", "image": "syn/app:1", "network_mode": "syn-front", "routing": target_hints, "ports": [],
+                   "networks": [{"name": "syn-front", "ip": ""}]}]
+            return container_routes(self.facts(web=False), False, cs)["app"]
+        self.assertEqual(route("traefik:v3.1", [], ["traefik.router"])[0], "proxied")
+        self.assertIn("edge routes to it (Traefik labels)", route("traefik:v3.1", [], ["traefik.enable=true"])[1])
+        # Traefik's default: every container on its networks, whatever Host header the attacker sends
+        self.assertEqual(route("docker.io/library/traefik:v3.1", [], [])[0], "via-container")
+        self.assertEqual(route("traefik:v3.1", ["exposedbydefault=false"], [])[0], "isolated")
+        self.assertIn("traefik.enable=true", route("traefik:v3.1", ["exposedbydefault=false"], [])[1])
+        self.assertEqual(route("traefik:v3.1", [], ["traefik.enable=false"])[0], "isolated")
+        self.assertEqual(route("lucaslorentz/caddy-docker-proxy:2.9", [], ["caddy"])[0], "proxied")
+        self.assertEqual(route("lucaslorentz/caddy-docker-proxy:2.9", [], [])[0], "isolated")
+        self.assertEqual(route("nginxproxy/nginx-proxy:1.6", [], ["virtual_host"])[0], "proxied")
+        self.assertEqual(route("nginxproxy/nginx-proxy:1.6", [], [])[0], "isolated")
+        # any other proxy image: what it forwards to is not read, so the path stays open
+        self.assertEqual(route("caddy:2", [], [])[0], "via-container")
+        self.assertEqual(route("syn/edge:1", [], [])[0], "via-container")
 
     def test_private_publish_counts_behind_nat_label(self):
         c = [{"name": "lan", "network_mode": "bridge", "ports": [{"address": "fd12::5", "port": 80, "container_port": "80/tcp"}],
