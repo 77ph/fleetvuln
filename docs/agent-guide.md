@@ -136,7 +136,11 @@ Policy rules raise escalations automatically (e.g. KEV + affected, critical on i
 hosts). A policy escalation is one decision: one per remediation unit on a host (action + target) and rule,
 not one per finding. Its `scope` names the host and unit. It is answered by itself, with the decision
 carried into `clear_reason`, once none of its findings waits for a decision any more (all deferred,
-accepted, mitigated, remediated or closed). It reopens when a new finding of the unit needs a decision.
+accepted, mitigated, remediated or closed). It also lapses, with "rule … no longer applies" in
+`clear_reason`, when its rule matches none of its waiting findings any more (a verdict became
+possibly-affected, the CVE left KEV, the host lost its `exposure: internet` label, or the policy changed).
+Those findings stay open for normal triage. It reopens when a finding of the unit needs a decision again
+under the rule.
 
 Raise your own when a decision is the human's: `POST /api/v1/escalations {subject, reason,
 finding_id}`. Clear them with a reason once handled; these are never answered automatically.

@@ -212,6 +212,8 @@ class Findings:
                        or old["priority"] != prio or old["effective_severity"] != eff_sev
                        or loads(old["mitigations"], []) != [m["id"] for m in mits])
             if not changed:
+                if old["state"] in PENDING_STATES and escalation_rules(eff, ctx):
+                    self._maybe_escalate(c, old["id"], host, eff, ctx)  # a lapsed escalation whose rule matches again
                 return None
             seq = self.db.next_seq()
             c.execute("UPDATE findings SET verdict=?, strategy=?, explanation=?, fix_version=?, remediation=?, severity=?,"
@@ -323,6 +325,22 @@ class Findings:
         return [r for r in rows if r["host_id"] == scope.get("host")
                 and "|".join("" if x is None else str(x) for x in self._unit_of(r)) == scope.get("unit")]
 
+    def _rule_holds(self, f, rule: str, cache: dict) -> bool:
+        """Whether escalation rule `rule` matches finding `f` as it is stored now, under the current policy."""
+        hid = f["host_id"]
+        if hid not in cache:
+            host = self.db.one("SELECT * FROM hosts WHERE id=?", (hid,))
+            cache[hid] = (host, self.effective(host) if host is not None else None)
+        host, eff = cache[hid]
+        if host is None:
+            return False
+        comp = self.db.one("SELECT * FROM components WHERE host_id=? AND key=?", (hid, f["component_key"]))
+        vuln = self.db.one("SELECT * FROM vulns WHERE id=?", (f["vuln_id"],))
+        rating = (loads(f["explanation"], {}) or {}).get("distro_rating")
+        ctx = finding_context(host, comp, vuln, f["verdict"], f["effective_severity"], eff,
+                              distro_rating_severity(host, vuln, rating))
+        return rule in escalation_rules(eff, ctx)
+
     def answer_escalations(self, actor: Actor = SYSTEM, host_ids: Optional[set] = None) -> int:
         """Clear policy escalations none of whose findings waits for a decision; carry the decision over."""
         open_esc = [e for e in self.db.q("SELECT * FROM escalations WHERE state='open' AND rule IS NOT NULL")
@@ -331,6 +349,7 @@ class Findings:
         if not open_esc:
             return 0
         by_host: dict = {}
+        cache: dict = {}
         n = 0
         for e in open_esc:
             scope = loads(e["scope"], None)
@@ -343,7 +362,17 @@ class Findings:
                 members = self.escalation_findings(e)
                 if host_ids is not None and members and members[0]["host_id"] not in host_ids:
                     continue
-            if any(m["state"] in PENDING_STATES for m in members):
+            pending = [m for m in members if m["state"] in PENDING_STATES]
+            if pending:
+                if any(self._rule_holds(m, e["rule"], cache) for m in pending):
+                    continue
+                # the findings still wait, but the rule that handed them to a human no longer matches any of them
+                # (verdict, KEV listing, severity or the policy itself changed): the escalation lapses; it is
+                # reopened if the rule matches again
+                self.clear_escalation(actor, e["id"], (
+                    f"rule '{e['rule']}' no longer applies to its {len(pending)} pending finding(s) "
+                    f"(now: {', '.join(sorted({m['verdict'] for m in pending}))}); they stay open for triage")[:1000])
+                n += 1
                 continue
             if members:
                 states: dict = {}
