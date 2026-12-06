@@ -315,15 +315,21 @@ def container_routes(parent_facts: dict, by_label: bool, containers: list) -> di
     host_web = [x for x in e["listeners"] if (x["reach"] == "public" or (by_label and x["reach"] == "private"))
                 and (_listener_names(x) & web_names or (not (x.get("exe") or x.get("process")) and x.get("port") in web_ports))
                 and not _listener_names(x) & {"docker-proxy", "rootlessport", "conmon"}]
-    # nginx's forwarding targets (collectors since proxy targets); None: not collected, so any web server may forward
-    proxy = parent_facts.get("nginx.proxy")
-    targets = None if proxy is None else str(proxy).split()
-    nginx_web = [x for x in host_web if "nginx" in _listener_names(x)]
-    other_web = [x for x in host_web if x not in nginx_web]
+    # each public web server's forwarding targets, where its configuration is read (nginx, Apache, HAProxy); None:
+    # not read (another server, or an older collector), so it may forward anywhere
+    def targets_of(x) -> Optional[list]:
+        names = _listener_names(x)
+        for key, fact in _PROXY_FACTS:
+            if key in names:
+                v = parent_facts.get(fact)
+                return None if v is None else str(v).split()
+        return None
+    known = [(x, targets_of(x)) for x in host_web]
+    targets = sorted({t for _, ts in known for t in ts or []})
+    open_web = [x for x, ts in known if ts is None or any(t in ("variable", "unresolved") for t in ts)]
     local_names = {"127.0.0.1", "localhost", "0.0.0.0", "::1", "::"} | set(addrs)
-    host_may_forward = bool(other_web) or (bool(nginx_web) and (
-        targets is None or any(t in ("variable", "unresolved") for t in targets)))
-    forwarder = (other_web or nginx_web)[:1]
+    host_may_forward = bool(open_web)
+    forwarder = open_web[:1]
 
     def proxied_to(c) -> Optional[str]:
         ips = {n.get("ip") for n in c.get("networks") or [] if n.get("ip")}
@@ -396,15 +402,24 @@ def container_routes(parent_facts: dict, by_label: bool, containers: list) -> di
         elif host_may_forward:
             out[c["name"]] = ("via-host-proxy", f"no public port of its own, but a public web server on the host "
                                                 f"({describe(forwarder[0])}) may forward to it" + (
-                                                    "" if other_web or targets is None else
-                                                    " (a forwarding target is set at run time)"))
+                                                    " (a forwarding target is set at run time)"
+                                                    if targets_of(forwarder[0]) is not None else ""))
         else:
-            notes = [f"nginx forwards only to {' '.join(targets[:5])}"] if targets else []
+            notes = [f"{_server_name(x)} forwards only to {' '.join(ts[:5])}" for x, ts in known if ts]
             notes += [f"{x['name']}: {why}" for x, (r, why) in judged if r == "no"]
             out[c["name"]] = ("isolated", "nothing publishes the container on a public address or routes to it, and "
                                           "no public web server on the host forwards to it" + (
                                               f" ({'; '.join(notes)})" if notes else ""))
     return out
+
+
+_PROXY_FACTS = (("nginx", "nginx.proxy"), ("apache2", "apache.proxy"), ("httpd", "apache.proxy"),
+                ("haproxy", "haproxy.proxy"))
+
+
+def _server_name(x: dict) -> str:
+    names = _listener_names(x)
+    return next((k for k, _ in _PROXY_FACTS if k in names), "the web server")
 
 
 def _image_base(image: str) -> str:

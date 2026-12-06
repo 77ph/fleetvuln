@@ -131,6 +131,30 @@ class RoutesTest(unittest.TestCase):
         haproxy = {"proto": "tcp", "address": "0.0.0.0", "port": 80, "exe": "/usr/sbin/haproxy", "process": "haproxy"}
         self.assertEqual(routes("127.0.0.1:3000", [haproxy])["local"][0], "via-host-proxy")
 
+    def test_apache_and_haproxy_targets(self):
+        """Apache's and HAProxy's forwarding targets are read like nginx's; each public web server counts apart."""
+        apache = {"proto": "tcp", "address": "0.0.0.0", "port": 443, "exe": "/usr/sbin/apache2", "process": "apache2"}
+        haproxy = {"proto": "tcp", "address": "0.0.0.0", "port": 80, "exe": "/usr/sbin/haproxy", "process": "haproxy"}
+
+        def routes(listeners, **facts):
+            f = self.facts(web=False)
+            f["exposure"]["listeners"] += listeners
+            f.update(facts)
+            return container_routes(f, False, self.ctrs())
+        r = routes([apache], **{"apache.proxy": "127.0.0.1:5432 unix:/run/php/php8.2-fpm.sock"})
+        self.assertEqual((r["local"][0], r["side"][0]), ("proxied", "shared-netns"))
+        r = routes([apache], **{"apache.proxy": "127.0.0.1:3000"})
+        self.assertEqual((r["local"][0], r["side"][0]), ("isolated", "isolated"))
+        self.assertIn("apache2 forwards only to 127.0.0.1:3000", r["local"][1])
+        # a destination set per request, or configuration not read (an older collector): the path stays open
+        self.assertEqual(routes([apache], **{"apache.proxy": "variable"})["local"][0], "via-host-proxy")
+        self.assertEqual(routes([apache])["local"][0], "via-host-proxy")
+        # two servers: each must be closed for the container to be out of reach
+        both = {"apache.proxy": "127.0.0.1:3000", "haproxy.proxy": "127.0.0.1:8080"}
+        self.assertEqual(routes([apache, haproxy], **both)["local"][0], "isolated")
+        self.assertEqual(routes([apache, haproxy], **{**both, "haproxy.proxy": "127.0.0.1:5432"})["local"][0], "proxied")
+        self.assertEqual(routes([apache, haproxy], **{"apache.proxy": "127.0.0.1:3000"})["local"][0], "via-host-proxy")
+
     def test_proxy_containers(self):
         """A published proxy container routes by its own configuration on the target: read it, not assume it."""
         def route(image, proxy_hints, target_hints):
