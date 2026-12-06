@@ -30,13 +30,29 @@ collector reads:
 |---|---|---|
 | `reachable` | the collected facts show a path from the internet | yes |
 | `unverified` | it would be reachable, but a fact needed to show or refute it is missing (a collector without root cannot attribute a listener; an older collector does not report nginx wiring) | yes |
-| `conditional` | a path exists only under a condition stated in the note: a foothold on the host (`AV:L`, `AV:P`), an adjacent network (`AV:A`), an application handing attacker input to a parser, a kernel flaw with no vector yet | no, but chained after a foothold |
+| `conditional` | a path exists only under a condition stated in the note: a foothold on the host (`AV:L`, `AV:P`), an adjacent network (`AV:A`), an application handing attacker input to a parser, a kernel flaw with no vector yet, or one in a kernel subsystem that takes no network input (below) | no, but chained after a foothold |
 | `unreachable` | the facts show no path from the internet: nothing listens publicly, a client or tool package, no public web listener, a PHP branch no `fastcgi_pass` reaches | no |
 | `not-exposed` | the host does not face the internet | no |
 
 Each finding on an internet-facing host carries the state and its reason in `explanation.reachability` and in a
 note. The default policy uses the boolean `reachable` (`reachable` or `unverified`). Rules can test states
 directly: `{"if": {"reach": ["conditional"], "min_severity": "critical"}, "priority": "P2"}`.
+
+## The kernel
+
+An `AV:N` score on a kernel CVE does not tell you where the bug is. From the internet an attacker reaches the
+kernel's network code, not its GPU driver, file systems, USB stack or KVM. The kernel CNA's descriptions name the
+subsystem (`… has been resolved: drm/amd/display: …`). The lists in `data/attack_paths.json` classify it:
+- `kernel_remote_subsystems` (the network stack, netfilter, NIC drivers, `sunrpc`, `nfsd`, `ksmbd`, NVMe over
+  TCP): the vector stands, so the finding is `reachable`;
+- `kernel_adjacent_subsystems` (Bluetooth, Wi-Fi, NFC, CAN, 802.15.4): `conditional`, because it needs an adjacent
+  network;
+- `kernel_local_subsystems` (DRM, file systems, memory management, the scheduler, BPF, io_uring, KVM, USB, SCSI, …):
+  `conditional`, because it needs a foothold.
+
+The remote list is checked first, so the SMB server under `fs/` stays remote. A prefix in no list, or a
+description in another format, keeps the vector: `reachable`. A `conditional` kernel flaw is still an escalation
+in attack paths, because after a foothold it is exactly what an attacker uses.
 
 ## Rules that keep it honest
 

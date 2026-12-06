@@ -39,6 +39,29 @@ class ReachStatesTest(unittest.TestCase):
         self.assertEqual(reach_state(h, comp("bash"), NET)[0], "unreachable")
         self.assertEqual(reach_state(host(label="internal"), comp("nginx-core", "nginx"), NET)[0], "not-exposed")
 
+    def test_kernel_subsystem(self):
+        """An AV:N kernel flaw is reachable from the internet only in code that takes network input."""
+        h, k = host(), comp("linux-image", "linux", "kernel")
+        lead = "In the Linux kernel, the following vulnerability has been resolved:\n\n"
+
+        def state(text):
+            return reach_state(h, k, dict(NET, summary=lead + text))
+
+        self.assertEqual(state("tcp: fix a use-after-free in tcp_v4_rcv")[0], "reachable")
+        self.assertEqual(state("net: hns3: fix an overflow")[0], "reachable")
+        self.assertEqual(state("ksmbd: fix an out-of-bounds read")[0], "reachable")       # remote before fs/
+        st, why = state("drm/amd/display: fix a NULL dereference")
+        self.assertEqual(st, "conditional")
+        self.assertIn("foothold", why)
+        self.assertIn("drm/amd/display", why)
+        self.assertEqual(state("ext4: fix a double free")[0], "conditional")
+        self.assertEqual(state("wifi: mac80211: fix a race")[0], "conditional")
+        self.assertIn("adjacent", state("Bluetooth: hci_event: fix a leak")[1])
+        # unknown prefix or another description format: the CVSS vector stands
+        self.assertEqual(state("crypto: algif_aead - revert")[0], "reachable")
+        self.assertEqual(reach_state(h, k, dict(NET, summary="A flaw in the kernel"))[0], "reachable")
+        self.assertEqual(reach_state(h, k, NET)[0], "reachable")
+
     def test_unknown_is_unverified_not_unreachable(self):
         # PHP behind nginx without the wiring facts (older collector): counted, but marked unverified
         state, why = reach_state(host(), comp("php7.4-fpm", "php7.4"), NET)
