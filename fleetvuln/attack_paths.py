@@ -109,9 +109,18 @@ def _item(row, basis: str) -> dict:
 
 
 def _ordered(items: list) -> list:
-    """KEV first, then affected before possibly-affected, then severity, then the newest."""
+    """What anchors the path first: affected before possibly-affected, then KEV, then severity, then the newest."""
     items = sorted(items, key=lambda i: i["published"] or "", reverse=True)
-    return sorted(items, key=lambda i: (not i["kev"], i["verdict"] != "affected", -sev_rank(i["severity"] or "unknown")))
+    return sorted(items, key=lambda i: (i["verdict"] != "affected", not i["kev"], -sev_rank(i["severity"] or "unknown")))
+
+
+ANCHOR_MIN_SEVERITY = "high"  # an entry below this (and not KEV) does not make a path P1
+
+
+def _anchors(entries: list) -> list:
+    """Entries that can carry a P1 path: affected, and high severity or known exploited."""
+    return [e for e in entries if e["verdict"] == "affected"
+            and (e["kev"] or sev_rank(e["severity"] or "unknown") >= sev_rank(ANCHOR_MIN_SEVERITY))]
 
 
 def _age_days(ts: Optional[str], now: datetime) -> float:
@@ -169,8 +178,9 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
         kind = "remote-to-root" if to_root else "remote-entry"
         priority = "P1" if internet and (to_root or any(e["kev"] for e in entries) or fresh) else \
             "P2" if internet or to_root else "P3"
-        if priority == "P1" and not any(e["verdict"] == "affected" for e in entries):
-            priority = "P2"  # only possibly-affected entries (e.g. a backporting vendor's build): not an incident yet
+        if priority == "P1" and not _anchors(entries):
+            # only possibly-affected entries (a backporting vendor's build) or medium/low ones: not an incident yet
+            priority = "P2"
         e0 = entries[0]
         story = (f"{e0['component']} {e0['vuln']} (network, no authentication)"
                  + (f" then {escal[0]['component']} {escal[0]['vuln']} (local privilege escalation)" if to_root else "")
