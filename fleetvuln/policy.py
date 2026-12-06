@@ -15,6 +15,8 @@ must *all* hold:
   watched: true|false           hosts: [host ids]
   exploit: weaponized|public|scanner|poc -- public attack code of at least this strength exists (feeds/exploits.py:
       a Metasploit exploit module > a published exploit > a scanner template or attack tool > a claimed PoC)
+  ruled_out_by_config: true|false -- the host's own configuration rules the flaw out: the optional module it is in
+      is not enabled (feature-off) or the kernel module cannot be loaded (module-not-loadable)
   reachable: true|false -- reachable from the internet: the host's exposure is internet (its label, else what its
       listeners show), the flaw is network-exploitable or unscored, and the component listens on a public address
       or is reached through the host's public listeners (exposure.reachable)
@@ -51,6 +53,8 @@ DEFAULT_POLICY: dict = {
                                              # (Ubuntu priority, Debian urgency, Red Hat impact); KEV and watched
                                              # findings are exempt (null: off)
         "priority_rules": [
+            # known exploited, but this host's configuration provably rules it out: kept visible, not an incident
+            {"if": {"kev": True, "ruled_out_by_config": True}, "priority": "P2"},
             {"if": {"kev": True, "verdict": ["affected", "possibly-affected"]}, "priority": "P1"},
             {"if": {"min_severity": "critical", "reachable": True}, "priority": "P1"},
             {"if": {"min_severity": "high", "reachable": True, "exploit": "public", "verdict": "affected"},
@@ -64,7 +68,7 @@ DEFAULT_POLICY: dict = {
         "escalate_attack_paths": "P1",       # raise one escalation per host with an attack path of this priority
                                              # or more urgent (P1, P2, P3; null: off); cleared when the path is gone
         "escalate": [
-            {"name": "known-exploited", "if": {"kev": True, "verdict": "affected"}},
+            {"name": "known-exploited", "if": {"kev": True, "verdict": "affected", "ruled_out_by_config": False}},
             {"name": "critical-internet", "if": {"min_severity": "critical", "verdict": "affected",
                                                  "reachable": True}},
         ],
@@ -167,6 +171,9 @@ def cond_holds(cond: dict, ctx: dict) -> bool:
             have = ctx.get("exploit")
             if have not in RANK or v not in RANK or RANK[have] > RANK[v]:
                 return False
+        elif k == "ruled_out_by_config":
+            if (ctx.get("weak_evidence") in CONFIG_RULED_OUT) != bool(v):
+                return False
         elif k == "reachable":
             if bool(ctx["reachable"]()[0]) != bool(v):
                 return False
@@ -199,8 +206,11 @@ def distro_rating_severity(host, vuln, rating: Optional[str]) -> Optional[str]:
     return DISTRO_RATING_SEVERITY.get(r)
 
 
+CONFIG_RULED_OUT = ("feature-off", "module-not-loadable")
+
+
 def finding_context(host, comp, vuln, verdict: str, effective_severity: str, eff: dict,
-                    distro_priority: Optional[str] = None) -> dict:
+                    distro_priority: Optional[str] = None, weak_evidence: Optional[str] = None) -> dict:
     sev = effective_severity
     if sev in (None, "unknown"):
         sev = eff.get("unknown_severity_as", "medium")
@@ -210,7 +220,8 @@ def finding_context(host, comp, vuln, verdict: str, effective_severity: str, eff
             "epss": vuln["epss"] if vuln is not None else None, "eol": bool(host["eol"]),
             "watched": is_watched(eff, comp, vuln["id"] if vuln is not None else ""),
             "distro_priority": distro_priority, "reachable": _reachability(host, comp, vuln),
-            "exploit": (vuln["exploit"] if vuln is not None and "exploit" in vuln.keys() else None)}
+            "exploit": (vuln["exploit"] if vuln is not None and "exploit" in vuln.keys() else None),
+            "weak_evidence": weak_evidence}
 
 
 def _reachability(host, comp, vuln):
@@ -245,7 +256,7 @@ def validate_policy(p: dict) -> list[str]:
     errs = []
     known = {"kev", "min_severity", "verdict", "labels", "groups", "hosts", "component_class", "min_epss", "eol", "watched",
              "min_distro_priority", "max_distro_priority", "reachable",
-             "exploit"}
+             "exploit", "ruled_out_by_config"}
     sev = {"low", "medium", "high", "critical", "none", "unknown"}
     if not isinstance(p, dict):
         return ["policy must be an object"]

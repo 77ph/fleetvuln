@@ -53,6 +53,11 @@ and the policy caps the effective severity (default `low`). Such findings build 
 
 Turning the module or feature on lifts the cap on the next collection.
 
+Being in KEV does not override this. A known-exploited flaw that the host's own configuration rules out is
+P2 by default, not P1, and raises no `known-exploited` escalation (policy condition `ruled_out_by_config`).
+It stays listed with a note saying why, and it returns to P1 as soon as the feature or module is turned on. One
+example: HTTP/2 Rapid Reset (KEV) on an nginx host where HTTP/2 is not enabled.
+
 **Which addresses count as public.** The reference is the "Globally Reachable" column of the IANA IPv4 and
 IPv6 Special-Purpose Address Registries (RFC 6890 and later updates). fleetvuln uses the standard library's
 `ipaddress.is_global` plus one deliberate deviation: the documentation ranges (RFC 5737, RFC 3849) count as
