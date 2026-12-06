@@ -23,7 +23,7 @@ from typing import Any, Optional
 
 from .cvss import sev_rank
 from .db import Actor, Database, SYSTEM, dumps, loads, now
-from .policy import (distro_rating_severity, effective_for_host, escalation_rules, finding_context, host_matches,
+from .policy import (CONFIG_RULED_OUT, distro_rating_severity, effective_for_host, escalation_rules, finding_context, host_matches,
                      is_watched, load_policy, priority)
 
 STATES = ("new", "triaged", "action-decided", "mitigated", "remediated", "closed", "accepted-risk", "deferred")
@@ -191,12 +191,16 @@ class Findings:
                 expl["notes"] = expl["notes"] + [
                     f"the distribution rates this '{dsev}': effective severity capped at '{ceiling}' "
                     f"({steps} step(s) above it) by policy (distro_rating_max_steps); KEV or the watchlist lift it"]
-        ctx = finding_context(host, comp, vuln, ev.verdict, eff_sev, eff, dsev)
+        ctx = finding_context(host, comp, vuln, ev.verdict, eff_sev, eff, dsev, ev.weak_evidence)
         if ev.verdict != "not-affected":
             ok, why = ctx["reachable"]()
             if why:  # internet-facing host: say whether this finding is reachable from there (policy 'reachable')
                 expl["notes"] = expl["notes"] + [("reachable from the internet: " if ok else "not reachable from the "
                                                   "internet: ") + why + " (reachability)"]
+        if ev.verdict != "not-affected" and ctx["kev"] and ev.weak_evidence in CONFIG_RULED_OUT:
+            expl["notes"] = expl["notes"] + [
+                "known exploited (KEV), but this host's configuration rules it out (" + ev.weak_evidence + "): "
+                "not an incident while it stays so; enabling the feature or the module makes it one (ruled out)"]
         if ev.verdict != "not-affected" and ctx.get("exploit"):
             from .feeds.exploits import signals_for
             sig = signals_for(self.db, ev.vuln_id, 3)
@@ -356,7 +360,8 @@ class Findings:
         vuln = self.db.one("SELECT * FROM vulns WHERE id=?", (f["vuln_id"],))
         rating = (loads(f["explanation"], {}) or {}).get("distro_rating")
         ctx = finding_context(host, comp, vuln, f["verdict"], f["effective_severity"], eff,
-                              distro_rating_severity(host, vuln, rating))
+                              distro_rating_severity(host, vuln, rating),
+                              (loads(f["explanation"], {}) or {}).get("weak_evidence"))
         return rule in escalation_rules(eff, ctx)
 
     def answer_escalations(self, actor: Actor = SYSTEM, host_ids: Optional[set] = None) -> int:
@@ -621,7 +626,8 @@ class Findings:
                      and "kernel_subsystem_absent_cap" not in n and "module_not_loadable_cap" not in n
                      and "feature_off_cap" not in n and "distro_no_dsa_cap" not in n
                      and "vendor_low_impact_cap" not in n and "distro_rating_max_steps" not in n
-                     and not n.endswith("(reachability)") and not n.endswith("(exploit)")]
+                     and not n.endswith("(reachability)") and not n.endswith("(exploit)")
+                     and not n.endswith("(ruled out)")]
             ev = Evaluation(f["vuln_id"], f["verdict"], f["strategy"], expl.get("confidence", "high"), expl.get("rule", ""),
                             expl.get("checks", []), expl.get("evidence", []), notes, f["fix_version"],
                             loads(f["remediation"]), expl.get("basis_verdict"), expl.get("distro_rating"),

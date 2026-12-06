@@ -74,6 +74,34 @@ class HostGatesTest(unittest.TestCase):
             self.assertNotIn("CVE-2099-7310", entries)
             self.assertNotIn("CVE-2099-7300", {e["vuln"] for p in paths for e in p["escalations"]})
 
+    def test_kev_ruled_out_by_config(self):
+        """Known exploited, but the host provably cannot be hit: P2 and no escalation, still listed and explained."""
+        with TempDir() as tmp:
+            db = make_db(tmp)
+            config.apply(db, {"hosts": [{"id": "syn-gate", "labels": {"exposure": "internet"}}]}, HUMAN)
+            facts = {"nginx.features": "", "nginx.conf_files": "3", "kmod.rds": "blocked"}
+            inventory.ingest_text(db, text(facts), SYSTEM, host_id="syn-gate")
+            o = OSVSource(db, {}, Fetcher(offline=True), tmp)
+            o.import_record(osv("DEBIAN-CVE-2099-7320", ["CVE-2099-7320"], [aff("Debian:12", "nginx")], severity=NET,
+                                summary="HTTP/2 rapid stream resets exhaust the server"))
+            o.import_record(osv("DEBIAN-CVE-2099-7321", ["CVE-2099-7321"], [aff("Debian:12", "nginx")], severity=NET,
+                                summary="A flaw in the nginx resolver"))
+            o.mark_families_synced()
+            with db.tx() as c:
+                c.execute("UPDATE vulns SET kev=1 WHERE id IN ('CVE-2099-7320', 'CVE-2099-7321')")
+            runner.correlate(db, log=lambda m: None)
+            p = {r["vuln_id"]: r["priority"] for r in db.q("SELECT vuln_id, priority FROM findings")}
+            self.assertEqual((p["CVE-2099-7320"], p["CVE-2099-7321"]), ("P2", "P1"))
+            esc = {r["subject"] for r in db.q("SELECT subject FROM escalations WHERE rule='known-exploited'")}
+            self.assertEqual(len(esc), 1)  # the resolver flaw only (one remediation unit)
+            f = db.one("SELECT * FROM findings WHERE vuln_id='CVE-2099-7320'")
+            self.assertEqual(f["state"], "new")
+            self.assertTrue(any(n.endswith("(ruled out)") for n in loads(f["explanation"])["notes"]))
+            # HTTP/2 turned on: known exploited again
+            inventory.ingest_text(db, text(dict(facts, **{"nginx.features": "http2"})), SYSTEM, host_id="syn-gate")
+            runner.correlate(db, log=lambda m: None)
+            self.assertEqual(db.one("SELECT priority FROM findings WHERE vuln_id='CVE-2099-7320'")[0], "P1")
+
     def test_turned_on_and_not_collected(self):
         with TempDir() as tmp:
             db = self.build(tmp, {"kmod.sctp": "blocked", "nginx.features": "", "nginx.conf_files": "3"})
