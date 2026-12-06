@@ -50,6 +50,7 @@ def _entry_points(group: str) -> dict[str, Any]:
 
 def sources(cfg: dict) -> dict[str, Any]:
     from .feeds.debian_tracker import DebianTrackerSource
+    from .feeds.exploits import SOURCES as EXPLOIT_SOURCES
     from .feeds.extra import EPSSSource, KEVSource, LocalSource
     from .feeds.nvd import NVDSource
     from .feeds.osv import OSVSource
@@ -57,6 +58,7 @@ def sources(cfg: dict) -> dict[str, Any]:
     from .feeds.ubuntu_vex import UbuntuVEXSource
     out: dict[str, Any] = {c.name: c for c in (OSVSource, DebianTrackerSource, UbuntuVEXSource, RedHatVEXSource,
                                                NVDSource, KEVSource, EPSSSource, LocalSource)}
+    out.update({c.name: c for c in EXPLOIT_SOURCES})
     out.update(_entry_points("fleetvuln.sources"))
     for ref in (cfg.get("plugins") or {}).get("sources", []):
         cls = _load_ref(ref)

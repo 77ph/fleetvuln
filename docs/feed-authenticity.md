@@ -17,6 +17,8 @@ Checked on 2026-12-05. Publishers change their distribution, so re-check this wh
 | FIRST EPSS | `epss.empiricalsecurity.com` | none. The URL redirects on the same host to a dated file | TLS; `score_date` not older than the applied one; values in 0–1; row count against the last file |
 | Debian security tracker | `salsa.debian.org` (`data/CVE/list`) | none: the file is served from git, and the commits are not signed | TLS; ETag; notes count against the stored notes |
 | Red Hat CSAF/VEX | `security.access.redhat.com` | **OpenPGP**: a detached `.asc` per document and per archive, plus `.sha256`. Key: Red Hat Product Security, RSA 4096, fingerprint `77E7 9ABE 9367 3533 ED09 EBE2 DCE3 8235 97F5 EAC4`, listed in `provider-metadata.json` | signature of every downloaded document against the pinned key (`fleetvuln/feeds/openpgp.py`, standard library); unverified documents are not imported and are retried. The admin verifies the bootstrap archive with `gpgv` ([details](feeds-redhat-vex.md)) |
+| Exploit indexes: Metasploit, nuclei-templates, PoC-in-GitHub | `raw.githubusercontent.com` (`rapid7/metasploit-framework` `db/modules_metadata_base.json`, `projectdiscovery/nuclei-templates` `cves.json`, `nomi-sec/PoC-in-GitHub` `README.md`; owner, 2026-12-06) | none: files served from git | TLS; size bound; only CVE ids, names and links are kept; signals only raise priority and never change a verdict; the signal count against the last import |
+| Exploit Database index | `gitlab.com` (`exploit-database/exploitdb` `files_exploits.csv`; owner, 2026-12-06) | none | as above; only the index is read, never exploit code |
 | Ubuntu VEX | `security-metadata.canonical.com` (`vex/vex-all.tar.xz`) | none: no signature or checksum file is published next to the archive (checked 2026-12-06; owner accepted, 2026-12-06) | TLS; ETag; notes count against the stored notes (for the same releases and packages); document size and count bounds |
 | Local advisories | operator directories | n/a: operator-controlled | parsing bounds only |
 
@@ -48,6 +50,7 @@ shows in `fleetvuln feeds status`:
 | KEV | the catalog would remove more than 10 entries, or more than 5% of them; its `count` does not match its list; it is empty |
 | EPSS | the file has less than half the rows of the last file |
 | Debian tracker | the file has less than half the stored notes |
+| metasploit, exploitdb, nuclei, poc-github | the file would cut the source's signals by more than half |
 
 `fleetvuln feeds sync --full <name>` applies such data deliberately, when the change is real.
 
