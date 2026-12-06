@@ -373,22 +373,62 @@ def container_routes(parent_facts: dict, by_label: bool, containers: list) -> di
             out[c["name"]] = ("proxied", f"no public port of its own, but nginx on the host forwards to it ({t})")
             continue
         mine = {n["name"] for n in c.get("networks") or []}
-        peer = next((x for x in containers if x["name"] != c["name"] and out.get(x["name"], ("",))[0] == "published"
-                     and mine & {n["name"] for n in x.get("networks") or []}), None)
-        if peer:
+        peers = [x for x in containers if x["name"] != c["name"] and out.get(x["name"], ("",))[0] == "published"
+                 and mine & {n["name"] for n in x.get("networks") or []}]
+        judged = [(x, _proxy_routes(x, c)) for x in peers]
+        by_label = next(((x, why) for x, (r, why) in judged if r == "label"), None)
+        maybe = next(((x, why) for x, (r, why) in judged if r == "maybe"), None)
+        if by_label:
+            out[c["name"]] = ("proxied", f"no public port of its own, but {by_label[0]['name']} routes to it "
+                                         f"({by_label[1]})")
+        elif maybe:
+            peer = maybe[0]
             shared = sorted(mine & {n["name"] for n in peer.get("networks") or []})[0]
             out[c["name"]] = ("via-container", f"no public port of its own, but it shares network {shared} with "
-                                               f"{peer['name']}, which is published and may route to it")
+                                               f"{peer['name']}, which is published and may route to it"
+                              + (f" ({maybe[1]})" if maybe[1] else ""))
         elif host_may_forward:
             out[c["name"]] = ("via-host-proxy", f"no public port of its own, but a public web server on the host "
                                                 f"({describe(forwarder[0])}) may forward to it" + (
                                                     "" if other_web or targets is None else
                                                     " (a forwarding target is set at run time)"))
         else:
-            out[c["name"]] = ("isolated", "nothing publishes the container on a public address, no published container "
-                                          "shares its networks and no public web server on the host forwards to it" + (
-                                              f" (nginx forwards only to {' '.join(targets[:5])})" if targets else ""))
+            notes = [f"nginx forwards only to {' '.join(targets[:5])}"] if targets else []
+            notes += [f"{x['name']}: {why}" for x, (r, why) in judged if r == "no"]
+            out[c["name"]] = ("isolated", "nothing publishes the container on a public address or routes to it, and "
+                                          "no public web server on the host forwards to it" + (
+                                              f" ({'; '.join(notes)})" if notes else ""))
     return out
+
+
+def _image_base(image: str) -> str:
+    """'docker.io/library/traefik:v3.1@sha256:...' -> 'traefik'."""
+    last = (image or "").lower().split("@", 1)[0].rsplit("/", 1)[-1]
+    return last.split(":", 1)[0]
+
+
+def _proxy_routes(proxy: dict, c: dict) -> tuple:
+    """Whether a published container routes requests to container c: ('label', why) when c carries the proxy's own
+    routing configuration, ('no', why) when a proxy that routes only by such configuration finds none on c,
+    ('maybe', why) otherwise (any other image: what it forwards to is not read)."""
+    base = _image_base(proxy.get("image") or "")
+    full = (proxy.get("image") or "").lower()
+    mine, theirs = set(c.get("routing") or []), set(proxy.get("routing") or [])
+    if base == "traefik":
+        if "traefik.enable=true" in mine or "traefik.router" in mine:
+            return "label", "Traefik labels"
+        if "traefik.enable=false" in mine:
+            return "no", "Traefik is disabled on it by label"
+        if "exposedbydefault=false" in theirs:
+            return "no", "Traefik routes only containers with traefik.enable=true, and it has none"
+        return "maybe", "Traefik exposes every container on its networks unless exposedByDefault is false"
+    if "caddy-docker-proxy" in full:
+        return ("label", "caddy labels") if "caddy" in mine else ("no", "caddy-docker-proxy routes only containers "
+                                                                        "with caddy labels, and it has none")
+    if base in ("nginx-proxy", "docker-gen") or full.endswith(("nginxproxy/nginx-proxy", "jwilder/nginx-proxy")):
+        return ("label", "VIRTUAL_HOST") if "virtual_host" in mine else ("no", "nginx-proxy routes only containers "
+                                                                              "with VIRTUAL_HOST, and it has none")
+    return "maybe", ""
 
 
 def _listener_names(x: dict) -> set:

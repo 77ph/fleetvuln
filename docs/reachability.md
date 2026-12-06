@@ -108,8 +108,16 @@ host's side when it is collected:
 | `no-network` | network mode `none` | `unreachable` |
 
 When the host's only public web server is nginx and every target it forwards to is known, a container none of them
-reaches is `isolated`. `via-container` and `via-host-proxy` stay open because the routes of a proxy container and of
-web servers other than nginx are not read yet: a route that cannot be ruled out is not closed.
+reaches is `isolated`. `via-container` and `via-host-proxy` stay open where the routes of a proxy (one not read below,
+or a web server other than nginx) are not known: a route that cannot be ruled out is not closed.
+
+A published proxy container is read the same way. Traefik routes a container with `traefik.enable=true` or a router
+label, and with its default `exposedByDefault` every container on its networks, whatever Host header the attacker
+sends; `traefik.enable=false`, or `exposedByDefault=false` and no label, rules it out. caddy-docker-proxy routes only
+containers with `caddy` labels, nginx-proxy only containers with `VIRTUAL_HOST`. A container one of them routes to is
+`proxied`; one that none of its published neighbours can route to, and that nothing else reaches, is `isolated`.
+Another proxy image keeps `via-container`. The collector sends only these markers, never a label's or a variable's
+value.
 
 Inside a container the collector also reads the application's own dependencies: lock files (as on the host, see
 `docs/app-profiles.md#dependency-lock-files`) in its working directory and the usual application directories, and
@@ -140,8 +148,8 @@ matched by their usual ports and the result is `unverified`.
 
 - **The web application layer.** Applications and their extensions are found by profiles
   (`docs/app-profiles.md`). Next: tie each site root to the nginx `server` block that serves it.
-- **Proxy routes** of a proxy container (Traefik, Caddy, nginx in a container) and of Apache/HAProxy on the host,
-  so `via-container` and `via-host-proxy` become decided per container. Also: rpm databases inside containers,
+- **Proxy routes** of other proxy containers (plain Caddy, nginx, HAProxy with their own files) and of
+  Apache/HAProxy on the host. Also: rpm databases inside containers,
   Kubernetes (containerd through `crictl`), rootless Podman of other users.
 - **Loaded PHP extensions** per fpm pool, so an extension that is installed but not loaded is not counted as
   reached.
