@@ -88,10 +88,12 @@ in attack paths, because after a foothold it is exactly what an attacker uses.
 
 ## Containers
 
-Each running Docker or Podman container is its own inventory, `<host>/<name>` (kind `image`): its distribution and
+Each running Docker, Podman or Kubernetes container (containerd or CRI-O, read through `crictl`) is its own inventory, `<host>/<name>` (kind `image`): its distribution and
 packages are its own, its kernel is the host's. The collector reads them from the container's root filesystem
 through `/proc/<pid>/root`; nothing runs inside the container. Containers are found by the host's collector, so
 they need no collection method of their own.
+A Kubernetes container is named `<namespace>.<pod>.<container>`; its pod's `hostPort` mappings are its published
+ports, and a `hostNetwork` pod has the host's network.
 
 The container is exposed as far as its host is. How input gets into it (`container.route`) is decided from the
 host's side when it is collected:
@@ -104,6 +106,7 @@ host's side when it is collected:
 | `via-host-proxy` | no public port, and a public web server on the host may forward to it: nginx with a target set at run time (a variable), or a web server whose routes are not read (Apache, HAProxy, Caddy, ...) | as `proxied` |
 | `host-network` | the container uses the host's network | as `via-container` |
 | `shared-netns` | it uses another container's network namespace | as that container, else as `via-container` |
+| `cluster` | a Kubernetes pod with no `hostPort` on this node: a Service (NodePort, LoadBalancer) or an Ingress of the cluster may route to it, and those are in the cluster's API, not on the node | as `proxied` |
 | `isolated` | none of the above | `unreachable` |
 | `no-network` | network mode `none` | `unreachable` |
 
@@ -152,8 +155,8 @@ matched by their usual ports and the result is `unverified`.
 - **The web application layer.** Applications and their extensions are found by profiles
   (`docs/app-profiles.md`). Next: tie each site root to the nginx `server` block that serves it.
 - **Proxy routes** of other proxy containers (plain Caddy, nginx, HAProxy with their own files) and of
-  Apache/HAProxy on the host. Also:
-  Kubernetes (containerd through `crictl`), rootless Podman of other users.
+  Apache/HAProxy on the host. Also: rootless Podman of other users; a Kubernetes cluster's Services and
+  Ingresses (read from its API), which would close `cluster` routes.
 - **Loaded PHP extensions** per fpm pool, so an extension that is installed but not loaded is not counted as
   reached.
 - **Foothold chaining** across the whole host: one reachable entry makes the host's `conditional` local flaws and

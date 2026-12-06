@@ -155,6 +155,24 @@ class RoutesTest(unittest.TestCase):
         self.assertEqual(route("caddy:2", [], [])[0], "via-container")
         self.assertEqual(route("syn/edge:1", [], [])[0], "via-container")
 
+    def test_kubernetes_pods(self):
+        """Pods read through crictl: a hostPort is published; a pod without one stays open (a Service or Ingress of
+        the cluster may route to it), never isolated; hostNetwork shares the host's listeners."""
+        lines = ["#fleetvuln-inventory 1", "M\thostname\tsyn-node", "M\tos.id\tdebian", "M\tos.version_id\t12"]
+        for head in ("default.syn-hp.web\tsyn/web:1\tsha256:aaa\tkubernetes\t|8088|80/tcp \tkubernetes|fd12::6 \t/\t",
+                     "default.syn-db.db\tsyn/db:1\tsha256:bbb\tkubernetes\t\tkubernetes|fd12::5 \t/\t",
+                     "default.syn-hn.tool\tsyn/tool:1\tsha256:ccc\thost\t\t\t/\t"):
+            lines += ["K\tbegin\t" + head, "M\tos.id\talpine", "K\tend"]
+        cs = inventory.parse_collector_output("\n".join(lines) + "\n")["containers"]
+        self.assertEqual([c["name"] for c in cs], ["default.syn-hp.web", "default.syn-db.db", "default.syn-hn.tool"])
+        self.assertEqual(cs[0]["ports"], [{"address": "0.0.0.0", "port": 8088, "container_port": "80/tcp"}])
+        r = container_routes(self.facts(web=False), False, cs[1:])
+        self.assertEqual((r["default.syn-db.db"][0], r["default.syn-hn.tool"][0]), ("cluster", "host-network"))
+        self.assertIn("Service or Ingress", r["default.syn-db.db"][1])
+        # with a hostPort pod on the pod network, which may route to the others
+        r = {k: v[0] for k, v in container_routes(self.facts(web=False), False, cs).items()}
+        self.assertEqual((r["default.syn-hp.web"], r["default.syn-db.db"]), ("published", "via-container"))
+
     def test_private_publish_counts_behind_nat_label(self):
         c = [{"name": "lan", "network_mode": "bridge", "ports": [{"address": "fd12::5", "port": 80, "container_port": "80/tcp"}],
               "networks": []}]
