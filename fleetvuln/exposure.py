@@ -194,6 +194,9 @@ def reach_state(host, comp, vuln) -> tuple:
             return "reachable", "a network-exploitable kernel flaw on an internet-facing host" + (
                 f" ({sub})" if sub else "")
         return "conditional", "a kernel flaw with no attack vector published yet (most need a local foothold)"
+    eco = (comp["ecosystem"] if "ecosystem" in comp.keys() else None) or ""
+    if eco.startswith("WordPress"):
+        return _wordpress_reach(host, comp, src, data)
     if any(fnmatchcase((comp["name"] or "").lower(), w) for w in data.get("not_services") or []):
         return "unreachable", "a client or tool package: it does not listen"
     e = host_exposure(host["facts"])
@@ -355,10 +358,35 @@ def _target_branches(target: str, pools: dict) -> list:
     return []
 
 
-def _php_wiring(host, comp, names: set, web: list) -> Optional[tuple]:
+def _wordpress_reach(host, comp, src: str, data: dict) -> tuple:
+    """WordPress core, a plugin or a theme: PHP files a web server runs when PHP is handed requests. Every file
+    under the site's root can be requested directly, so an installed plugin counts whether or not it is active."""
+    e = host_exposure(host["facts"])
+    what = {"WordPress": "WordPress core", "WordPress:Plugin": "a WordPress plugin",
+            "WordPress:Theme": "a WordPress theme"}.get(comp["ecosystem"], "WordPress")
+    if e["derived"] == "unknown":
+        return "unverified", f"{what} on an internet-facing host (listeners not collected)"
+    cands = [x for x in e["listeners"] if x["reach"] == "public" or (src == "label" and x["reach"] == "private")]
+    anon = [x for x in cands if not (x.get("exe") or x.get("process") or x.get("package"))]
+    web = [x for x in cands if (x.get("proto") == "tcp" or x.get("port") == 443) and (
+        _listener_names(x) & set(data.get("web_servers") or []) or (x in anon and x.get("port") in
+                                                                       set(data.get("web_ports") or [])))]
+    if not web:
+        return "unreachable", f"{what}, but no public web listener serves it"
+    php = _php_wiring(host, comp, set(), web, branch="default")
+    if php is None:
+        return "unverified", (f"{what} under a public web listener ({describe(web[0])}); whether PHP runs behind "
+                              "it is not known")
+    if php[0]:
+        return "reachable", f"{what} on a site served through {describe(web[0])}: {php[1]}"
+    return "unreachable", f"{what}, but {php[1]}"
+
+
+def _php_wiring(host, comp, names: set, web: list, branch: Optional[str] = None) -> Optional[tuple]:
     """For a PHP component behind nginx: is its branch the one nginx hands requests to (fastcgi_pass -> php-fpm
-    pool)? None when the facts cannot say (older collector, another web server in front, an unresolved target)."""
-    branch = php_branch(comp)
+    pool)? None when the facts cannot say (older collector, another web server in front, an unresolved target).
+    branch 'default' asks whether any branch is handed requests (a PHP application)."""
+    branch = branch or php_branch(comp)
     if branch is None:
         return None
     f = loads(host["facts"], {}) or {}

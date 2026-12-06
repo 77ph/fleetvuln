@@ -314,6 +314,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGFILES=0
     NGFCGI=""
     NGUP=""
+    NGROOTS=""
     for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
         [ -r "$c" ] || continue
         d=${c%/*}
@@ -331,6 +332,10 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         printf '%s\n' "$body" | grep -qE '^[[:space:]]*mail[[:space:]]*\{' && NGF="$NGF mail"
         printf '%s\n' "$body" | grep -qE '^[[:space:]]*mirror[[:space:]]+[^o[:space:]]' && NGF="$NGF mirror"
         printf '%s\n' "$body" | grep -qE '^[[:space:]]*ssi[[:space:]]+on' && NGF="$NGF ssi"
+        # document roots (sites are looked for under them below); a root set from a variable cannot be read here
+        NGROOTS="$NGROOTS $(printf '%s\n' "$body" | tr ';{}' '\n\n\n' |
+                             sed -n 's/^[[:space:]]*root[[:space:]]\{1,\}\([^$[:space:]]*\)[[:space:]]*$/\1/p' |
+                             sort -u | head -n 200 | tr '\n' ' ')"
         # where nginx hands requests on: FastCGI targets (an upstream name is resolved to its servers), and
         # whether it proxies at all (a pure reverse proxy runs no local application code)
         for t in $(printf '%s\n' "$body" | sed -n 's/.*fastcgi_pass[[:space:]]\{1,\}\([^;[:space:]]*\).*/\1/p' | sort -u); do
@@ -383,6 +388,50 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     done
     [ -n "$FPM" ] && meta fact.php.fpm_pools "$(printf '%s\n' $FPM | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
 fi
+
+# ------------------------------------------------------------------ WordPress sites
+# Core, plugins and themes are PHP files, not packages: their versions come from the files WordPress itself reads
+# (wp-includes/version.php, the plugin header, the theme's style.css). Looked for under nginx document roots and
+# the usual web directories; read-only, bounded.
+wp_header() {  # wp_header <file> <field>: the value of a WordPress file header field
+    head -n 60 "$1" 2>/dev/null | tr -d '\r' | sed -n "s/^[[:space:]*#@/]*$2:[[:space:]]*//p" | head -n 1 |
+        tr '\t' ' ' | cut -c1-200 | sed 's/[[:space:]]*$//'
+}
+WPSEEN=""
+WPN=0
+for r in ${NGROOTS:-} /var/www /var/www/* /var/www/*/* /srv/www/* /srv/http /usr/share/nginx/html /home/*/public_html \
+         /home/*/www /home/*/*/public_html; do
+    for w in "$r" "$r/wordpress" "$r/wp"; do
+        [ -r "$w/wp-includes/version.php" ] || continue
+        case " $WPSEEN " in *" $w "*) continue ;; esac
+        WPSEEN="$WPSEEN $w"
+        WPN=$((WPN + 1))
+        [ "$WPN" -gt 50 ] && break 2
+        v=$(sed -n "s/^\$wp_version[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" "$w/wp-includes/version.php" 2>/dev/null | head -n 1)
+        printf 'L\tWordPress\twordpress\t%s\t%s\tWordPress\n' "${v:-unknown}" "$w"
+        n=0
+        for d in "$w"/wp-content/plugins/*; do
+            n=$((n + 1)); [ "$n" -gt 300 ] && break
+            if [ -d "$d" ]; then
+                slug=${d##*/}
+                main=$(grep -l -s 'Plugin Name:' "$d"/*.php 2>/dev/null | head -n 1)
+            else
+                case "$d" in *.php) ;; *) continue ;; esac
+                slug=${d##*/}; slug=${slug%.php}; main=$d
+                grep -q -s 'Plugin Name:' "$main" || continue
+            fi
+            [ -n "$main" ] || continue
+            printf 'L\tWordPress:Plugin\t%s\t%s\t%s\t%s\n' "$slug" "$(wp_header "$main" Version)" "$d" "$(wp_header "$main" 'Plugin Name')"
+        done
+        n=0
+        for d in "$w"/wp-content/themes/*; do
+            n=$((n + 1)); [ "$n" -gt 100 ] && break
+            [ -r "$d/style.css" ] || continue
+            printf 'L\tWordPress:Theme\t%s\t%s\t%s\t%s\n' "${d##*/}" "$(wp_header "$d/style.css" Version)" "$d" "$(wp_header "$d/style.css" 'Theme Name')"
+        done
+    done
+done
+[ "$WPN" -gt 0 ] && meta fact.wordpress.sites "$WPN"
 
 # ------------------------------------------------------------------ declared components
 # /etc/fleetvuln/components.d/*.tsv:  name<TAB>version<TAB>path<TAB>cpe<TAB>detection<TAB>class

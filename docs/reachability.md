@@ -91,10 +91,29 @@ in attack paths, because after a foothold it is exactly what an attacker uses.
 Run the collector as root (or through sudo) so listeners are attributed to processes. Without root, services are
 matched by their usual ports and the result is `unverified`.
 
+## WordPress
+
+WordPress core, plugins and themes are PHP files, not packages. The collector looks for sites under nginx
+document roots (`root` directives) and the usual web directories, and reports each one:
+- core as ecosystem `WordPress` (from `wp-includes/version.php`);
+- every plugin directory as `WordPress:Plugin`, with the slug, the `Version:` header and the plugin name;
+- every theme as `WordPress:Theme` (from `style.css`).
+
+There is no WordPress data in OSV. The NVD records fleetvuln already holds are re-keyed by slug
+(`fleetvuln/feeds/wordpress.py`): from Patchstack's `packageName`, else from the record's wordpress.org or trac
+references (Wordfence records carry these), else NVD's CPE product with `_` read as `-`. Records stored before
+this existed are re-keyed once on the next NVD sync.
+
+From the attacker's side, every file under a site's root can be requested directly. An installed plugin
+therefore counts whether or not it is activated. It is:
+- `reachable` when a public web listener serves the host and nginx hands PHP requests to a running pool;
+- `unreachable` when there is no public web listener, no `fastcgi_pass`, or only pools that are not running;
+- `unverified` when the wiring is unknown.
+
 ## What is next
 
-- **The web application layer.** WordPress core and plugins are files, not packages. Their inventory per site
-  root, and the site behind each vhost, is the next collector step.
+- **The site behind each vhost.** Today any WordPress install counts as served once nginx hands PHP requests to a
+  running pool. Next: tie each site root to the `server` block and the `fastcgi_pass` that serves it.
 - **Loaded PHP extensions** per fpm pool, so an extension that is installed but not loaded is not counted as
   reached.
 - **Foothold chaining** across the whole host: one reachable entry makes the host's `conditional` local flaws and
