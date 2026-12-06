@@ -349,8 +349,10 @@ def _php_wiring(host, comp, names: set, web: list) -> Optional[tuple]:
         mine = [(t, st) for t in targets for v, st in reach[t] if branch in (v, "default")]
         why = f"nginx passes PHP requests to this branch's php-fpm ({' '.join(t for t, _ in mine[:3]) or shown})"
         if mine and all(st == "down" for _, st in mine):
-            # wired in the configuration but not running at collection: it comes back with a restart or a reboot
-            why += "; its pool was not running when collected"
+            # wired in the configuration, but nothing listens there: no request reaches PHP (owner, 2026-12-06).
+            # Starting the pool makes it reachable on the next collection
+            return False, (why + "; but its pool was not running when collected, so no request reaches it "
+                           "(starting php-fpm for this branch makes it reachable)")
         return True, why
     if unresolved:
         return None  # a target we cannot map to a pool may be this branch

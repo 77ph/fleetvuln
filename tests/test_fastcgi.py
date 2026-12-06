@@ -40,15 +40,17 @@ class FastCGIWiringTest(unittest.TestCase):
         self.assertFalse(reachable(h, comp("php8.3-cli", "php8.3"), NET)[0])      # the CLI is not served
 
     def test_wired_but_down(self):
-        """nginx is configured to pass to a pool that is not running: still reachable (a restart brings it back),
-        and the note says so."""
+        """nginx is configured to pass to a pool that is not running: not reachable while it is down, and the note
+        says what would change that."""
         h = host({"nginx.upstreams": "fastcgi",
                   "nginx.fastcgi": "unix:/run/php/php8.3-fpm.sock unix:/run/php/php8.1-fpm.sock",
                   "php.fpm_pools": "8.3|/run/php/php8.3-fpm.sock|up 8.1|/run/php/php8.1-fpm.sock|down"})
         ok, why = reachable(h, comp("php8.1-fpm", "php8.1"), NET)
-        self.assertTrue(ok)
+        self.assertFalse(ok)
         self.assertIn("php8.1-fpm.sock", why)
         self.assertIn("not running", why)
+        up = dict(h, facts=h["facts"].replace("php8.1-fpm.sock|down", "php8.1-fpm.sock|up"))
+        self.assertTrue(reachable(up, comp("php8.1-fpm", "php8.1"), NET)[0])     # started: reachable again
         ok, why = reachable(h, comp("php8.3-fpm", "php8.3"), NET)
         self.assertTrue(ok)
         self.assertNotIn("not running", why)

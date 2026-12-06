@@ -46,7 +46,7 @@ resolved to its servers; `unresolved` or `variable` when it cannot be), and `php
 per php-fpm pool: Debian `/etc/php/<v>/fpm/pool.d`, RHEL `/etc/php-fpm.d`, Remi; `up` when the socket or port is
 bound now). A PHP package behind nginx is then reachable only on the branch a `fastcgi_pass` reaches: on a host
 running php8.3-fpm for its sites, PHP 7.4 or a vendor PHP 8.1 left installed is not reachable from the internet,
-and on a pure reverse proxy (no `fastcgi_pass`) no PHP is. The `-cli` packages are never reachable. When a target
+and on a pure reverse proxy (no `fastcgi_pass`) no PHP is. A branch whose only pools nginx passes to were not running when collected is not reachable either (the note says so; starting the pool makes it reachable on the next collection). The `-cli` packages are never reachable. When a target
 cannot be mapped to a pool, another web server also listens publicly (Apache with mod_php), or the collector is
 older, the previous rule applies (served through the public web listener).
 
