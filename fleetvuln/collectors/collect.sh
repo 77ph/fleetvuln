@@ -305,14 +305,17 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     done
     NGF=""
     NGDIRS=""
+    NGFILES=0
     for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
         [ -r "$c" ] || continue
         d=${c%/*}
         case " $NGDIRS " in *" $d "*) continue ;; esac
         NGDIRS="$NGDIRS $d"
-        cfg=$(find "$d" -type f ! -path '*/sites-available/*' ! -name '*.dpkg-*' ! -name '*~' ! -name '*.bak' \
+        # -L: Debian's sites-enabled/ holds symlinks into sites-available/ (read through the link, not directly)
+        cfg=$(find -L "$d" -type f ! -path '*/sites-available/*' ! -name '*.dpkg-*' ! -name '*~' ! -name '*.bak' \
                    ! -name '*.orig' ! -name '*.disabled' 2>/dev/null | head -n 500)
         [ -n "$cfg" ] || continue
+        NGFILES=$((NGFILES + $(printf '%s\n' "$cfg" | wc -l)))
         # shellcheck disable=SC2086
         body=$(sed 's/#.*//' $cfg 2>/dev/null)
         printf '%s\n' "$body" | grep -qE 'listen[^;]*[[:space:]]http2|^[[:space:]]*http2[[:space:]]+on' && NGF="$NGF http2"
@@ -323,6 +326,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     done
     if [ -n "$NGDIRS" ]; then
         meta fact.nginx.conf_dirs "${NGDIRS# }"
+        meta fact.nginx.conf_files "$NGFILES"
         meta fact.nginx.features "$(printf '%s\n' $NGF | awk '!s[$0]++' | tr '\n' ' ' | sed 's/ $//')"
     fi
 fi
