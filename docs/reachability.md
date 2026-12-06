@@ -92,15 +92,17 @@ host's side when it is collected:
 | Route | When | State of what is inside |
 |---|---|---|
 | `published` | a port on a public address (any address when an operator label says the host is behind NAT) | as on a host, with the published ports as listeners whose process is not visible: a service on its port is `unverified` |
-| `via-container` | no public port, but a network shared with a published container (a reverse proxy may route to it) | services `unverified`, the rest `unreachable` |
-| `via-host-proxy` | no public port, but a public web server on the host may forward to it | as `via-container` |
+| `proxied` | no public port, but nginx on the host forwards to it: a `proxy_pass` (or grpc, uwsgi, scgi) target is its address, its name, or a host port it publishes on loopback | services `unverified`, the rest `unreachable` |
+| `via-container` | no public port, but a network shared with a published container (a reverse proxy may route to it) | as `proxied` |
+| `via-host-proxy` | no public port, and a public web server on the host may forward to it: nginx with a target set at run time (a variable), or a web server whose routes are not read (Apache, HAProxy, Caddy, ...) | as `proxied` |
 | `host-network` | the container uses the host's network | as `via-container` |
 | `shared-netns` | it uses another container's network namespace | as that container, else as `via-container` |
 | `isolated` | none of the above | `unreachable` |
 | `no-network` | network mode `none` | `unreachable` |
 
-`via-container` and `via-host-proxy` stay open because the proxy's targets are not read yet: a route that cannot
-be ruled out is not closed.
+When the host's only public web server is nginx and every target it forwards to is known, a container none of them
+reaches is `isolated`. `via-container` and `via-host-proxy` stay open because the routes of a proxy container and of
+web servers other than nginx are not read yet: a route that cannot be ruled out is not closed.
 
 rpm databases inside containers are not read: querying one can create lock files in the container. Such a container
 gets a warning; inventory its image instead (`reachability = { method = "docker", image = … }`).
@@ -111,6 +113,7 @@ gets a warning; inventory its image instead (`reachability = { method = "docker"
 |---|---|
 | `exposure.listeners` (address, port, executable, process, package) | entry: who listens where |
 | `nginx.upstreams`, `nginx.fastcgi`, `php.fpm_pools` | hand-off: which PHP branch nginx reaches |
+| `nginx.proxy` | hand-off: the addresses nginx forwards to (upstream names resolved; `variable` when set at run time) |
 | `nginx.features`, `nginx.conf_files` | optional nginx modules switched on |
 | `kmod.*` | network kernel modules: loaded, built in, loadable, blocked or absent |
 | running containers (`K` blocks) | each container's packages, published ports and networks |
@@ -122,8 +125,8 @@ matched by their usual ports and the result is `unverified`.
 
 - **The web application layer.** Applications and their extensions are found by profiles
   (`docs/app-profiles.md`). Next: tie each site root to the nginx `server` block that serves it.
-- **Proxy targets** (nginx `proxy_pass`, a proxy container's routes), so `via-host-proxy` and `via-container`
-  become `reachable` or `unreachable` per container. Also: rpm databases and language packages inside containers,
+- **Proxy routes** of a proxy container (Traefik, Caddy, nginx in a container) and of Apache/HAProxy on the host,
+  so `via-container` and `via-host-proxy` become decided per container. Also: rpm databases and language packages inside containers,
   Kubernetes (containerd through `crictl`), rootless Podman of other users.
 - **Loaded PHP extensions** per fpm pool, so an extension that is installed but not loaded is not counted as
   reached.

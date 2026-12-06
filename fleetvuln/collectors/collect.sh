@@ -307,6 +307,35 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         done
     fi
 
+    # targets of one nginx *_pass directive in a configuration body ($2): host:port, unix:path, 'variable' (set at
+    # run time) or 'unresolved'; an upstream name is resolved to its servers, a scheme's default port is filled in
+    ng_pass() {
+        for t in $(printf '%s\n' "$2" | tr ';{}' '\n\n\n' |
+                   sed -n "s/^[[:space:]]*$1[[:space:]]\{1,\}\([^[:space:]]*\)[[:space:]]*\$/\1/p" | sort -u | head -n 200); do
+            dp=80
+            case "$t" in https://* | grpcs://*) dp=443 ;; esac
+            t=${t#*://}
+            case "$t" in
+                *\$*) echo variable; continue ;;
+                unix:*:/*) printf '%s\n' "${t%:/*}"; continue ;;
+                unix:*) printf '%s\n' "$t"; continue ;;
+            esac
+            t=${t%%/*}
+            case "$t" in
+                *:[0-9]*) printf '%s\n' "$t" ;;
+                *[!A-Za-z0-9_.-]* | '') echo unresolved ;;
+                *) found=""
+                   for u in $(printf '%s\n' "$2" | tr '\n' ' ' |
+                              sed -n "s/.*upstream[[:space:]]\{1,\}$t[[:space:]]*{\([^}]*\)}.*/\1/p" | tr ';' '\n' |
+                              sed -n 's/^[[:space:]]*server[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p'); do
+                       case "$u" in *:[0-9]* | unix:*) printf '%s\n' "$u" ;; *) printf '%s:80\n' "$u" ;; esac
+                       found=1
+                   done
+                   [ -n "$found" ] || printf '%s:%s\n' "$t" "$dp" ;;
+            esac
+        done
+    }
+
     # nginx: features enabled anywhere in its configuration (sites-available and backups excluded: not loaded)
     NGCONF=""
     for b in $(for d in $(probe_dirs); do [ -x "$d/nginx" ] && printf '%s\n' "$d/nginx"; done | awk '!s[$0]++'); do
@@ -318,6 +347,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGFILES=0
     NGFCGI=""
     NGUP=""
+    NGPROXY=""
     NGROOTS=""
     for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
         [ -r "$c" ] || continue
@@ -357,7 +387,9 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
             esac
         done
         for k in proxy uwsgi scgi grpc; do
-            printf '%s\n' "$body" | grep -qE "(^|[[:space:];])${k}_pass[[:space:]]" && NGUP="$NGUP $k"
+            printf '%s\n' "$body" | grep -qE "(^|[[:space:];])${k}_pass[[:space:]]" || continue
+            NGUP="$NGUP $k"
+            NGPROXY="$NGPROXY $(ng_pass "${k}_pass" "$body" | tr '\n' ' ')"
         done
         printf '%s\n' "$body" | grep -qE '(^|[[:space:];])fastcgi_pass[[:space:]]' && NGUP="$NGUP fastcgi"
     done
@@ -367,6 +399,8 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         meta fact.nginx.features "$(printf '%s\n' $NGF | awk '!s[$0]++' | tr '\n' ' ' | sed 's/ $//')"
         meta fact.nginx.upstreams "$(printf '%s\n' $NGUP | awk 'NF && !s[$0]++' | tr '\n' ' ' | sed 's/ $//')"
         meta fact.nginx.fastcgi "$(printf '%s\n' $NGFCGI | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
+        # where it forwards requests (proxy, grpc, uwsgi, scgi): which local services and containers it exposes
+        meta fact.nginx.proxy "$(printf '%s\n' $NGPROXY | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"
     fi
 
     # php-fpm pools: which PHP branch listens where (version|listen|up when the socket or port is bound now)
