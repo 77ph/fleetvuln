@@ -740,7 +740,13 @@ class Correlator:
                                                 for n in names):
                 continue
             enabled = ctx.facts.get(f"{product}.features")
-            if enabled is None:
+            # conf_files: a collector that reads Debian's sites-enabled symlinks (older ones missed the server
+            # blocks and reported nothing enabled); no files read, no claim
+            try:
+                files = int(ctx.facts.get(f"{product}.conf_files") or 0)
+            except (TypeError, ValueError):
+                files = 0
+            if enabled is None or files <= 0:
                 return  # not collected: no claim
             v = self.vuln(vid)
             if v is None or not v["summary"]:

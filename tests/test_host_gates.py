@@ -55,7 +55,8 @@ class HostGatesTest(unittest.TestCase):
     def test_gates(self):
         with TempDir() as tmp:
             db = self.build(tmp, {"kmod.sctp": "blocked", "kmod.tipc": "loadable-blacklisted",
-                                  "nginx.features": "http3", "nginx.conf_dirs": "/etc/nginx"})
+                                  "nginx.features": "http3", "nginx.conf_dirs": "/etc/nginx",
+                                  "nginx.conf_files": "4"})
             g = self.got(db)
             self.assertEqual(g["CVE-2099-7300"], ("module-not-loadable", "low", "below-threshold"))
             self.assertEqual(g["CVE-2099-7301"][0], None)   # a blacklist line does not stop autoloading
@@ -75,10 +76,11 @@ class HostGatesTest(unittest.TestCase):
 
     def test_turned_on_and_not_collected(self):
         with TempDir() as tmp:
-            db = self.build(tmp, {"kmod.sctp": "blocked", "nginx.features": ""})
+            db = self.build(tmp, {"kmod.sctp": "blocked", "nginx.features": "", "nginx.conf_files": "3"})
             self.assertEqual(self.got(db)["CVE-2099-7310"][0], "feature-off")  # nothing optional enabled
             # the module is unblocked and HTTP/2 turned on: the next collection lifts both
-            inventory.ingest_text(db, text({"kmod.sctp": "loadable", "nginx.features": "http2"}), SYSTEM,
+            inventory.ingest_text(db, text({"kmod.sctp": "loadable", "nginx.features": "http2",
+                                            "nginx.conf_files": "3"}), SYSTEM,
                                   host_id="syn-gate")
             runner.correlate(db, log=lambda m: None)
             g = self.got(db)
@@ -86,6 +88,9 @@ class HostGatesTest(unittest.TestCase):
         with TempDir() as tmp:  # older collector: no facts, no claim
             g = self.got(self.build(tmp, {}))
             self.assertEqual((g["CVE-2099-7300"][0], g["CVE-2099-7310"][0]), (None, None))
+        with TempDir() as tmp:  # a collector that missed sites-enabled symlinks: an empty list proves nothing
+            g = self.got(self.build(tmp, {"nginx.features": "", "nginx.conf_dirs": "/etc/nginx"}))
+            self.assertEqual(g["CVE-2099-7310"], (None, "critical", "P1"))
 
 
 if __name__ == "__main__":

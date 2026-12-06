@@ -47,7 +47,8 @@ and the policy caps the effective severity (default `low`). Such findings build 
   because a blacklist line does not stop autoloading.
 - `feature-off`: an nginx CVE whose description names only optional modules (HTTP/2, HTTP/3/QUIC, mail,
   mirror, SSI) none of which is enabled in its configuration. The cap is `feature_off_cap`. Flaws in core code
-  and collections without the facts are not affected. A configuration that `include`s files from outside the
+  and collections without the facts are not affected, and neither are collections from before the collector read
+  Debian's `sites-enabled` symlinks (no `nginx.conf_files` fact). A configuration that `include`s files from outside the
   reported `conf_dirs` can hide an enabled module: the note names the directories that were read.
 
 Turning the module or feature on lifts the cap on the next collection.
