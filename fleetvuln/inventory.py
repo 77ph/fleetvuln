@@ -20,6 +20,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import ipaddress
 import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -176,7 +177,12 @@ def _container_head(f: list) -> Optional[dict]:
     for tok in g[6].split()[:64]:
         p = tok.split("|")
         if len(p) == 3 and p[1].isdigit():
-            ports.append({"address": p[0][:64] or "0.0.0.0", "port": int(p[1]), "container_port": p[2][:32]})
+            addr = p[0][:64]
+            try:   # /proc spells an IPv6 address out in full: 0000:...:0000 is ::
+                addr = ipaddress.ip_address(addr).compressed if ":" in addr else addr
+            except ValueError:
+                pass
+            ports.append({"address": addr or "0.0.0.0", "port": int(p[1]), "container_port": p[2][:32]})
     nets = []
     for tok in g[7].split()[:32]:
         n, _, ip = tok.partition("|")

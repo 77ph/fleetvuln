@@ -197,6 +197,22 @@ class RoutesTest(unittest.TestCase):
         r = {k: v[0] for k, v in container_routes(self.facts(web=False), False, cs).items()}
         self.assertEqual((r["default.syn-hp.web"], r["default.syn-db.db"]), ("published", "via-container"))
 
+    def test_rootless_podman(self):
+        """Rootless Podman of another user, read from /proc by the collector: pasta's ports, a rootlessport's host
+        sockets (their container port is not known), aardvark's networks."""
+        z = "0000:0000:0000:0000:0000:0000:0000:0000"
+        lines = ["#fleetvuln-inventory 1", "M\thostname\tsyn-pod", "M\tos.id\tdebian", "M\tos.version_id\t12"]
+        for head in ("syn.web\tsyn/web:1\tbbb\trootless\t|8080|80/tcp \t\t/\t",
+                     "syn.db\tsyn/db:1\tccc\trootless\t\t\t/\t",
+                     f"syn.edge\tsyn/edge:1\tddd\tsynnet\t{z}|9443|?/tcp \tsynnet|fd12::3 \t/\t",
+                     "syn.app\tsyn/app:1\teee\tsynnet\t127.0.0.1|9090|?/tcp \tsynnet|fd12::2 \t/\t"):
+            lines += ["K\tbegin\t" + head, "M\tos.id\talpine", "K\tend"]
+        cs = inventory.parse_collector_output("\n".join(lines) + "\n")["containers"]
+        self.assertEqual(cs[2]["ports"], [{"address": "::", "port": 9443, "container_port": "?/tcp"}])
+        r = {k: v[0] for k, v in container_routes(self.facts(web=False), False, cs).items()}
+        self.assertEqual(r, {"syn.web": "published", "syn.db": "isolated", "syn.edge": "published",
+                             "syn.app": "via-container"})
+
     def test_private_publish_counts_behind_nat_label(self):
         c = [{"name": "lan", "network_mode": "bridge", "ports": [{"address": "fd12::5", "port": 80, "container_port": "80/tcp"}],
               "networks": []}]
