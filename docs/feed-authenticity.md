@@ -17,6 +17,7 @@ Checked on 2026-12-05. Publishers change their distribution, so re-check this wh
 | FIRST EPSS | `epss.empiricalsecurity.com` | none. The URL redirects on the same host to a dated file | TLS; `score_date` not older than the applied one; values in 0–1; row count against the last file |
 | Debian security tracker | `salsa.debian.org` (`data/CVE/list`) | none: the file is served from git, and the commits are not signed | TLS; ETag; notes count against the stored notes |
 | Red Hat CSAF/VEX | `security.access.redhat.com` | **OpenPGP**: a detached `.asc` per document and per archive, plus `.sha256`. Key: Red Hat Product Security, RSA 4096, fingerprint `77E7 9ABE 9367 3533 ED09 EBE2 DCE3 8235 97F5 EAC4`, listed in `provider-metadata.json` | signature of every downloaded document against the pinned key (`fleetvuln/feeds/openpgp.py`, standard library); unverified documents are not imported and are retried. The admin verifies the bootstrap archive with `gpgv` ([details](feeds-redhat-vex.md)) |
+| Ubuntu VEX | `security-metadata.canonical.com` (`vex/vex-all.tar.xz`) | none: no signature or checksum file is published next to the archive (checked 2026-12-06; owner accepted, 2026-12-06) | TLS; ETag; notes count against the stored notes (for the same releases and packages); document size and count bounds |
 | Local advisories | operator directories | n/a: operator-controlled | parsing bounds only |
 
 ## Threats and controls

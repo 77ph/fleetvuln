@@ -147,7 +147,11 @@ class Findings:
                                              f"at '{cap}' by policy (distro_negligible_cap)"]
         dcap = eff.get("distro_no_dsa_cap")
         dstat = (ev.distro_note or {}).get("status")
-        if dcap and dstat in ("no-dsa", "ignored", "postponed", "will-not-fix", "fix-deferred") and sev_rank(eff_sev) > sev_rank(dcap):
+        # Ubuntu's 'ignored' also means "superseded" (an older HWE kernel) or "unmaintained upstream": there the
+        # remedy is to move to another package, so it is explained but not capped (Debian's means "minor issue")
+        uncapped = dstat == "ignored" and (ev.distro_note or {}).get("source") == "ubuntu-vex"
+        if dcap and dstat in ("no-dsa", "ignored", "postponed", "will-not-fix", "fix-deferred") and not uncapped and \
+                sev_rank(eff_sev) > sev_rank(dcap):
             eff_sev = dcap
             expl["notes"] = expl["notes"] + [f"distribution triage '{dstat}': effective severity capped at '{dcap}' "
                                              f"by policy (distro_no_dsa_cap)"]
