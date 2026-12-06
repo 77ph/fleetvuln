@@ -5,7 +5,7 @@ The collector reports a site's core as ecosystem 'WordPress' (package 'wordpress
 data. NVD does, in two shapes:
   * CPE configurations: 'cpe:2.3:a:<vendor>:<product>:*:...:wordpress:*:*' (target_sw 'wordpress'). The vendor
     and product are NVD's own names, not the slug: 'litespeedtech:litespeed_cache' for 'litespeed-cache';
-  * CNA records: Patchstack gives the slug ('packageName' with collectionURL https://wordpress.org/plugins);
+  * CNA records: Patchstack gives the slug ('packageName', with a collectionURL naming the wordpress.org plugin directory);
     Wordfence gives the display name only, but references the plugin's trac or wordpress.org page, which carries
     the slug.
 This module turns an NVD record's rows into WordPress ecosystem rows: the slug from the CNA packageName, else from
