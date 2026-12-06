@@ -165,8 +165,9 @@ def _split_containers(lines: list) -> tuple:
 
 
 def _container_head(f: list) -> Optional[dict]:
-    """K begin <name> <image> <image-id> <network-mode> <ports 'ip|port|cport/proto ...'> <networks 'name|ip ...'>"""
-    g = (f + [""] * 8)[:8]
+    """K begin <name> <image> <image-id> <network-mode> <ports 'ip|port|cport/proto ...'> <networks 'name|ip ...'>
+    <workdir>"""
+    g = (f + [""] * 9)[:9]
     name = g[2].strip()
     if not _CTR_NAME.match(name):
         return None
@@ -181,7 +182,7 @@ def _container_head(f: list) -> Optional[dict]:
         if n:
             nets.append({"name": n[:128], "ip": ip[:64]})
     return {"name": name, "image": g[3].strip()[:300], "image_id": g[4].strip()[:100],
-            "network_mode": g[5].strip()[:150], "ports": ports, "networks": nets}
+            "network_mode": g[5].strip()[:150], "ports": ports, "networks": nets, "workdir": g[8].strip()[:300]}
 
 
 def parse_collector_output(text: str) -> dict:
@@ -791,7 +792,7 @@ def _ingest_containers(db: Database, hid: str, manifest: dict, actor: Actor, ori
         facts = dict(sub.get("facts") or {})
         facts.update({"container": "1", "container.parent": hid, "container.name": c["name"],
                       "container.image": c["image"], "container.image_id": c["image_id"],
-                      "container.network": c["network_mode"],
+                      "container.network": c["network_mode"], "container.workdir": c.get("workdir") or "",
                       "container.ports": " ".join(f"{p['address']}:{p['port']}->{p['container_port']}" for p in c["ports"]),
                       "container.route": route, "container.route_why": why,
                       "container.parent_exposure": pexp, "container.parent_exposure_src": psrc})
@@ -898,6 +899,7 @@ def _validate_containers(cs: Any) -> list:
         out.append({"name": c["name"], "image": str(_clean(c.get("image") or "", "image"))[:300],
                     "image_id": str(_clean(c.get("image_id") or "", "image_id"))[:100],
                     "network_mode": str(_clean(c.get("network_mode") or "", "network_mode"))[:150],
+                    "workdir": str(_clean(c.get("workdir") or "", "workdir"))[:300],
                     "ports": ports[:64], "networks": nets[:32], "manifest": validate_manifest(sub)})
     return out
 

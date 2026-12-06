@@ -177,6 +177,12 @@ def reach_state(host, comp, vuln) -> tuple:
         return "conditional", f"needs a foothold on the host first (CVSS AV:{av})"
     names = component_names(comp)
     f = loads(host["facts"], {}) or {}
+    if f.get("container.route") and comp["class"] == "ecosystem":
+        # the application a container runs, and its dependencies: in the request path whenever input gets in
+        if f["container.route"] in ("isolated", "no-network"):
+            return "unreachable", f.get("container.route_why") or ""
+        return "unverified", ("a dependency of the application the container runs: "
+                              + (f.get("container.route_why") or f["container.route"]))
     if f.get("container.route") and f["container.route"] != "published":
         return _container_reach(comp, names, f["container.route"], f.get("container.route_why") or "", data)
     if comp["class"] == "kernel":

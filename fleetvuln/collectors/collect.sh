@@ -17,8 +17,8 @@
 #   F begin <kind> <path> <bytes>   a dependency lock file under a site root, line by line as 'X <line>'
 #   F installed <names>              what is actually installed next to it (vendor/, node_modules/)
 #   F end
-#   K begin <name> <image> <image-id> <network-mode> <published ports> <networks>
-#   ...  the lines of one running container (M os.*, P, W), read from its root filesystem
+#   K begin <name> <image> <image-id> <network-mode> <published ports> <networks> <workdir>
+#   ...  the lines of one running container (M os.*, P, L, F, W), read from its root filesystem
 #   K end
 #   W <message>                               warning (collection degraded)
 #
@@ -524,6 +524,33 @@ done
 # composer.lock, package-lock.json / npm-shrinkwrap.json, yarn.lock where a site or application lives: the server
 # reads them (JSON is not parsed here). Sent with what is installed beside them, since a locked package that is
 # not on disk is not there. At most 4 MB a file, 16 MB and 50 files in all.
+# lk_dir ROOT DIR MAXFILES MAXBYTES: the lock files in ROOT+DIR, reported under DIR (ROOT is '' on the host,
+# /proc/<pid>/root for a container); LKN / LKB count files and bytes against the limits
+lk_dir() {
+    for lf in composer.lock package-lock.json npm-shrinkwrap.json yarn.lock; do
+        f="$1$2/$lf"
+        [ -f "$f" ] && [ -r "$f" ] && ! [ -L "$f" ] || continue
+        sz=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
+        case "$sz" in ''|*[!0-9]*) continue ;; esac
+        if [ "$sz" -gt 4194304 ] || [ $((LKB + sz)) -gt "$4" ] || [ "$LKN" -ge "$3" ]; then
+            warn "lock file not sent (size limits): $2/$lf ($sz bytes)"
+            continue
+        fi
+        LKN=$((LKN + 1)); LKB=$((LKB + sz))
+        printf 'F\tbegin\t%s\t%s\t%s\n' "$lf" "$2/$lf" "$sz"
+        case "$lf" in
+            composer.lock)
+                [ -d "$1$2/vendor" ] && ! [ -L "$1$2/vendor" ] && printf 'F\tinstalled\t%s\n' "$(cd "$1$2/vendor" 2>/dev/null &&
+                    for v in */*; do [ -d "$v" ] && printf '%s ' "$v"; done | head -c 200000)" ;;
+            *)
+                [ -d "$1$2/node_modules" ] && ! [ -L "$1$2/node_modules" ] && printf 'F\tinstalled\t%s\n' "$(cd "$1$2/node_modules" 2>/dev/null &&
+                    for v in * @*/*; do case "$v" in @*/*|[!@]*) [ -d "$v" ] && printf '%s ' "$v" ;; esac; done |
+                    head -c 200000)" ;;
+        esac
+        tr '\t\r' '  ' < "$f" | sed 's/^/X\t/'
+        printf '\nF\tend\n'
+    done
+}
 if [ "${FV_LOCKFILES:-1}" = 1 ]; then
     LKSEEN=" "; LKN=0; LKB=0
     # shellcheck disable=SC2086
@@ -534,29 +561,7 @@ if [ "${FV_LOCKFILES:-1}" = 1 ]; then
             case "$d" in ''|/|/home|/opt|/srv|/var|/usr/share/nginx|*/node_modules/*|*/vendor/*) continue ;; esac
             case "$LKSEEN" in *" $d "*) continue ;; esac
             LKSEEN="$LKSEEN$d "
-            for lf in composer.lock package-lock.json npm-shrinkwrap.json yarn.lock; do
-                f="$d/$lf"
-                [ -f "$f" ] && [ -r "$f" ] || continue
-                sz=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
-                case "$sz" in ''|*[!0-9]*) continue ;; esac
-                if [ "$sz" -gt 4194304 ] || [ $((LKB + sz)) -gt 16777216 ] || [ "$LKN" -ge 50 ]; then
-                    warn "lock file not sent (size limits): $f ($sz bytes)"
-                    continue
-                fi
-                LKN=$((LKN + 1)); LKB=$((LKB + sz))
-                printf 'F\tbegin\t%s\t%s\t%s\n' "$lf" "$f" "$sz"
-                case "$lf" in
-                    composer.lock)
-                        [ -d "$d/vendor" ] && printf 'F\tinstalled\t%s\n' "$(cd "$d/vendor" 2>/dev/null &&
-                            for v in */*; do [ -d "$v" ] && printf '%s ' "$v"; done | head -c 200000)" ;;
-                    *)
-                        [ -d "$d/node_modules" ] && printf 'F\tinstalled\t%s\n' "$(cd "$d/node_modules" 2>/dev/null &&
-                            for v in * @*/*; do case "$v" in @*/*|[!@]*) [ -d "$v" ] && printf '%s ' "$v" ;; esac; done |
-                            head -c 200000)" ;;
-                esac
-                tr '\t\r' '  ' < "$f" | sed 's/^/X\t/'
-                printf '\nF\tend\n'
-            done
+            lk_dir "" "$d" 50 16777216
         done
     done
 fi
@@ -598,6 +603,18 @@ ctr_file() {
     fi
     [ -f "$cf" ] && [ -r "$cf" ] && printf '%s' "$cf"
 }
+ctr_safe() {  # ROOT PATH: no component of PATH inside the container is an absolute symlink
+    cs_p=""; cs_ifs=$IFS; IFS=/
+    for cs_x in $2; do
+        [ -n "$cs_x" ] || continue
+        cs_p="$cs_p/$cs_x"
+        if [ -L "$1$cs_p" ]; then
+            case "$(readlink "$1$cs_p" 2>/dev/null)" in /*) IFS=$cs_ifs; return 1 ;; esac
+        fi
+    done
+    IFS=$cs_ifs
+    return 0
+}
 ctr_dpkg() {  # dpkg status file(s) -> P deb lines; distroless status.d entries carry no Status field
     sd=$1; shift
     awk -v sd="$sd" '
@@ -627,11 +644,11 @@ if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
             CSEEN="$CSEEN$id "
             cn=$((cn + 1))
             [ "$cn" -gt 100 ] && { warn "more than 100 running $rt containers: the rest are not inventoried"; break; }
-            info=$("$rt" inspect --format "{{.Name}}$TAB{{.Config.Image}}$TAB{{.Image}}$TAB{{.State.Pid}}$TAB{{.HostConfig.NetworkMode}}$TAB{{range \$p, \$b := .NetworkSettings.Ports}}{{range \$b}}{{.HostIp}}|{{.HostPort}}|{{\$p}} {{end}}{{end}}$TAB{{range \$n, \$v := .NetworkSettings.Networks}}{{\$n}}|{{\$v.IPAddress}} {{end}}" "$id" 2>/dev/null | head -n 1 | tr -d '\r')
+            info=$("$rt" inspect --format "{{.Name}}$TAB{{.Config.Image}}$TAB{{.Image}}$TAB{{.State.Pid}}$TAB{{.HostConfig.NetworkMode}}$TAB{{range \$p, \$b := .NetworkSettings.Ports}}{{range \$b}}{{.HostIp}}|{{.HostPort}}|{{\$p}} {{end}}{{end}}$TAB{{range \$n, \$v := .NetworkSettings.Networks}}{{\$n}}|{{\$v.IPAddress}} {{end}}$TAB{{.Config.WorkingDir}}" "$id" 2>/dev/null | head -n 1 | tr -d '\r')
             [ -n "$info" ] || { warn "$rt inspect failed for container $(printf '%.12s' "$id")"; continue; }
             cname=$(printf '%s' "$info" | cut -f1 | sed 's,^/,,')
             cpid=$(printf '%s' "$info" | cut -f4)
-            printf 'K\tbegin\t%s\t%s\n' "$cname" "$(printf '%s' "$info" | cut -f2-3,5-7)"
+            printf 'K\tbegin\t%s\t%s\n' "$cname" "$(printf '%s' "$info" | cut -f2-3,5-8)"
             R=/proc/$cpid/root
             case "$cpid" in ''|0|*[!0-9]*) R="" ;; esac
             if [ -z "$R" ] || ! [ -d "$R/etc" ]; then
@@ -654,6 +671,36 @@ if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
                 [ -f "$1" ] && ctr_dpkg 1 "$@"
             fi
             apkf=$(ctr_file "$R" /lib/apk/db/installed) && ctr_apk "$apkf"
+            # the application's own dependencies: lock files where it lives, Python packages pip installed
+            wd=$(printf '%s' "$info" | cut -f8)
+            case "$wd" in /*) ;; *) wd="" ;; esac
+            if [ "${FV_LOCKFILES:-1}" = 1 ] && [ "${CTOT:-0}" -ge 33554432 ]; then
+                warn "container $cname: lock files not sent (32 MB for all containers reached)"
+            elif [ "${FV_LOCKFILES:-1}" = 1 ]; then
+                LKN=0; LKB=0; CSEEN2=" "
+                for g in "$R"/srv/* "$R"/opt/* "$R"/var/www/*; do [ -d "$g" ] && wd="$wd ${g#"$R"}"; done
+                # shellcheck disable=SC2086
+                for d in $wd /app /usr/src/app /srv/app /opt/app /home/node/app /code /var/www/html /var/www; do
+                    case "$d" in /|/opt|/srv|/var|/usr|/home|/root|/etc|/proc*|/sys*|/dev*|*/node_modules*|*/vendor*) continue ;; esac
+                    case "$CSEEN2" in *" $d "*) continue ;; esac
+                    CSEEN2="$CSEEN2$d "
+                    [ -d "$R$d" ] && ctr_safe "$R" "$d" || continue
+                    lk_dir "$R" "$d" 20 8388608
+                done
+                CTOT=$((${CTOT:-0} + LKB))
+            fi
+            pn=0
+            for sp in "$R"/usr/local/lib/python3*/site-packages "$R"/usr/local/lib/python3*/dist-packages \
+                      "$R"/opt/*/lib/python3*/site-packages "$R"/app/.venv/lib/python3*/site-packages \
+                      "$R"/opt/venv/lib/python3*/site-packages "$R"/usr/src/app/.venv/lib/python3*/site-packages; do
+                [ -d "$sp" ] && ctr_safe "$R" "${sp#"$R"}" || continue
+                for m in "$sp"/*.dist-info; do
+                    [ -d "$m" ] || continue
+                    pn=$((pn + 1)); [ "$pn" -gt 3000 ] && break 2
+                    b=${m##*/}; b=${b%.dist-info}
+                    printf 'L\tPyPI\t%s\t%s\t%s\n' "${b%%-[0-9]*}" "${b#*-}" "${sp#"$R"}"
+                done
+            done
             if [ -d "$R/var/lib/rpm" ] || [ -d "$R/usr/lib/sysimage/rpm" ]; then
                 # reading an rpm database may create lock files inside the container: not done here
                 warn "container $cname: rpm packages not read (read-only collector); inventory its image instead (reachability method docker)"
