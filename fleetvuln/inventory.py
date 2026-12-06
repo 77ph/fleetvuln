@@ -190,6 +190,8 @@ def parse_collector_output(text: str) -> dict:
     if not lines or not lines[0].startswith("#fleetvuln-inventory"):
         raise InventoryError("not fleetvuln collector output (missing '#fleetvuln-inventory' header)")
     lines, blocks = _split_containers(lines)
+    from . import lockfiles
+    lines, locks = lockfiles.split(lines)
     containers, bad = [], []
     for b in blocks[:MAX_CONTAINERS]:
         head = _container_head(b["head"])
@@ -261,6 +263,10 @@ def parse_collector_output(text: str) -> dict:
                 warnings.append(f[1] if len(f) > 1 else "")
         except (IndexError, ValueError):
             warnings.append(f"line {ln}: malformed record ({t})")
+    for lk in locks:
+        found, warns = lockfiles.components(lk)
+        comps.extend(found)
+        warnings.extend(warns)
     packages = _PackageIndex(c for c in comps if c["class"] == "package")
     for p in probes:
         found = probe_components(p, packages)

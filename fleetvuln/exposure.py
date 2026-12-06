@@ -206,6 +206,13 @@ def reach_state(host, comp, vuln) -> tuple:
     prof = profile_of(comp)
     if prof is not None:
         return _app_reach(host, comp, prof, src, data)
+    lock = _lockfile_of(comp)
+    if lock is not None:
+        # a dependency installed under a site root: served the way the application there is served
+        eco = comp["ecosystem"] if "ecosystem" in comp.keys() else ""
+        return _app_reach(host, comp, {"app": "lockfile", "runtime": "php" if eco == "Packagist" else "unknown",
+                                       "what": f"a dependency ({lock.get('lockfile', '').rsplit('/', 1)[-1]}) of the "
+                                               f"application at {lock.get('root', '?')}"}, src, data)
     if any(fnmatchcase((comp["name"] or "").lower(), w) for w in data.get("not_services") or []):
         return "unreachable", "a client or tool package: it does not listen"
     e = host_exposure(host["facts"])
@@ -258,6 +265,14 @@ def reach_state(host, comp, vuln) -> tuple:
         return "conditional", ("parses files a web application may hand it (uploads, imports, fetched URLs): "
                                "reachable only if the application routes attacker input to it")
     return "unreachable", "does not listen on a public address"
+
+
+def _lockfile_of(comp) -> Optional[dict]:
+    keys = comp.keys() if hasattr(comp, "keys") else comp
+    if comp["class"] != "ecosystem" or "extra" not in keys or not comp["extra"]:
+        return None
+    extra = comp["extra"] if isinstance(comp["extra"], dict) else loads(comp["extra"], {})
+    return extra if isinstance(extra, dict) and extra.get("lockfile") else None
 
 
 def _container_reach(comp, names: set, route: str, why: str, data: dict) -> tuple:
@@ -495,7 +510,7 @@ def _app_reach(host, comp, prof: dict, src: str, data: dict) -> tuple:
     """A web application found by its profile (data/apps), or one of its extensions. Every file under the site's
     root can be requested directly, so an installed extension counts whether or not it is enabled."""
     ext = comp["class"] == "ecosystem"
-    what = f"{'an extension of ' if ext else ''}{prof.get('title') or prof['app']}"
+    what = prof.get("what") or f"{'an extension of ' if ext else ''}{prof.get('title') or prof['app']}"
     e = host_exposure(host["facts"])
     if e["derived"] == "unknown":
         return "unverified", f"{what} on an internet-facing host (listeners not collected)"
