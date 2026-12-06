@@ -85,3 +85,57 @@ class EscalationPerUnitTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EscalationRuleLapsedTest(unittest.TestCase):
+    """An escalation whose rule no longer matches any of its pending findings lapses; it reopens when the rule
+    matches again. The findings themselves stay open for triage."""
+
+    def test_lapses_and_reopens(self):
+        from helpers import HUMAN
+        from fleetvuln import config, inventory
+        from fleetvuln.correlate import runner
+        from fleetvuln.db import SYSTEM
+        from fleetvuln.findings import Findings
+        crit = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+        with tempfile.TemporaryDirectory() as tmp:
+            db = make_db(tmp)
+
+            def host(exposure):
+                config.apply(db, {"hosts": [{"id": "syn-2", "labels": {"exposure": exposure}}]}, HUMAN)
+            host("internet")
+            pk = [{"class": "package", "pkg_type": "deb", "name": "liblapse", "version": "1.0-1",
+                   "source_name": "liblapse", "source_version": "1.0-1", "arch": "amd64"}]
+            inventory.ingest(db, {"host": {"hostname": "syn-2", "machine_id": "mid-syn-2"},
+                                  "os": {"id": "debian", "version_id": "12"}, "components": pk}, SYSTEM, host_id="syn-2")
+            src = OSVSource(db, {}, None, tmp)
+            src.import_record(osv("DSA-L-1", ["CVE-2099-4950"], [aff("Debian:12", "liblapse")], severity=crit))
+            src.mark_families_synced()
+            runner.correlate(db, log=lambda m: None)
+            e = db.one("SELECT * FROM escalations WHERE rule='critical-internet'")
+            self.assertEqual(e["state"], "open")
+
+            host("internal")  # 'critical-internet' no longer matches
+            self.assertEqual(Findings(db).answer_escalations(), 1)
+            r = db.one("SELECT * FROM escalations WHERE id=?", (e["id"],))
+            self.assertEqual(r["state"], "cleared")
+            self.assertIn("no longer applies", r["clear_reason"])
+            f = db.one("SELECT * FROM findings WHERE vuln_id='CVE-2099-4950'")
+            self.assertEqual(f["state"], "new")  # the finding is not touched
+
+            # the rule matches again while the finding itself did not change: reopened all the same
+            host("internet")
+            runner.correlate(db, log=lambda m: None)
+            r = db.one("SELECT * FROM escalations WHERE id=?", (e["id"],))
+            self.assertEqual((r["state"], r["reopens"]), ("open", 1))
+
+            # through correlation: lapses in the cycle, stays lapsed, reopens when the rule matches again
+            host("internal")
+            runner.correlate(db, log=lambda m: None)
+            runner.correlate(db, log=lambda m: None)
+            self.assertEqual(db.one("SELECT state FROM escalations WHERE id=?", (e["id"],))[0], "cleared")
+            host("internet")
+            runner.correlate(db, log=lambda m: None)
+            r = db.one("SELECT * FROM escalations WHERE id=?", (e["id"],))
+            self.assertEqual((r["state"], r["reopens"]), ("open", 2))
+            self.assertEqual(db.one("SELECT COUNT(*) FROM escalations")[0], 1)
