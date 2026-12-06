@@ -17,6 +17,8 @@ must *all* hold:
       a Metasploit exploit module > a published exploit > a scanner template or attack tool > a claimed PoC)
   ruled_out_by_config: true|false -- the host's own configuration rules the flaw out: the optional module it is in
       is not enabled (feature-off) or the kernel module cannot be loaded (module-not-loadable)
+  malicious: true|false -- the package itself is malware (OpenSSF malicious-packages, OSV ids MAL-*): its code ran
+      when it was installed, so reachability does not apply
   reach: state | [states] -- reachable | unverified | conditional | unreachable | not-exposed (exposure.reach_state,
       docs/reachability.md); 'reachable: true' is reach in [reachable, unverified]
   reachable: true|false -- reachable from the internet: the host's exposure is internet (its label, else what its
@@ -28,6 +30,7 @@ must *all* hold:
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any, Optional
 
 from .cvss import sev_rank
@@ -56,6 +59,9 @@ DEFAULT_POLICY: dict = {
                                              # findings are exempt (null: off)
         "priority_rules": [
             # known exploited, but this host's configuration provably rules it out: kept visible, not an incident
+            # a malicious package (typosquat, hijacked release, backdoor): its code ran at install time, so this is a
+            # possible compromise of the host, whatever its exposure
+            {"if": {"malicious": True, "verdict": ["affected", "possibly-affected"]}, "priority": "P1"},
             {"if": {"kev": True, "ruled_out_by_config": True}, "priority": "P2"},
             # known exploited, but the host's collected facts show no path from the internet to it (a client or
             # tool package, a PHP branch nginx never reaches, nothing listening publicly): kept visible, P2
@@ -73,6 +79,7 @@ DEFAULT_POLICY: dict = {
         "escalate_attack_paths": "P1",       # raise one escalation per host with an attack path of this priority
                                              # or more urgent (P1, P2, P3; null: off); cleared when the path is gone
         "escalate": [
+            {"name": "malicious-package", "if": {"malicious": True, "verdict": ["affected", "possibly-affected"]}},
             {"name": "known-exploited", "if": {"kev": True, "verdict": "affected", "ruled_out_by_config": False,
                                                "reach": ["reachable", "unverified", "conditional", "not-exposed"]}},
             {"name": "critical-internet", "if": {"min_severity": "critical", "verdict": "affected",
@@ -143,6 +150,9 @@ def cond_holds(cond: dict, ctx: dict) -> bool:
     for k, v in (cond or {}).items():
         if k == "kev":
             if bool(ctx["kev"]) != bool(v):
+                return False
+        elif k == "malicious":
+            if bool(ctx.get("malicious")) != bool(v):
                 return False
         elif k == "min_severity":
             if sev_rank(ctx["severity"]) < sev_rank(v):
@@ -230,7 +240,19 @@ def finding_context(host, comp, vuln, verdict: str, effective_severity: str, eff
             "watched": is_watched(eff, comp, vuln["id"] if vuln is not None else ""),
             "distro_priority": distro_priority, "reachable": _reachability(host, comp, vuln),
             "exploit": (vuln["exploit"] if vuln is not None and "exploit" in vuln.keys() else None),
-            "weak_evidence": weak_evidence}
+            "weak_evidence": weak_evidence, "malicious": is_malicious(vuln)}
+
+
+_MALICIOUS_SUMMARY = re.compile(r"^malicious (code|package) in ", re.I)
+
+
+def is_malicious(vuln) -> bool:
+    """An OpenSSF malicious-packages record (OSV MAL-*, also when keyed by an alias): malware, not a flaw."""
+    if vuln is None:
+        return False
+    if str(vuln["id"]).startswith("MAL-") or _MALICIOUS_SUMMARY.match(vuln["summary"] or ""):
+        return True
+    return '"MAL-' in (vuln["sources"] or "") if "sources" in vuln.keys() else False
 
 
 def _reachability(host, comp, vuln):
@@ -248,7 +270,7 @@ def _reachability(host, comp, vuln):
 
 
 def priority(eff: dict, ctx: dict) -> str:
-    if not ctx["watched"] and not ctx["kev"] and sev_rank(ctx["severity"]) < sev_rank(eff.get("min_severity", "medium")):
+    if not ctx["watched"] and not ctx["kev"] and not ctx.get("malicious") and sev_rank(ctx["severity"]) < sev_rank(eff.get("min_severity", "medium")):
         return "below-threshold"
     if ctx["verdict"] == "possibly-affected" and not eff.get("include_possibly_affected", True):
         return "below-threshold"
@@ -267,7 +289,7 @@ def validate_policy(p: dict) -> list[str]:
     errs = []
     known = {"kev", "min_severity", "verdict", "labels", "groups", "hosts", "component_class", "min_epss", "eol", "watched",
              "min_distro_priority", "max_distro_priority", "reachable",
-             "exploit", "ruled_out_by_config", "reach"}
+             "exploit", "ruled_out_by_config", "reach", "malicious"}
     sev = {"low", "medium", "high", "critical", "none", "unknown"}
     if not isinstance(p, dict):
         return ["policy must be an object"]
