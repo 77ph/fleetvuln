@@ -4,7 +4,7 @@ import unittest
 
 import helpers  # noqa: F401  (puts the repository on sys.path)
 from fleetvuln import policy
-from fleetvuln.exposure import COUNTS_AS_REACHABLE, STATES, reach_state
+from fleetvuln.exposure import kernel_modules_named, COUNTS_AS_REACHABLE, STATES, reach_state
 
 NET = {"cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}
 LOCAL = {"cvss_vector": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"}
@@ -76,6 +76,17 @@ class ReachStatesTest(unittest.TestCase):
         self.assertEqual(reach_state(web, k, server)[0], "conditional")
         self.assertEqual(reach_state(web, k, isert)[0], "conditional")   # ib_core loaded is not an iSER target
         self.assertEqual(reach_state(web, k, core)[0], "reachable")
+        # RTRS and RNBD are block transports over RDMA, each its own module: absent on a host without RDMA storage
+        rtrs = dict(NET, summary=lead + "RDMA/rtrs-srv: fix integer underflow in process_read and process_write")
+        rnbd = dict(NET, summary=lead + "block/rnbd-srv: fix a use-after-free on session close")
+        nordma = host({"kmod.ib_core": "loaded", "kmod.rtrs_server": "absent", "kmod.rnbd_server": "absent"})
+        self.assertEqual(reach_state(nordma, k, rtrs)[0], "unreachable")
+        self.assertEqual(reach_state(nordma, k, rnbd)[0], "unreachable")
+        self.assertEqual(reach_state(host({"kmod.rtrs_server": "loadable"}), k, rtrs)[0], "conditional")
+        self.assertEqual(reach_state(host({"kmod.rtrs_server": "loaded"}), k, rtrs)[0], "reachable")
+        self.assertEqual(kernel_modules_named(rtrs["summary"]), ("rtrs_server",))
+        self.assertEqual(kernel_modules_named(lead + "RDMA/rtrs: fix the path count"), ("rtrs_core",))
+        self.assertEqual(kernel_modules_named(lead + "rnbd-clt: fix a leak"), ("rnbd_client",))
         self.assertEqual(reach_state(host({"kmod.cifs": "loaded"}), k, client)[0], "reachable")
         # a bare 'smb:' may be either side: the vector stands
         self.assertEqual(reach_state(web, k, dict(NET, summary=lead + "smb: fix a leak"))[0], "reachable")
