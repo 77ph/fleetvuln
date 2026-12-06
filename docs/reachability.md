@@ -51,8 +51,11 @@ subsystem (`… has been resolved: drm/amd/display: …`). The lists in `data/at
   `conditional`, because it needs a foothold.
 
 Network code that is a module loaded only when the host uses it also needs that module. Examples: SCTP, RDS,
-the ceph client, RDMA, X.25, DRBD, NVMe over fabrics, usbip, OCFS2, VXLAN, IPVS, the NFS and SMB servers
-(`network_modules` in `data/kernel_subsystems.json`). When the description names such a module:
+the ceph client, RDMA, X.25, DRBD, NVMe over fabrics, usbip, OCFS2, VXLAN, IPVS, the NFS and SMB servers, the SMB
+client (`cifs`) (`network_modules` in `data/kernel_subsystems.json`). The module is taken from the fix's subsystem path
+(`smb: client:` is `cifs`, `smb: server:` is `ksmbd`). An RDMA target (`IB/isert`, `IB/srpt`, `RDMA/rxe`, `RDMA/siw`)
+is its own module: a loaded `ib_core` stack does not make an iSER or SRP target listen. When the path names such a
+module:
 - **loaded or built in:** the rules above apply;
 - **loadable but not loaded:** `conditional`. A packet from the internet cannot load it; a process on the host can;
 - **blocked or absent:** `unreachable`;

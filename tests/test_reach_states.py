@@ -62,6 +62,24 @@ class ReachStatesTest(unittest.TestCase):
         self.assertEqual(reach_state(h, k, dict(NET, summary="A flaw in the kernel"))[0], "reachable")
         self.assertEqual(reach_state(h, k, NET)[0], "reachable")
 
+    def test_kernel_smb_and_rdma_modules(self):
+        """The SMB client is cifs, the server ksmbd; an RDMA target is its own module, not the ib_core stack under it."""
+        k = comp("linux-image", "linux", "kernel")
+        lead = "In the Linux kernel, the following vulnerability has been resolved:\n\n"
+        client = dict(NET, summary=lead + "smb: client: validate the length of a DFS referral")
+        server = dict(NET, summary=lead + "smb: server: fix a use-after-free in session setup")
+        isert = dict(NET, summary=lead + "IB/isert: fix a use-after-free in the login path")
+        core = dict(NET, summary=lead + "RDMA/core: fix a use-after-free in cm_id handling")
+        web = host({"kmod.cifs": "absent", "kmod.ksmbd": "loadable", "kmod.ib_core": "loaded",
+                    "kmod.ib_isert": "loadable"})
+        self.assertEqual(reach_state(web, k, client)[0], "unreachable")
+        self.assertEqual(reach_state(web, k, server)[0], "conditional")
+        self.assertEqual(reach_state(web, k, isert)[0], "conditional")   # ib_core loaded is not an iSER target
+        self.assertEqual(reach_state(web, k, core)[0], "reachable")
+        self.assertEqual(reach_state(host({"kmod.cifs": "loaded"}), k, client)[0], "reachable")
+        # a bare 'smb:' may be either side: the vector stands
+        self.assertEqual(reach_state(web, k, dict(NET, summary=lead + "smb: fix a leak"))[0], "reachable")
+
     def test_kernel_network_module(self):
         """Network code in a module the host has not loaded cannot be reached by a packet from outside."""
         k = comp("linux-image", "linux", "kernel")
