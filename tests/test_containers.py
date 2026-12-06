@@ -1,0 +1,149 @@
+"""Running containers: each one's own OS and packages, and how the attacker reaches it from the host's side."""
+import unittest
+
+from helpers import HUMAN, TempDir, aff, make_db, osv
+
+from fleetvuln import config, inventory
+from fleetvuln.correlate import runner
+from fleetvuln.db import SYSTEM, loads
+from fleetvuln.exposure import container_routes
+from fleetvuln.feeds.base import Fetcher
+from fleetvuln.feeds.osv import OSVSource
+
+NET = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+
+
+def text(host_web=True, db_net="syn-net"):
+    lines = ["#fleetvuln-inventory 1", "M\thostname\tsyn-dock", "M\tmachine_id\tmid-syn-dock",
+             "M\tos.id\tdebian", "M\tos.version_id\t12", "M\taddresses\t203.0.113.61", "M\tkernel.release\t6.1.0-18-amd64",
+             "P\tdeb\tdocker.io\t20.10.24+dfsg1-1\tdocker.io\tamd64", "M\texposure\t1",
+             "S\ttcp\t0.0.0.0\t8080\t/usr/sbin/docker-proxy\tdocker-proxy\tdocker.io"]
+    if host_web:
+        lines.append("S\ttcp\t0.0.0.0\t443\t/usr/sbin/nginx\tnginx\tnginx-core")
+    lines += [
+        "K\tbegin\tsyn-web\tsyn/web:1\tsha256:aaa\tbridge\t0.0.0.0|8080|80/tcp :::|8080|80/tcp \tbridge| ",
+        "M\tos.id\talpine", "M\tos.version_id\t3.20.3", "M\tos.pretty\tAlpine Linux v3.20", "M\tfact.container\t1",
+        "P\tapk\tnginx\t1.26.2-r0\tnginx\tx86_64", "P\tapk\tbusybox\t1.36.1-r29\tbusybox\tx86_64",
+        "K\tend",
+        f"K\tbegin\tsyn-db\tsyn/db:1\tsha256:bbb\t{db_net}\t\t{db_net}| ",
+        "M\tos.id\tdebian", "M\tos.version_id\t12", "M\tfact.container\t1",
+        "P\tdeb\tpostgresql-15\t15.5-0+deb12u1\tpostgresql-15\tamd64",
+        "K\tend",
+        "K\tbegin\t../evil\tx\tx\tbridge\t\t", "P\tdeb\tsyn-x\t1\tsyn-x\tamd64", "K\tend"]
+    return "\n".join(lines) + "\n"
+
+
+class ParseTest(unittest.TestCase):
+    def test_blocks(self):
+        m = inventory.parse_collector_output(text())
+        self.assertEqual([c["name"] for c in m["containers"]], ["syn-web", "syn-db"])
+        web = m["containers"][0]
+        self.assertEqual(web["ports"][0], {"address": "0.0.0.0", "port": 8080, "container_port": "80/tcp"})
+        self.assertEqual(web["networks"], [{"name": "bridge", "ip": ""}])
+        self.assertEqual(web["manifest"]["os"]["id"], "alpine")
+        self.assertEqual({c["name"] for c in web["manifest"]["components"]}, {"nginx", "busybox"})
+        # the host's own packages do not include a container's
+        self.assertNotIn("postgresql-15", {c["name"] for c in m["components"]})
+        self.assertTrue(any("unusable name" in w for w in m["warnings"]))
+
+    def test_push_restriction_reaches_containers(self):
+        m = inventory.parse_inventory_text(text())
+        m["containers"][0]["manifest"]["host"]["id"] = "syn-other"
+        m["containers"][0]["manifest"]["facts"]["eol_override"] = False
+        r = inventory.restrict_push_manifest(m)
+        sub = r["containers"][0]["manifest"]
+        self.assertNotIn("id", sub["host"])
+        self.assertNotIn("eol_override", sub["facts"])
+        self.assertEqual(sub["facts"].get("container"), "1")
+
+
+class RoutesTest(unittest.TestCase):
+    def facts(self, web=True):
+        ls = [{"proto": "tcp", "address": "0.0.0.0", "port": 8080, "exe": "/usr/sbin/docker-proxy", "process": "docker-proxy"}]
+        if web:
+            ls.append({"proto": "tcp", "address": "0.0.0.0", "port": 443, "exe": "/usr/sbin/nginx", "process": "nginx"})
+        return {"exposure": {"addresses": ["203.0.113.61"], "listeners": ls}}
+
+    def ctrs(self):
+        return [
+            {"name": "pub", "network_mode": "syn-front", "ports": [{"address": "0.0.0.0", "port": 8080, "container_port": "80/tcp"}],
+             "networks": [{"name": "syn-front", "ip": ""}]},
+            {"name": "app", "network_mode": "syn-front", "ports": [], "networks": [{"name": "syn-front", "ip": ""}]},
+            {"name": "local", "network_mode": "bridge", "ports": [{"address": "127.0.0.1", "port": 5432, "container_port": "5432/tcp"}],
+             "networks": [{"name": "bridge", "ip": ""}]},
+            {"name": "none", "network_mode": "none", "ports": [], "networks": []},
+            {"name": "hostnet", "network_mode": "host", "ports": [], "networks": []},
+            {"name": "side", "network_mode": "container:local", "ports": [], "networks": []}]
+
+    def test_routes(self):
+        r = {k: v[0] for k, v in container_routes(self.facts(), False, self.ctrs()).items()}
+        self.assertEqual(r, {"pub": "published", "app": "via-container", "local": "via-host-proxy",
+                             "none": "no-network", "hostnet": "host-network", "side": "shared-netns"})
+        # without a public web server on the host, a container published on loopback only is out of reach,
+        # and so is one sharing its network namespace
+        r = {k: v[0] for k, v in container_routes(self.facts(web=False), False, self.ctrs()).items()}
+        self.assertEqual((r["local"], r["side"], r["app"]), ("isolated", "isolated", "via-container"))
+
+    def test_private_publish_counts_behind_nat_label(self):
+        c = [{"name": "lan", "network_mode": "bridge", "ports": [{"address": "fd12::5", "port": 80, "container_port": "80/tcp"}],
+              "networks": []}]
+        self.assertEqual(container_routes(self.facts(web=False), False, c)["lan"][0], "isolated")
+        self.assertEqual(container_routes(self.facts(web=False), True, c)["lan"][0], "published")
+
+
+class EndToEndTest(unittest.TestCase):
+    def run_case(self, tmp, **kw):
+        db = make_db(tmp)
+        config.apply(db, {"hosts": [{"id": "syn-dock"}]}, HUMAN)
+        res = inventory.ingest_text(db, text(**kw), SYSTEM, host_id="syn-dock")
+        o = OSVSource(db, {}, Fetcher(offline=True), tmp)
+        o.import_record(osv("ALPINE-CVE-2099-7501", ["CVE-2099-7501"], [aff("Alpine:v3.20", "nginx", fixed="1.26.3-r0")],
+                            severity=NET))
+        o.import_record(osv("DEBIAN-CVE-2099-7502", ["CVE-2099-7502"], [aff("Debian:12", "postgresql-15", fixed="15.6-0+deb12u1")],
+                            severity=NET))
+        o.mark_families_synced()
+        runner.correlate(db, log=lambda m: None)
+        f = {(r["host_id"], r["vuln_id"]): r for r in db.q("SELECT * FROM findings")}
+        return db, res, f
+
+    def state(self, row):
+        return loads(row["explanation"])["reachability"]["state"]
+
+    def test_findings_per_container(self):
+        with TempDir() as tmp:
+            db, res, f = self.run_case(tmp)
+            self.assertEqual([c["host_id"] for c in res["containers"]], ["syn-dock/syn-web", "syn-dock/syn-db"])
+            web = db.one("SELECT * FROM hosts WHERE id='syn-dock/syn-web'")
+            self.assertEqual((web["kind"], web["os_id"], web["kernel_release"]), ("image", "alpine", None))
+            self.assertFalse(db.q("SELECT 1 FROM components WHERE host_id='syn-dock/syn-web' AND class='kernel'"))
+            self.assertEqual(loads(db.one("SELECT facts FROM hosts WHERE id='syn-dock'")[0])["containers"],
+                             ["syn-dock/syn-web", "syn-dock/syn-db"])
+            n = f[("syn-dock/syn-web", "CVE-2099-7501")]
+            self.assertEqual(n["verdict"], "affected")
+            # nginx's port is published; which process answers there is not visible from the host
+            self.assertEqual(self.state(n), "unverified")
+            self.assertIn("container that publishes", loads(n["explanation"])["reachability"]["why"])
+            self.assertEqual(n["priority"], "P1")
+            p = f[("syn-dock/syn-db", "CVE-2099-7502")]
+            self.assertEqual(self.state(p), "unverified")  # the host's public nginx may forward to it
+            self.assertIn("may forward", loads(p["explanation"])["reachability"]["why"])
+            # nothing from a container lands on the host itself
+            self.assertFalse([k for k in f if k[0] == "syn-dock"])
+
+    def test_isolated_container(self):
+        with TempDir() as tmp:
+            db, res, f = self.run_case(tmp, host_web=False, db_net="syn-back")
+            p = f[("syn-dock/syn-db", "CVE-2099-7502")]
+            self.assertEqual(self.state(p), "unreachable")
+            self.assertNotEqual(p["priority"], "P1")
+
+    def test_reingest_is_stable(self):
+        with TempDir() as tmp:
+            db, res, f = self.run_case(tmp)
+            seq = {r["id"]: r["seq"] for r in db.q("SELECT id, seq FROM hosts")}
+            inventory.ingest_text(db, text(), SYSTEM, host_id="syn-dock")
+            self.assertEqual(seq, {r["id"]: r["seq"] for r in db.q("SELECT id, seq FROM hosts")})
+
+
+if __name__ == "__main__":
+    unittest.main()

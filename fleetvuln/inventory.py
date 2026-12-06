@@ -142,11 +142,62 @@ def _parse_rpm_source(srpm: str) -> tuple[str, str]:
     return m.group(1), f"{m.group(2)}-{m.group(3)}"
 
 
+MAX_CONTAINERS = 200
+_CTR_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _split_containers(lines: list) -> tuple:
+    """Host lines, and the 'K begin ... K end' blocks of running containers (collectors since 0.1.x)."""
+    top, blocks, cur = [], [], None
+    for line in lines:
+        if line.startswith("K\t"):
+            f = line.split("\t")
+            if f[1:2] == ["begin"] and cur is None:
+                cur = {"head": f, "lines": []}
+            elif f[1:2] == ["end"] and cur is not None:
+                blocks.append(cur)
+                cur = None
+            continue
+        (cur["lines"] if cur is not None else top).append(line)
+    if cur is not None:  # output cut short: keep what arrived
+        blocks.append(cur)
+    return top, blocks
+
+
+def _container_head(f: list) -> Optional[dict]:
+    """K begin <name> <image> <image-id> <network-mode> <ports 'ip|port|cport/proto ...'> <networks 'name|ip ...'>"""
+    g = (f + [""] * 8)[:8]
+    name = g[2].strip()
+    if not _CTR_NAME.match(name):
+        return None
+    ports = []
+    for tok in g[6].split()[:64]:
+        p = tok.split("|")
+        if len(p) == 3 and p[1].isdigit():
+            ports.append({"address": p[0][:64] or "0.0.0.0", "port": int(p[1]), "container_port": p[2][:32]})
+    nets = []
+    for tok in g[7].split()[:32]:
+        n, _, ip = tok.partition("|")
+        if n:
+            nets.append({"name": n[:128], "ip": ip[:64]})
+    return {"name": name, "image": g[3].strip()[:300], "image_id": g[4].strip()[:100],
+            "network_mode": g[5].strip()[:150], "ports": ports, "networks": nets}
+
+
 def parse_collector_output(text: str) -> dict:
     """Parse the line-oriented output of collectors/collect.sh into a manifest dict."""
     lines = text.splitlines()
     if not lines or not lines[0].startswith("#fleetvuln-inventory"):
         raise InventoryError("not fleetvuln collector output (missing '#fleetvuln-inventory' header)")
+    lines, blocks = _split_containers(lines)
+    containers, bad = [], []
+    for b in blocks[:MAX_CONTAINERS]:
+        head = _container_head(b["head"])
+        if head is None:
+            bad.append((b["head"] + ["", "", ""])[2][:60])
+            continue
+        head["manifest"] = parse_collector_output("#fleetvuln-inventory\n" + "\n".join(b["lines"]))
+        containers.append(head)
     meta: dict[str, str] = {}
     comps: list[dict] = []
     warnings: list[str] = []
@@ -216,7 +267,11 @@ def parse_collector_output(text: str) -> dict:
         comps.extend(found)
         if not found and p["owner"] in ("", "-") and probe_version(p) is None:
             warnings.append(f"unparsed probe {p['probe']} at {p['path']}: {p['output'][:120]}")
-    return {
+    if bad:
+        warnings.append(f"containers with an unusable name skipped: {', '.join(bad[:10])}")
+    if len(blocks) > MAX_CONTAINERS:
+        warnings.append(f"more than {MAX_CONTAINERS} containers: the rest are not inventoried")
+    out = {
         "host": {"machine_id": meta.get("machine_id", ""), "hostname": meta.get("hostname", ""),
                  "fqdn": meta.get("fqdn", ""), "addresses": [a for a in meta.get("addresses", "").split() if a]},
         "os": {"id": meta.get("os.id", ""), "version_id": meta.get("os.version_id", ""),
@@ -234,6 +289,9 @@ def parse_collector_output(text: str) -> dict:
         "exposure": {"listeners": listeners, "addresses": [a for a in meta.get("addresses", "").split() if a]}
         if meta.get("exposure") == "1" else None,
     }
+    if blocks:
+        out["containers"] = containers
+    return out
 
 
 def probe_version(p: dict) -> Optional[str]:
@@ -527,6 +585,8 @@ def restrict_push_manifest(manifest: dict) -> dict:
                   if k in PUSH_FACTS_ALLOWED or k.startswith(PUSH_FACT_PREFIXES_ALLOWED)}
     m.pop("origin", None)
     m.pop("mode", None)
+    if isinstance(m.get("containers"), list):  # what runs on this host: its containers' own inventories
+        m["containers"] = [dict(c, manifest=restrict_push_manifest(c["manifest"])) for c in m["containers"]]
     return m
 
 
@@ -566,7 +626,7 @@ def _clean_exposure(exp) -> Optional[dict]:
 def _facts_core(facts_json: Optional[str]) -> dict:
     """Facts that can change a verdict (collector diagnostics excluded)."""
     f = loads(facts_json, {}) or {}
-    return {k: v for k, v in f.items() if k not in ("collector_warnings", "collector", "exposure")}
+    return {k: v for k, v in f.items() if k not in ("collector_warnings", "collector", "exposure", "containers")}
 
 
 def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = None,
@@ -698,7 +758,51 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
                    "warnings": warnings, "eol": eol, "distro": distro["family"], "ecosystems": distro["ecosystems"]}
         db.audit(actor, "inventory.submit", "host", hid, None, {k: v for k, v in summary.items() if k != "warnings"},
                  reason=f"origin={origin} mode={mode}")
+    if isinstance(manifest.get("containers"), list) and not in_container:
+        summary["containers"] = _ingest_containers(db, hid, manifest, actor, origin)
     return summary
+
+
+def _ingest_containers(db: Database, hid: str, manifest: dict, actor: Actor, origin: str) -> list:
+    """Each running container becomes its own inventory, '<host>/<name>' (kind image): its distribution and packages
+    are its own, its kernel is the host's. How an attacker can reach it is decided here from what the host shows
+    (published ports, shared networks, a web server that may forward) and kept in its facts."""
+    from .exposure import container_routes, effective_exposure
+    parent = db.one("SELECT * FROM hosts WHERE id=?", (hid,))
+    pexp, psrc = effective_exposure(parent)
+    pf = loads(parent["facts"], {}) or {}
+    ctrs = manifest["containers"]
+    routes = container_routes(pf, psrc == "label", ctrs)
+    paddrs = ((pf.get("exposure") or {}).get("addresses") or []) if isinstance(pf.get("exposure"), dict) else []
+    out = []
+    for c in ctrs:
+        child = f"{hid}/{c['name']}"
+        sub = dict(c["manifest"])
+        sub.pop("containers", None)
+        sub["host"] = {"hostname": child, "kind": "image", "labels": loads(parent["labels"], {}) or {},
+                       "groups": loads(parent["groups_"], []) or []}
+        route, why = routes[c["name"]]
+        facts = dict(sub.get("facts") or {})
+        facts.update({"container": "1", "container.parent": hid, "container.name": c["name"],
+                      "container.image": c["image"], "container.image_id": c["image_id"],
+                      "container.network": c["network_mode"],
+                      "container.ports": " ".join(f"{p['address']}:{p['port']}->{p['container_port']}" for p in c["ports"]),
+                      "container.route": route, "container.route_why": why,
+                      "container.parent_exposure": pexp, "container.parent_exposure_src": psrc})
+        sub["facts"] = facts
+        # published ports are its listeners (the process behind each is not visible from the host)
+        sub["exposure"] = {"addresses": paddrs, "listeners": [
+            {"proto": (p["container_port"].rsplit("/", 1)[-1] if "/" in p["container_port"] else "tcp"),
+             "address": p["address"], "port": p["port"]} for p in c["ports"]]}
+        sub.setdefault("collector", manifest.get("collector") or {})
+        res = ingest(db, sub, actor, host_id=child, origin=origin, mode="replace")
+        out.append({"host_id": child, "route": route, "components": res["components"], "warnings": res["warnings"]})
+    with db.tx() as c:
+        r = c.execute("SELECT facts FROM hosts WHERE id=?", (hid,)).fetchone()
+        f = loads(r["facts"], {}) or {}
+        f["containers"] = [x["host_id"] for x in out]
+        c.execute("UPDATE hosts SET facts=? WHERE id=?", (dumps(f), hid))
+    return out
 
 
 MAX_FIELD = 4096
@@ -762,6 +866,33 @@ def validate_manifest(m: Any) -> dict:
     for k in ("origin", "mode", "arch"):
         if k in m:
             out[k] = _clean(m[k], k)
+    if "containers" in m:
+        out["containers"] = _validate_containers(m["containers"])
+    return out
+
+
+def _validate_containers(cs: Any) -> list:
+    """Running containers of a host, each with its own manifest (no deeper nesting)."""
+    if not isinstance(cs, list):
+        raise InventoryError("'containers' must be a list")
+    out = []
+    for i, c in enumerate(cs[:MAX_CONTAINERS]):
+        if not isinstance(c, dict) or not isinstance(c.get("name"), str) or not _CTR_NAME.match(c["name"]):
+            raise InventoryError(f"containers[{i}] needs a 'name' ([A-Za-z0-9][A-Za-z0-9_.-]*)")
+        sub = dict(c.get("manifest") or {})
+        sub.pop("containers", None)
+        ports = []
+        for p in c.get("ports") or [] if isinstance(c.get("ports"), list) else []:
+            if isinstance(p, dict) and isinstance(p.get("port"), int):
+                ports.append({"address": str(_clean(p.get("address") or "0.0.0.0", "ports"))[:64], "port": p["port"],
+                              "container_port": str(_clean(p.get("container_port") or "", "ports"))[:32]})
+        nets = [{"name": str(_clean(n.get("name"), "networks"))[:128], "ip": str(_clean(n.get("ip") or "", "networks"))[:64]}
+                for n in (c.get("networks") or [] if isinstance(c.get("networks"), list) else [])
+                if isinstance(n, dict) and isinstance(n.get("name"), str)]
+        out.append({"name": c["name"], "image": str(_clean(c.get("image") or "", "image"))[:300],
+                    "image_id": str(_clean(c.get("image_id") or "", "image_id"))[:100],
+                    "network_mode": str(_clean(c.get("network_mode") or "", "network_mode"))[:150],
+                    "ports": ports[:64], "networks": nets[:32], "manifest": validate_manifest(sub)})
     return out
 
 

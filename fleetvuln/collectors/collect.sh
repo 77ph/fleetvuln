@@ -14,6 +14,9 @@
 #   B <probe> <path> <owner|-> <output>       binary probe (owner '-' = unowned)
 #   C <name> <version> <path> <cpe> <detection> <class>   declared component
 #   L <ecosystem> <name> <version> <path>     language package
+#   K begin <name> <image> <image-id> <network-mode> <published ports> <networks>
+#   ...  the lines of one running container (M os.*, P, W), read from its root filesystem
+#   K end
 #   W <message>                               warning (collection degraded)
 #
 # Usage:  sh collect.sh > inventory.txt
@@ -23,6 +26,7 @@
 # Env:    FV_PROBES=0       skip binary probes
 #         FV_ECOSYSTEMS=1   also list Python packages (dist-info/egg-info)
 #         FV_EXTRA_DIRS="/srv/app/bin /u01/bin"   additional probe dirs
+#         FV_CONTAINERS=0   do not inventory running Docker/Podman containers
 
 FV_VERSION=1
 LC_ALL=C
@@ -499,6 +503,82 @@ if [ "${FV_ECOSYSTEMS:-0}" = 1 ]; then
             name=$(printf '%s' "$b" | sed 's/-[0-9].*$//')
             ver=$(printf '%s' "$b" | sed -n 's/^[^-]*-\([0-9][^-]*\).*$/\1/p')
             [ -n "$ver" ] && printf 'L\tPyPI\t%s\t%s\t%s\n' "$name" "$ver" "$d"
+        done
+    done
+fi
+
+# ------------------------------------------------------------------ running containers
+# Each running Docker/Podman container: its own OS and packages, read from its root filesystem through
+# /proc/<pid>/root. Nothing runs inside the container and nothing is written to it. Needs root.
+# A file inside is read only if it is not an absolute symlink (that would resolve against the host's root).
+ctr_file() {
+    cf="$1$2"
+    if [ -L "$cf" ]; then
+        case "$(readlink "$cf" 2>/dev/null)" in /*) return 1 ;; esac
+    fi
+    [ -f "$cf" ] && [ -r "$cf" ] && printf '%s' "$cf"
+}
+ctr_dpkg() {  # dpkg status file(s) -> P deb lines; distroless status.d entries carry no Status field
+    sd=$1; shift
+    awk -v sd="$sd" '
+        function out() { if (p != "" && (st ~ / installed$/ || (sd == 1 && st == "")))
+                             printf "P\tdeb\t%s\t%s\t%s\t%s\t%s\n", p, v, s, a, m
+                         p = v = s = a = m = st = "" }
+        FNR == 1 && sd == 1 { out() }
+        /^Package: / { p = substr($0, 10) }    /^Status: / { st = substr($0, 9) }
+        /^Version: / { v = substr($0, 10) }    /^Source: / { s = substr($0, 9) }
+        /^Architecture: / { a = substr($0, 15) } /^Maintainer: / { m = substr($0, 13) }
+        /^$/ { out() } END { out() }' "$@"
+}
+ctr_apk() {
+    awk -F: '
+        /^P:/ {p=substr($0,3)} /^V:/ {v=substr($0,3)} /^o:/ {o=substr($0,3)} /^A:/ {a=substr($0,3)}
+        /^$/ { if (p!="") printf "P\tapk\t%s\t%s\t%s\t%s\n", p, v, o, a; p=v=o=a="" }
+        END { if (p!="") printf "P\tapk\t%s\t%s\t%s\t%s\n", p, v, o, a }' "$1"
+}
+if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
+    CSEEN=" "
+    for rt in docker podman; do
+        have "$rt" || continue
+        ids=$("$rt" ps -q --no-trunc 2>/dev/null) || { warn "$rt ps failed (not root?): its containers are not inventoried"; continue; }
+        cn=0
+        for id in $ids; do
+            case "$CSEEN" in *" $id "*) continue ;; esac   # podman-docker: one container, two CLIs
+            CSEEN="$CSEEN$id "
+            cn=$((cn + 1))
+            [ "$cn" -gt 100 ] && { warn "more than 100 running $rt containers: the rest are not inventoried"; break; }
+            info=$("$rt" inspect --format "{{.Name}}$TAB{{.Config.Image}}$TAB{{.Image}}$TAB{{.State.Pid}}$TAB{{.HostConfig.NetworkMode}}$TAB{{range \$p, \$b := .NetworkSettings.Ports}}{{range \$b}}{{.HostIp}}|{{.HostPort}}|{{\$p}} {{end}}{{end}}$TAB{{range \$n, \$v := .NetworkSettings.Networks}}{{\$n}}|{{\$v.IPAddress}} {{end}}" "$id" 2>/dev/null | head -n 1 | tr -d '\r')
+            [ -n "$info" ] || { warn "$rt inspect failed for container $(printf '%.12s' "$id")"; continue; }
+            cname=$(printf '%s' "$info" | cut -f1 | sed 's,^/,,')
+            cpid=$(printf '%s' "$info" | cut -f4)
+            printf 'K\tbegin\t%s\t%s\n' "$cname" "$(printf '%s' "$info" | cut -f2-3,5-7)"
+            R=/proc/$cpid/root
+            case "$cpid" in ''|0|*[!0-9]*) R="" ;; esac
+            if [ -z "$R" ] || ! [ -d "$R/etc" ]; then
+                warn "container $cname: root filesystem not readable (collector without root?)"
+                printf 'K\tend\n'
+                continue
+            fi
+            osf=$(ctr_file "$R" /etc/os-release) || osf=$(ctr_file "$R" /usr/lib/os-release) || osf=""
+            if [ -n "$osf" ]; then
+                ov() { sed -n "s/^$1=//p" "$osf" | head -n 1 | sed 's/^"//; s/"$//; s/^'"'"'//; s/'"'"'$//' | tr '\t\r' '  '; }
+                meta os.id "$(ov ID)"; meta os.version_id "$(ov VERSION_ID)"; meta os.id_like "$(ov ID_LIKE)"
+                meta os.pretty "$(ov PRETTY_NAME)"; meta os.codename "$(ov VERSION_CODENAME)"
+            else
+                warn "container $cname: no os-release (scratch or distroless image?)"
+            fi
+            meta fact.container 1
+            dst=$(ctr_file "$R" /var/lib/dpkg/status) && ctr_dpkg 0 "$dst"
+            if [ -d "$R/var/lib/dpkg/status.d" ]; then
+                set -- "$R"/var/lib/dpkg/status.d/*
+                [ -f "$1" ] && ctr_dpkg 1 "$@"
+            fi
+            apkf=$(ctr_file "$R" /lib/apk/db/installed) && ctr_apk "$apkf"
+            if [ -d "$R/var/lib/rpm" ] || [ -d "$R/usr/lib/sysimage/rpm" ]; then
+                # reading an rpm database may create lock files inside the container: not done here
+                warn "container $cname: rpm packages not read (read-only collector); inventory its image instead (reachability method docker)"
+            fi
+            printf 'K\tend\n'
         done
     done
 fi
