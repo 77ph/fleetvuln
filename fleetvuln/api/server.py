@@ -245,6 +245,17 @@ def h_briefing(app: App, req: Request):
     return 200, briefing.compact(b) if req.qbool("compact") else b
 
 
+@route("GET", "/api/v1/attack-paths", "read",
+       "Attack paths: a remote unauthenticated entry plus a local escalation to root on one host, most urgent first",
+       params={"host": "only this host", "priority": "only this priority (P1, P2, P3)"})
+def h_attack_paths(app: App, req: Request):
+    from .. import attack_paths
+    paths = attack_paths.find(app.db)
+    host, prio = req.q("host"), req.q("priority")
+    paths = [p for p in paths if (not host or p["host"] == host) and (not prio or p["priority"] == prio)]
+    return 200, {"items": paths, "total": len(paths)}
+
+
 @route("GET", "/api/v1/briefing/unit", "read", "Every finding id of one remediation unit (the briefing lists 200)",
        params={"unit": "the unit's 'unit' value from the briefing"})
 def h_briefing_unit(app: App, req: Request):
