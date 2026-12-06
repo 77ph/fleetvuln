@@ -653,9 +653,31 @@ ctr_apk() {
         /^$/ { if (p!="") printf "P\tapk\t%s\t%s\t%s\t%s\n", p, v, o, a; p=v=o=a="" }
         END { if (p!="") printf "P\tapk\t%s\t%s\t%s\t%s\n", p, v, o, a }' "$1"
 }
+# a Kubernetes container through the CRI (containerd, CRI-O): the same eight fields docker inspect gives. A key the
+# runtime leaves out is read through index, so it prints '<no value>' (removed) instead of failing the template.
+cri_info() {
+    c=$(crictl inspect -o go-template --template '{{index .status.labels "io.kubernetes.pod.namespace"}}	{{index .status.labels "io.kubernetes.pod.name"}}	{{.status.metadata.name}}	{{.status.image.image}}	{{.status.imageRef}}	{{with index . "info"}}{{index . "pid"}}{{end}}	{{with index . "info"}}{{index . "sandboxID"}}{{end}}	{{with index . "info"}}{{with index . "runtimeSpec"}}{{with index . "process"}}{{index . "cwd"}}{{end}}{{end}}{{end}}' "$1" 2>/dev/null |
+       head -n 1 | sed 's/<no value>//g' | tr -d '\r')
+    [ -n "$c" ] || return 1
+    sid=$(printf '%s' "$c" | cut -f7)
+    case "$sid" in ''|*[!0-9a-f]*) p="" ;; *)
+        p=$(crictl inspectp -o go-template --template '{{with index .status "network"}}{{index . "ip"}}{{end}}	{{with index .status "linux"}}{{with index . "namespaces"}}{{with index . "options"}}{{index . "network"}}{{end}}{{end}}{{end}}	{{with index . "info"}}{{with index . "config"}}{{range index . "port_mappings"}}{{index . "host_ip"}}|{{index . "host_port"}}|{{index . "container_port"}}|{{index . "protocol"}} {{end}}{{end}}{{end}}' "$sid" 2>/dev/null |
+           head -n 1 | sed 's/<no value>//g' | tr -d '\r') ;;
+    esac
+    printf '%s\t%s\n' "$c" "$p" | awk -F'\t' -v OFS='\t' '{
+        name = $1 "." $2 "." $3; gsub(/[^A-Za-z0-9_.-]/, "_", name); name = substr(name, 1, 127)
+        mode = ($10 == "NODE") ? "host" : "kubernetes"
+        n = split($11, m, " "); ports = ""
+        for (i = 1; i <= n; i++) {
+            split(m[i], q, "|"); if (q[2] == "" || q[2] == "0") continue
+            pr = tolower(q[4]); pr = (pr == "" || pr == "0" || pr == "tcp") ? "tcp" : (pr == "1" || pr == "udp") ? "udp" : "sctp"
+            ports = ports q[1] "|" q[2] "|" q[3] "/" pr " "
+        }
+        print name, $4, $5, $6, mode, ports, (mode == "host" || $9 == "" ? "" : "kubernetes|" $9 " "), $8 }'
+}
 if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
     CSEEN=" "
-    for rt in docker podman; do
+    for rt in docker podman crictl; do
         have "$rt" || continue
         ids=$("$rt" ps -q --no-trunc 2>/dev/null) || { warn "$rt ps failed (not root?): its containers are not inventoried"; continue; }
         cn=0
@@ -664,7 +686,8 @@ if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
             CSEEN="$CSEEN$id "
             cn=$((cn + 1))
             [ "$cn" -gt 100 ] && { warn "more than 100 running $rt containers: the rest are not inventoried"; break; }
-            info=$("$rt" inspect --format "{{.Name}}$TAB{{.Config.Image}}$TAB{{.Image}}$TAB{{.State.Pid}}$TAB{{.HostConfig.NetworkMode}}$TAB{{range \$p, \$b := .NetworkSettings.Ports}}{{range \$b}}{{.HostIp}}|{{.HostPort}}|{{\$p}} {{end}}{{end}}$TAB{{range \$n, \$v := .NetworkSettings.Networks}}{{\$n}}|{{\$v.IPAddress}} {{end}}$TAB{{.Config.WorkingDir}}" "$id" 2>/dev/null | head -n 1 | tr -d '\r')
+            if [ "$rt" = crictl ]; then info=$(cri_info "$id"); else
+            info=$("$rt" inspect --format "{{.Name}}$TAB{{.Config.Image}}$TAB{{.Image}}$TAB{{.State.Pid}}$TAB{{.HostConfig.NetworkMode}}$TAB{{range \$p, \$b := .NetworkSettings.Ports}}{{range \$b}}{{.HostIp}}|{{.HostPort}}|{{\$p}} {{end}}{{end}}$TAB{{range \$n, \$v := .NetworkSettings.Networks}}{{\$n}}|{{\$v.IPAddress}} {{end}}$TAB{{.Config.WorkingDir}}" "$id" 2>/dev/null | head -n 1 | tr -d '\r'); fi
             [ -n "$info" ] || { warn "$rt inspect failed for container $(printf '%.12s' "$id")"; continue; }
             cname=$(printf '%s' "$info" | cut -f1 | sed 's,^/,,')
             cpid=$(printf '%s' "$info" | cut -f4)
@@ -672,7 +695,8 @@ if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
             case "$cpid" in ''|0|*[!0-9]*) R="" ;; esac
             # how a proxy container routes to it (Traefik, caddy-docker-proxy, nginx-proxy): tokens only, never a
             # label's or a variable's value
-            hints=$("$rt" inspect --format '{{range $k, $v := .Config.Labels}}L {{$k}}={{$v}}{{"\n"}}{{end}}{{range .Config.Env}}E {{.}}{{"\n"}}{{end}}{{range .Config.Cmd}}A {{.}}{{"\n"}}{{end}}{{range .Args}}A {{.}}{{"\n"}}{{end}}' "$id" 2>/dev/null |
+            hints=""
+            [ "$rt" = crictl ] || hints=$("$rt" inspect --format '{{range $k, $v := .Config.Labels}}L {{$k}}={{$v}}{{"\n"}}{{end}}{{range .Config.Env}}E {{.}}{{"\n"}}{{end}}{{range .Config.Cmd}}A {{.}}{{"\n"}}{{end}}{{range .Args}}A {{.}}{{"\n"}}{{end}}' "$id" 2>/dev/null |
                 awk '{ l = tolower($0) }
                      l ~ /^l traefik\.enable=/ { v = substr(l, 18); print "traefik.enable=" (v == "true" || v == "false" ? v : "other") }
                      l ~ /^l traefik\.(http|tcp|udp)\.routers\.[^.=]+\.rule=/ { print "traefik.router" }

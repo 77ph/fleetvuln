@@ -305,7 +305,8 @@ def container_routes(parent_facts: dict, by_label: bool, containers: list) -> di
     is reached through NAT), 'proxied' (nginx on the host forwards to it), 'via-container' (a network shared with
     a published container, which may route to it),
     'via-host-proxy' (a public web server on the host may forward to it), 'host-network', 'shared-netns',
-    'isolated' or 'no-network'. A route that cannot be ruled out stays open."""
+    'cluster' (a Kubernetes pod: a Service or Ingress may route to it), 'isolated' or 'no-network'. A route that
+    cannot be ruled out stays open."""
     e = _host_exposure(parent_facts)
     addrs = [a for a in ((parent_facts.get("exposure") or {}).get("addresses") or []) if scope(a) not in ("loopback", "any")]
     widest = "public" if any(scope(a) == "public" for a in addrs) else "private"
@@ -387,6 +388,11 @@ def container_routes(parent_facts: dict, by_label: bool, containers: list) -> di
             out[c["name"]] = ("via-container", f"no public port of its own, but it shares network {shared} with "
                                                f"{peer['name']}, which is published and may route to it"
                               + (f" ({maybe[1]})" if maybe[1] else ""))
+        elif nm == "kubernetes":
+            # a Service (NodePort, LoadBalancer) or an Ingress may route to any pod; they live in the cluster's
+            # API, not on the node, so the route cannot be ruled out here
+            out[c["name"]] = ("cluster", "a Kubernetes pod with no public port on this node: a Service or Ingress "
+                                         "of the cluster may route to it (not visible from the node)")
         elif host_may_forward:
             out[c["name"]] = ("via-host-proxy", f"no public port of its own, but a public web server on the host "
                                                 f"({describe(forwarder[0])}) may forward to it" + (
