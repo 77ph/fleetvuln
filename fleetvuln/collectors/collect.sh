@@ -411,6 +411,72 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         meta fact.nginx.proxy "$(printf '%s\n' $NGPROXY | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"
     fi
 
+    # a proxy URL (one per line on stdin) as host:port, unix:path, 'variable' (the host is set at run time) or
+    # 'unresolved'; a scheme's default port is filled in, a balancer name is skipped (its members are listed)
+    px_url() {
+        awk '{ t = $0; gsub(/"/, "", t); sub(/^proxy:/, "", t)
+               if (t ~ /^unix:/) { sub(/[|].*/, "", t); print t; next }
+               if (t !~ /^[A-Za-z0-9+.-]+:\/\//) { print "unresolved"; next }
+               sch = tolower(t); sub(/:\/\/.*/, "", sch)
+               h = t; sub(/^[^:]*:\/\//, "", h); sub(/\/.*/, "", h)
+               if (sch == "balancer") next
+               if (h ~ /[$%]/) { print "variable"; next }
+               if (h == "") { print "unresolved"; next }
+               if (h ~ /:[0-9]+$/) { print h; next }
+               dp = (sch ~ /^(https|wss|h2)$/) ? 443 : (sch == "ajp") ? 8009 : (sch == "fcgi") ? 8000 : (sch == "scgi") ? 4000 : (sch == "uwsgi") ? 3031 : 80
+               print h ":" dp }'
+    }
+    # Apache httpd: where mod_proxy forwards requests (ProxyPass, ProxyPassMatch, BalancerMember, a proxy: handler,
+    # RewriteRule [P]); the *-available directories and backups are not loaded
+    APDIRS=""
+    APPROXY=""
+    for d in /etc/apache2 /etc/httpd /usr/local/apache2/conf /usr/local/etc/apache24; do
+        [ -d "$d" ] || continue
+        cfg=$(find -L "$d" \( -name logs -o -name modules -o -name run -o -name state \) -prune -o -type f \
+                   ! -path '*/sites-available/*' ! -path '*/conf-available/*' ! -path '*/mods-available/*' ! -name '*.so' \
+                   ! -name '*.dpkg-*' ! -name '*~' ! -name '*.bak' ! -name '*.orig' ! -name '*.disabled' -print 2>/dev/null | head -n 500)
+        [ -n "$cfg" ] || continue
+        APDIRS="$APDIRS $d"
+        # shellcheck disable=SC2086
+        APPROXY="$APPROXY $(sed 's/^[[:space:]]*#.*//' $cfg 2>/dev/null | awk -v d="$d" '
+            { k = tolower($1) }
+            # a file included from outside the directory read here is not read: its targets are unknown
+            k == "include" || k == "includeoptional" { f = $2; gsub(/"/, "", f); if (f ~ /^\// && index(f, d "/") != 1) print "unresolved" }
+            k == "proxypass" || k == "proxypassmatch" { for (i = 2; i <= NF; i++) if ($i ~ /:\/\// || $i ~ /^"?unix:/) { print $i; break } }
+            k == "balancermember" { print $2 }
+            k == "sethandler" || k == "addhandler" { for (i = 2; i <= NF; i++) if ($i ~ /^"?proxy:/) print $i }
+            k == "rewriterule" && tolower($NF) ~ /^\[(.*,)?p(,.*)?\]$/ { print $3 }' | head -n 200 | px_url | tr '\n' ' ')"
+    done
+    if [ -n "$APDIRS" ]; then
+        meta fact.apache.conf_dirs "${APDIRS# }"
+        meta fact.apache.proxy "$(printf '%s\n' $APPROXY | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"
+    fi
+    # HAProxy: the servers of its backends; a server-template (names from DNS) or a destination set per request
+    # cannot be resolved here
+    HADIRS=""
+    HAPROXY_T=""
+    for d in /etc/haproxy /usr/local/etc/haproxy; do
+        [ -d "$d" ] || continue
+        cfg=$(find -L "$d" -type f -name '*.cfg' ! -name '*~' ! -name '*.bak' ! -name '*.orig' 2>/dev/null | head -n 100)
+        [ -n "$cfg" ] || continue
+        HADIRS="$HADIRS $d"
+        # shellcheck disable=SC2086
+        HAPROXY_T="$HAPROXY_T $(sed 's/#.*//' $cfg 2>/dev/null | awk '
+            { k = tolower($1) }
+            k == "server" && 3 <= NF { a = $3; sub(/^ipv[46]@/, "", a)
+                if (a ~ /^unix@/) { sub(/^unix@/, "", a); print "unix:" a }
+                else if (a ~ /^\//) print "unix:" a
+                else if (a ~ /[$]/) print "variable"
+                else if (a ~ /^[A-Za-z0-9_.-]+:[0-9]+$/ || a ~ /^\[?[0-9A-Fa-f:]+\]?:[0-9]+$/) print a
+                else print "unresolved" }
+            k == "server-template" { print "unresolved" }
+            (k == "http-request" || k == "tcp-request") && $0 ~ /set-dst/ { print "variable" }' | head -n 200 | tr '\n' ' ')"
+    done
+    if [ -n "$HADIRS" ]; then
+        meta fact.haproxy.conf_dirs "${HADIRS# }"
+        meta fact.haproxy.proxy "$(printf '%s\n' $HAPROXY_T | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"
+    fi
+
     # php-fpm pools: which PHP branch listens where (version|listen|up when the socket or port is bound now)
     FPM=""
     for f in /etc/php/*/fpm/pool.d/*.conf /etc/php-fpm.d/*.conf /etc/opt/remi/php*/php-fpm.d/*.conf \

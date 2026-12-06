@@ -101,9 +101,9 @@ host's side when it is collected:
 | Route | When | State of what is inside |
 |---|---|---|
 | `published` | a port on a public address (any address when an operator label says the host is behind NAT) | as on a host, with the published ports as listeners whose process is not visible: a service on its port is `unverified` |
-| `proxied` | no public port, but nginx on the host forwards to it: a `proxy_pass` (or grpc, uwsgi, scgi) target is its address, its name, or a host port it publishes on loopback | services `unverified`, the rest `unreachable` |
+| `proxied` | no public port, but a web server on the host forwards to it: an nginx `proxy_pass` (or grpc, uwsgi, scgi) target, an Apache `ProxyPass`/`BalancerMember`/`proxy:` handler/`RewriteRule [P]` target or a HAProxy `server` is its address, its name, or a host port it publishes on loopback | services `unverified`, the rest `unreachable` |
 | `via-container` | no public port, but a network shared with a published container (a reverse proxy may route to it) | as `proxied` |
-| `via-host-proxy` | no public port, and a public web server on the host may forward to it: nginx with a target set at run time (a variable), or a web server whose routes are not read (Apache, HAProxy, Caddy, ...) | as `proxied` |
+| `via-host-proxy` | no public port, and a public web server on the host may forward to it: nginx, Apache or HAProxy with a target set at run time or not resolved, or a web server whose routes are not read (Caddy, lighttpd, Varnish, ..., or an older collector) | as `proxied` |
 | `host-network` | the container uses the host's network | as `via-container` |
 | `shared-netns` | it uses another container's network namespace | as that container, else as `via-container` |
 | `cluster` | a Kubernetes pod with no `hostPort` on this node: a Service (NodePort, LoadBalancer) or an Ingress of the cluster may route to it, and those are in the cluster's API, not on the node | as `proxied` |
@@ -142,6 +142,7 @@ image = … }`.
 | `exposure.listeners` (address, port, executable, process, package) | entry: who listens where |
 | `nginx.upstreams`, `nginx.fastcgi`, `php.fpm_pools` | hand-off: which PHP branch nginx reaches |
 | `nginx.proxy` | hand-off: the addresses nginx forwards to (upstream names resolved; `variable` when set at run time) |
+| `apache.proxy`, `haproxy.proxy` | the same for Apache (mod_proxy) and HAProxy (`server` lines); `unresolved` for a `server-template`, a server without a port, or an Apache `Include` from outside the directory read |
 | `nginx.features`, `nginx.conf_files` | optional nginx modules switched on |
 | `kmod.*` | network kernel modules: loaded, built in, loadable, blocked or absent |
 | dependency lock files (`F` blocks) | Packagist and npm packages installed under site roots |
@@ -154,8 +155,8 @@ matched by their usual ports and the result is `unverified`.
 
 - **The web application layer.** Applications and their extensions are found by profiles
   (`docs/app-profiles.md`). Next: tie each site root to the nginx `server` block that serves it.
-- **Proxy routes** of other proxy containers (plain Caddy, nginx, HAProxy with their own files) and of
-  Apache/HAProxy on the host. Also: rootless Podman of other users; a Kubernetes cluster's Services and
+- **Proxy routes** of other proxy containers (plain Caddy, nginx, HAProxy with their own files) and of Caddy,
+  lighttpd, Varnish, Envoy or Traefik on the host (each still keeps the route open). Also: rootless Podman of other users; a Kubernetes cluster's Services and
   Ingresses (read from its API), which would close `cluster` routes.
 - **Loaded PHP extensions** per fpm pool, so an extension that is installed but not loaded is not counted as
   reached.
