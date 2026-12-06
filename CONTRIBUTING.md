@@ -55,4 +55,7 @@ The rules below apply to everyone, including long-standing contributors.
   checksum. A pilot that retests fixes may instead pin an exact commit of the protected `main` branch
   (merged by the owner, CI green): check out that SHA, never a moving branch head or a PR branch.
 * **Releases are batched**, not cut per merge: a release is tagged when a set of fixes is ready
-  (typically every one to two weeks), with checksums and release notes.
+  (typically every one to two weeks), with checksums and release notes. A release is a "Release X.Y.Z"
+  PR that bumps `fleetvuln.__version__` and carries the notes in its description between
+  `<!-- release-notes -->` and `<!-- /release-notes -->`. The owner merging it is the approval: CI then
+  tags `vX.Y.Z` on the merge commit and publishes the release with `SHA256SUMS`.
