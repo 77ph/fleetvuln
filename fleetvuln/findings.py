@@ -209,6 +209,11 @@ class Findings:
             expl["notes"] = expl["notes"] + [
                 "known exploited (KEV), but the collected facts show no path from the internet to it here: not an "
                 "incident while that holds; it becomes one if the component starts facing the internet (ruled out)"]
+        if ev.verdict != "not-affected" and ctx.get("malicious"):
+            expl["notes"] = expl["notes"] + [
+                "a malicious package (OpenSSF malicious-packages): its install scripts and code ran on this host when it "
+                "was installed. Treat the host as possibly compromised: remove the package, rotate the secrets the "
+                "installing user could read (tokens, SSH keys, cloud credentials), and look for persistence (malicious)"]
         if ev.verdict != "not-affected" and ctx.get("exploit"):
             from .feeds.exploits import signals_for
             sig = signals_for(self.db, ev.vuln_id, 3)
@@ -635,7 +640,7 @@ class Findings:
                      and "feature_off_cap" not in n and "distro_no_dsa_cap" not in n
                      and "vendor_low_impact_cap" not in n and "distro_rating_max_steps" not in n
                      and not n.endswith("(reachability)") and not n.endswith("(exploit)")
-                     and not n.endswith("(ruled out)")]
+                     and not n.endswith("(ruled out)") and not n.endswith("(malicious)")]
             ev = Evaluation(f["vuln_id"], f["verdict"], f["strategy"], expl.get("confidence", "high"), expl.get("rule", ""),
                             expl.get("checks", []), expl.get("evidence", []), notes, f["fix_version"],
                             loads(f["remediation"]), expl.get("basis_verdict"), expl.get("distro_rating"),

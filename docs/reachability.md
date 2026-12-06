@@ -73,6 +73,10 @@ in attack paths, because after a foothold it is exactly what an attacker uses.
 - **Configuration that rules a flaw out is evidence, not silence.** A disabled nginx module (`feature-off`) or a
   blocked kernel module (`module-not-loadable`) caps priority, including for KEV. The finding stays listed with
   the reason, and turning the feature on restores its priority on the next collection.
+- **Malware is not a flaw.** A package listed by OpenSSF malicious-packages (OSV `MAL-*`, or a GHSA titled
+  "Malicious code in …") ran its code when it was installed. Reachability does not apply: it is P1 on any host, raises
+  a `malicious-package` escalation, and its note says to treat the host as possibly compromised (policy condition
+  `malicious`).
 - **KEV follows the evidence too.** A known-exploited flaw that the facts show no internet path to is P2 by default,
   not P1: a client or tool package, a PHP branch no `fastcgi_pass` reaches, nothing listening publicly. It raises no
   `known-exploited` escalation and keeps a note saying why. `unverified` and `conditional` KEV findings stay P1.
