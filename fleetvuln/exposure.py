@@ -8,6 +8,7 @@ listener is 'private', and the exposure label of the host stays the operator's s
 from __future__ import annotations
 
 import ipaddress
+import re
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from typing import Optional
@@ -184,9 +185,12 @@ def reachable(host, comp, vuln) -> tuple:
         web_names = set(data.get("web_servers") or [])
         web = [x for x in cands if (x.get("proto") == "tcp" or x.get("port") == 443) and (
             _listener_names(x) & web_names or (x in anon and x.get("port") in web_ports))]
-        if web:
-            return True, f"served through the host's public web listener ({describe(web[0])})"
-        return False, "no public web listener to serve it through"
+        if not web:
+            return False, "no public web listener to serve it through"
+        php = _php_wiring(host, comp, names, web)
+        if php is not None:
+            return php
+        return True, f"served through the host's public web listener ({describe(web[0])})"
     if _matches(names, services) and anon:
         ports = _service_ports(names, data.get("service_ports") or {})
         hit = [x for x in anon if ports is None or x.get("port") in ports]
@@ -209,3 +213,62 @@ def _service_ports(names: set, table: dict) -> Optional[set]:
         if _matches(names, [pat]):
             out |= set(ports)
     return out or None
+
+
+_PHP_BRANCH = re.compile(r"^php(\d)\.?(\d)(?:[-.]|$)")
+
+
+def php_branch(comp) -> Optional[str]:
+    """'8.3' for php8.3-fpm / php83-php-fpm / source php8.3; 'default' for an unversioned php package; None if not
+    PHP."""
+    for n in (comp["source_name"], comp["name"]):
+        n = (n or "").lower()
+        m = _PHP_BRANCH.match(n) or re.match(r"^php(\d)(\d)-php", n)
+        if m:
+            return f"{m.group(1)}.{m.group(2)}"
+    for n in (comp["source_name"], comp["name"]):
+        if (n or "").lower() == "php" or (n or "").lower().startswith("php-"):
+            return "default"
+    return None
+
+
+def _fcgi_key(addr: str) -> str:
+    """'unix:/run/php/x.sock' and '/run/php/x.sock' -> the path; '127.0.0.1:9000', '[::1]:9000', '9000' -> ':9000'."""
+    a = addr.strip()
+    if a.startswith("unix:"):
+        a = a[5:]
+    if a.startswith("/"):
+        return a
+    return ":" + a.rsplit(":", 1)[-1]
+
+
+def _php_wiring(host, comp, names: set, web: list) -> Optional[tuple]:
+    """For a PHP component behind nginx: is its branch the one nginx hands requests to (fastcgi_pass -> php-fpm
+    pool)? None when the facts cannot say (older collector, another web server in front, an unresolved target)."""
+    branch = php_branch(comp)
+    if branch is None:
+        return None
+    f = loads(host["facts"], {}) or {}
+    if "nginx.upstreams" not in f or not int(str(f.get("nginx.conf_files") or 0) or 0):
+        return None  # collected before nginx wiring was reported
+    if any("nginx" not in _listener_names(x) and _listener_names(x) for x in web):
+        return None  # another web server (Apache with mod_php, ...) listens too: its wiring is not read
+    kinds = set(str(f.get("nginx.upstreams") or "").split())
+    if "fastcgi" not in kinds:
+        how = ", ".join(sorted(kinds)) or "static files only"
+        return False, f"nginx passes no request to FastCGI ({how}): no PHP runs behind it"
+    targets = str(f.get("nginx.fastcgi") or "").split()
+    pools: dict = {}
+    for p in str(f.get("php.fpm_pools") or "").split():
+        parts = p.split("|")
+        if len(parts) >= 2:
+            pools.setdefault(_fcgi_key(parts[1]), []).append(parts[0])
+    fronted = {v for t in targets if t not in ("unresolved", "variable") for v in pools.get(_fcgi_key(t), [])}
+    unresolved = [t for t in targets if t in ("unresolved", "variable") or _fcgi_key(t) not in pools]
+    shown = " ".join(targets[:3])
+    if branch in fronted or (branch == "default" and fronted):
+        return True, f"nginx passes PHP requests to this branch's php-fpm ({shown})"
+    if unresolved:
+        return None  # a target we cannot map to a pool may be this branch
+    return False, (f"nginx passes FastCGI requests only to PHP {', '.join(sorted(fronted)) or '?'} ({shown}); "
+                   f"this is PHP {branch}")

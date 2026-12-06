@@ -306,6 +306,8 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGF=""
     NGDIRS=""
     NGFILES=0
+    NGFCGI=""
+    NGUP=""
     for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
         [ -r "$c" ] || continue
         d=${c%/*}
@@ -323,12 +325,57 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         printf '%s\n' "$body" | grep -qE '^[[:space:]]*mail[[:space:]]*\{' && NGF="$NGF mail"
         printf '%s\n' "$body" | grep -qE '^[[:space:]]*mirror[[:space:]]+[^o[:space:]]' && NGF="$NGF mirror"
         printf '%s\n' "$body" | grep -qE '^[[:space:]]*ssi[[:space:]]+on' && NGF="$NGF ssi"
+        # where nginx hands requests on: FastCGI targets (an upstream name is resolved to its servers), and
+        # whether it proxies at all (a pure reverse proxy runs no local application code)
+        for t in $(printf '%s\n' "$body" | sed -n 's/.*fastcgi_pass[[:space:]]\{1,\}\([^;[:space:]]*\).*/\1/p' | sort -u); do
+            case "$t" in
+                unix:* | */* | *:[0-9]*) NGFCGI="$NGFCGI $t" ;;
+                \$*) NGFCGI="$NGFCGI variable" ;;  # set at run time: cannot be resolved here
+                *[!A-Za-z0-9_.-]*) NGFCGI="$NGFCGI unresolved" ;;
+                *) found=""
+                   for u in $(printf '%s\n' "$body" | tr '\n' ' ' |
+                              sed -n "s/.*upstream[[:space:]]\{1,\}$t[[:space:]]*{\([^}]*\)}.*/\1/p" | tr ';' '\n' |
+                              sed -n 's/^[[:space:]]*server[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p'); do
+                       NGFCGI="$NGFCGI $u"; found=1
+                   done
+                   [ -n "$found" ] || NGFCGI="$NGFCGI unresolved" ;;
+            esac
+        done
+        for k in proxy uwsgi scgi grpc; do
+            printf '%s\n' "$body" | grep -qE "(^|[[:space:];])${k}_pass[[:space:]]" && NGUP="$NGUP $k"
+        done
+        printf '%s\n' "$body" | grep -qE '(^|[[:space:];])fastcgi_pass[[:space:]]' && NGUP="$NGUP fastcgi"
     done
     if [ -n "$NGDIRS" ]; then
         meta fact.nginx.conf_dirs "${NGDIRS# }"
         meta fact.nginx.conf_files "$NGFILES"
         meta fact.nginx.features "$(printf '%s\n' $NGF | awk '!s[$0]++' | tr '\n' ' ' | sed 's/ $//')"
+        meta fact.nginx.upstreams "$(printf '%s\n' $NGUP | awk 'NF && !s[$0]++' | tr '\n' ' ' | sed 's/ $//')"
+        meta fact.nginx.fastcgi "$(printf '%s\n' $NGFCGI | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
     fi
+
+    # php-fpm pools: which PHP branch listens where (version|listen|up when the socket or port is bound now)
+    FPM=""
+    for f in /etc/php/*/fpm/pool.d/*.conf /etc/php-fpm.d/*.conf /etc/opt/remi/php*/php-fpm.d/*.conf \
+             /opt/remi/php*/root/etc/php-fpm.d/*.conf; do
+        [ -r "$f" ] || continue
+        case "$f" in
+            /etc/php/*/fpm/*) v=${f#/etc/php/}; v=${v%%/*} ;;
+            */remi/php*) v=${f#*/remi/php}; v=${v%%/*}; v=$(printf '%s' "$v" | sed 's/^\([0-9]\)\([0-9]\)$/\1.\2/') ;;
+            *) v=default ;;
+        esac
+        for l in $(sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*\([^[:space:];]*\).*/\1/p' "$f" 2>/dev/null); do
+            st=down
+            case "$l" in
+                /*) awk -v p="$l" '$NF == p { f = 1 } END { exit !f }' /proc/net/unix 2>/dev/null && st=up ;;
+                *) pt=${l##*:}
+                   awk -v p="$pt" 'NR != 1 && $4 == "0A" { split($2, a, ":"); if (a[2] == sprintf("%04X", p)) f = 1 }
+                                   END { exit !f }' /proc/net/tcp /proc/net/tcp6 2>/dev/null && st=up ;;
+            esac
+            FPM="$FPM $v|$l|$st"
+        done
+    done
+    [ -n "$FPM" ] && meta fact.php.fpm_pools "$(printf '%s\n' $FPM | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
 fi
 
 # ------------------------------------------------------------------ declared components

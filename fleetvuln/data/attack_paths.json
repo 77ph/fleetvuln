@@ -14,7 +14,7 @@
   "served_through_listeners": ["openssl", "libssl*", "gnutls28", "libgnutls*", "nghttp2", "libnghttp2*", "php*",
                                "tomcat*", "jetty*", "node", "nodejs"],
   "not_services_comment": "Packages that match a network service by source or upstream name but do not listen: clients and tools (openssh-client is from the openssh source, like sshd). Never entries, never reachable by name. Shell-style patterns (* anywhere).",
-  "not_services": ["*-client", "*-clients", "*-client-*", "*-tools", "*-utils", "*-doc", "libpq*", "libmysqlclient*",
+  "not_services": ["*-client", "*-clients", "*-client-*", "*-cli", "*-tools", "*-utils", "*-doc", "libpq*", "libmysqlclient*",
                    "libmariadb*"],
   "web_servers": ["nginx", "apache2", "httpd", "lighttpd", "haproxy", "varnishd", "caddy", "traefik", "envoy", "squid"],
   "service_ports_comment": "When a collector without root cannot see who owns a public listener, a network service counts as reachable only through a listener on one of its usual ports; components served through listeners need a web port. Services not listed here keep the name match.",
