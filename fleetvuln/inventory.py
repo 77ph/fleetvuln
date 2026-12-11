@@ -214,6 +214,7 @@ def parse_collector_output(text: str) -> dict:
     warnings: list[str] = []
     probes: list[dict] = []
     listeners: list[dict] = []
+    auth: list[dict] = []
     for ln, line in enumerate(lines[1:], 2):
         if not line.strip():
             continue
@@ -271,10 +272,20 @@ def parse_collector_output(text: str) -> dict:
                                       "exe": f[4][:MAX_FIELD] if len(f) > 4 and f[4] != "-" else "",
                                       "process": f[5][:64] if len(f) > 5 and f[5] != "-" else "",
                                       "package": f[6][:200] if len(f) > 6 and f[6] != "-" else ""})
+            elif t == "A":
+                from . import noauth
+                c = noauth.component(f)
+                if c is None:
+                    warnings.append(f"line {ln}: unknown service or state in an authentication check")
+                else:
+                    auth.append(c)
             elif t == "W":
                 warnings.append(f[1] if len(f) > 1 else "")
         except (IndexError, ValueError):
             warnings.append(f"line {ln}: malformed record ({t})")
+    if auth:
+        from . import noauth
+        comps.extend(noauth.merge(auth))
     for lk in locks:
         found, warns = lockfiles.components(lk)
         comps.extend(found)

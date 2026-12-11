@@ -24,6 +24,7 @@
 #   K begin <name> <image> <image-id> <network-mode> <published ports> <networks> <workdir> <routing hints>
 #   ...  the lines of one running container (M os.*, P, L, F, W), read from its root filesystem
 #   K end
+#   A <service> <on|off|unknown> <executable|-> <why>   does a datastore or control API require authentication
 #   W <message>                               warning (collection degraded)
 #
 # Usage:  sh collect.sh > inventory.txt
@@ -38,6 +39,7 @@
 #         FV_DEVTREES=1     also send lock files from developer and CI build trees (/home, runner workspaces)
 #         FV_GLOBALS=0      do not list globally installed tools (npm -g, pipx, pip --user, cargo install)
 #         FV_AUDITABLE=0    do not read the dependency lists Rust programs built with cargo auditable carry
+#         FV_AUTH=0         do not check whether datastores and control APIs require authentication
 
 FV_VERSION=1
 LC_ALL=C
@@ -811,6 +813,103 @@ if [ "${FV_AUDITABLE:-1}" = 1 ] && have od; then
     } | awk -F '\t' '!s[$1]++' | head -n 3000 | while IFS="$TAB" read -r x src; do
         aud_hex "$src" "$x"
     done
+fi
+
+# ------------------------------------------------------------------ services that answer without authentication
+# Datastores and control APIs serve anyone who connects unless authentication is turned on. For each one running on
+# the host: whether it is, read from its command line and its configuration file. Only the verdict and fixed words
+# saying why are sent, never a value from the file.
+#   A <service> <on|off|unknown> <executable|-> <why>
+# au_val FILE KEY: the value of the last active 'KEY value', 'KEY: value' or 'KEY = value' line ('' when none)
+au_val() {
+    sed -n "s/^[[:space:]]*$2[[:space:]]*[:=]\{0,1\}[[:space:]]*\([^#]*\).*/\1/p" "$1" 2>/dev/null |
+        sed 's/[[:space:]]*$//; s/^["'"'"']//; s/["'"'"']$//' | tail -n 1
+}
+au_redis() {   # PORT: the configuration file of the instance on PORT, then its verdict
+    for f in /etc/redis/redis.conf /etc/redis.conf /etc/redis/redis-server.conf "/etc/redis/redis-$1.conf" \
+             "/etc/redis/$1.conf" /etc/redis/default.conf /usr/local/etc/redis.conf /usr/local/etc/redis/redis.conf; do
+        [ -e "$f" ] || continue
+        [ -r "$f" ] || { au_unread=1; continue; }
+        pt=$(au_val "$f" port); [ -n "$pt" ] || pt=6379
+        [ "$pt" = "$1" ] || continue
+        if [ -n "$(au_val "$f" requirepass)" ]; then echo "on requirepass"
+        elif [ -n "$(au_val "$f" aclfile)" ]; then echo "unknown aclfile"
+        elif grep -qE '^[[:space:]]*user[[:space:]]+default[[:space:]]' "$f" 2>/dev/null &&
+             ! grep -qE '^[[:space:]]*user[[:space:]]+default[[:space:]].*[[:space:]]nopass' "$f" 2>/dev/null; then echo "on acl-user"
+        elif [ "$(au_val "$f" protected-mode)" = no ]; then echo "off no-password protected-mode-off"
+        else echo "unknown no-password protected-mode"
+        fi
+        return
+    done
+    if [ "${au_unread:-0}" = 1 ]; then echo "unknown config-unreadable"; else echo "unknown config-not-found"; fi
+}
+if [ "${FV_AUTH:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
+    for p in /proc/[0-9]*; do
+        set -f   # the command line is split into words, never expanded as a pattern
+        [ -r "$p/cmdline" ] || continue
+        # a process in a container reads its own files: it is not judged by the host's
+        grep -qsE 'docker|kubepods|containerd|libpod|lxc' "$p/cgroup" && continue
+        cl=$(tr '\000' ' ' 2>/dev/null < "$p/cmdline" | head -c 4000)
+        [ -n "$cl" ] || continue
+        # shellcheck disable=SC2086
+        set -- $cl
+        a0=${1##*/}
+        x=$(readlink "$p/exe" 2>/dev/null); [ -n "$x" ] || x=-
+        au_unread=0
+        case "$a0" in
+            redis-server*)
+                pt=${2##*:}; case "$pt" in ''|*[!0-9]*) pt=6379 ;; esac
+                v=$(au_redis "$pt")
+                printf 'A\tredis\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+            memcached)
+                case " $cl " in *" -S "*|*" --enable-sasl "*) v="on sasl" ;; *) v="off no-sasl" ;; esac
+                printf 'A\tmemcached\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+            mongod)
+                v=""; cf=""
+                while [ $# -gt 0 ]; do
+                    case "$1" in
+                        --auth) v="on auth-option" ;;
+                        --noauth) v="off noauth-option" ;;
+                        -f|--config) cf=$2 ;;
+                        --config=*) cf=${1#--config=} ;;
+                    esac
+                    shift
+                done
+                if [ -z "$v" ] && [ -n "$cf" ]; then
+                    if ! [ -r "$cf" ]; then v="unknown config-unreadable"
+                    elif grep -qE '^[[:space:]]*authorization[[:space:]]*:[[:space:]]*"?enabled' "$cf" ||
+                         grep -qE '^[[:space:]]*auth[[:space:]]*=[[:space:]]*true' "$cf"; then v="on authorization-enabled"
+                    elif grep -qE '^[[:space:]]*keyFile[[:space:]]*:' "$cf"; then v="on keyfile"
+                    else v="off authorization-not-enabled"
+                    fi
+                fi
+                [ -n "$v" ] || v="off authorization-not-enabled"
+                printf 'A\tmongodb\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+            dockerd)
+                tcp=0; tls=0
+                case " $cl " in *" -H tcp://"*|*" -H=tcp://"*|*" --host tcp://"*|*" --host=tcp://"*) tcp=1 ;; esac
+                case " $cl " in *" --tlsverify "*|*" --tlsverify=true "*) tls=1 ;; esac
+                if [ -r /etc/docker/daemon.json ]; then
+                    grep -qs '"tcp://' /etc/docker/daemon.json && tcp=1
+                    grep -qsE '"tlsverify"[[:space:]]*:[[:space:]]*true' /etc/docker/daemon.json && tls=1
+                fi
+                if [ "$tcp" = 1 ] && [ "$tls" = 1 ]; then printf 'A\tdocker-api\ton\t%s\ttlsverify\n' "$x"
+                elif [ "$tcp" = 1 ]; then printf 'A\tdocker-api\toff\t%s\ttcp-without-tlsverify\n' "$x"
+                fi ;;
+            java)
+                case " $cl " in *org.elasticsearch.bootstrap*) ;; *) continue ;; esac
+                cd=/etc/elasticsearch
+                for w in $cl; do case "$w" in -Des.path.conf=*) cd=${w#-Des.path.conf=} ;; esac; done
+                f=$cd/elasticsearch.yml
+                if ! [ -r "$f" ]; then v="unknown config-unreadable"
+                else
+                    s=$(au_val "$f" 'xpack\.security\.enabled')
+                    case "$s" in true) v="on xpack-security" ;; false) v="off xpack-security-disabled" ;;
+                                 *) v="unknown xpack-security-unset" ;; esac
+                fi
+                printf 'A\telasticsearch\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+        esac
+    done | awk '!s[$0]++' | head -n 200
 fi
 
 # ------------------------------------------------------------------ language ecosystems (opt-in)
