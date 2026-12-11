@@ -187,3 +187,73 @@ class FindingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WebrootTest(unittest.TestCase):
+    """Files nobody meant to publish, in what nginx serves (FV-EXPOSURE-WEBROOT-*)."""
+    NGINX = "S\ttcp\t0.0.0.0\t443\t/usr/sbin/nginx\tnginx\tnginx-core"
+
+    def setUp(self):
+        self.tmp = TempDir()
+        self.db = make_db(self.tmp.__enter__())
+        config.apply(self.db, {"hosts": [{"id": "syn-na"}]}, HUMAN)
+
+    def tearDown(self):
+        self.tmp.__exit__(None, None, None)
+
+    def findings(self, records, roots="/srv/sites/a"):
+        lines = [f"M\tfact.nginx.roots\t{roots}", "M\tfact.nginx.conf_files\t2", "M\tfact.nginx.upstreams\t"] + records
+        return run(self.db, lines, [self.NGINX])
+
+    def test_served_files(self):
+        f = self.findings(["A\twebroot-env\toff\t/srv/sites/a/.env\tdotfiles-served",
+                           "A\twebroot-dump\toff\t/srv/sites/a/wp-content/backup.sql\tserved",
+                           "A\twebroot-git\ton\t/srv/sites/a/.git\tdotfiles-denied"])
+        env = f["FV-EXPOSURE-WEBROOT-ENV"]
+        e = loads(env["explanation"])
+        self.assertEqual((env["verdict"], e["reachability"]["state"]), ("affected", "reachable"))
+        self.assertIn("anyone can request .env", e["reachability"]["why"])
+        self.assertEqual(loads(env["remediation"])["action"], "remove-file")
+        self.assertEqual(loads(f["FV-EXPOSURE-WEBROOT-DUMP"]["explanation"])["reachability"]["state"], "reachable")
+        self.assertNotIn("FV-EXPOSURE-WEBROOT-GIT", f)            # every server block refuses dot files
+
+    def test_not_served(self):
+        f = self.findings(["A\twebroot-dump\toff\t/srv/old/backup.sql\tserved"])
+        e = loads(f["FV-EXPOSURE-WEBROOT-DUMP"]["explanation"])["reachability"]
+        self.assertEqual(e["state"], "unreachable")
+        self.assertIn("no document root nginx serves contains it", e["why"])
+
+
+class DotfileRuleTest(unittest.TestCase):
+    """The collector's reading of nginx server blocks: which roots refuse names starting with a dot."""
+    CONF = """
+server {
+    listen 80;
+    root /srv/a;
+    location / { try_files $uri /index.php; }
+}
+server {
+    listen 8080;
+    root "/srv/b/";
+    location ~ /\\.(?!well-known) { deny all; }
+}
+server { listen 8081; root /srv/a; location ^~ /. { return 404; } }
+upstream x { server 127.0.0.1:9000; }
+server { root /srv/c; location ~ /\\.ht { deny all; } }
+"""
+
+    def test_rule_per_root(self):
+        col = os.path.join(os.path.dirname(__file__), "..", "fleetvuln", "collectors", "collect.sh")
+        with open(col) as f:
+            src = f.read()
+        start = src.index('NGDOT="$NGDOT\n$(printf') + len('NGDOT="$NGDOT\n$(')
+        pipeline = src[start:src.index("')\"", start) + 1]
+        shells = [s.split() for s in ("dash", "bash", "busybox sh") if shutil.which(s.split()[0])] or [["sh"]]
+        for sh in shells:
+            r = subprocess.run(sh + ["-c", 'body=$(cat)\n' + pipeline + "\n"], input=self.CONF, capture_output=True,
+                               text=True, timeout=30)
+            with self.subTest(sh=sh[0]):
+                self.assertEqual(r.stderr, "")
+                # /srv/c denies .ht only, which leaves .git and .env open
+                self.assertEqual(sorted(r.stdout.split("\n")[:-1]),
+                                 ["/srv/a deny", "/srv/a open", "/srv/b deny", "/srv/c open"])

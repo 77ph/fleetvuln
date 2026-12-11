@@ -185,6 +185,38 @@ public listener of the same runtime on another port is `unverified`.
 Containers are not checked yet: a process in a container reads its own files. Default passwords (Grafana's
 admin/admin) need the collector to compare a secret with a constant on the host, so they are a separate decision.
 
+## Files nobody meant to publish
+
+The second way in that needs no CVE is a file left where the web server serves it: a git checkout, a `.env`, a
+database dump, an editor's copy of `wp-config.php`. The collector looks two levels deep into every document root nginx
+serves (`nginx.roots`). It sends the path and fixed words only, and reads no file, except a phpinfo candidate for the
+call:
+
+| Finding | Found |
+|---|---|
+| `FV-EXPOSURE-WEBROOT-GIT` | `.git` with a `HEAD` |
+| `FV-EXPOSURE-WEBROOT-ENV` | `.env`, `.env.local`, `.env.production` and similar (not `.env.example`) |
+| `FV-EXPOSURE-WEBROOT-DUMP` | `*.sql`, `*.sql.gz` (and other compressed forms), `*.dump` |
+| `FV-EXPOSURE-WEBROOT-BACKUP` | `*.bak`, `*.old`, `*.orig`, `*.save`, `*.swp`, `*~` |
+| `FV-EXPOSURE-WEBROOT-ARCHIVE` | `*.zip`, `*.tar.gz` and the like at the top of the root (deeper ones are usually downloads) |
+| `FV-EXPOSURE-WEBROOT-PHPINFO` | `info.php`, `phpinfo.php` and similar names that call `phpinfo()` |
+| `FV-EXPOSURE-WEBROOT-ADMINER` | `adminer*.php` |
+
+`node_modules/` and `vendor/` are skipped, and at most 50 files a root are reported.
+
+For `.git` and `.env` the collector also reads whether the server blocks that declare the root refuse names starting
+with a dot:
+- the rule counts when a location for `/.` or `/\.` alone, or followed by `(?!...)`, `*` or `.*`, denies all or
+  returns 403 or 404 (`/\.ht` refuses only `.htaccess`, so it does not count);
+- if every such block refuses them, the file is `on` and nothing is reported;
+- if only some do, it is `unknown`.
+
+Reachability comes from the web listener and the document roots, like an application's files:
+- `reachable` when a public nginx serves the directory;
+- `unreachable` when no root nginx serves contains it.
+
+The remediation is `remove-file`.
+
 ## What the collector reads
 
 | Fact | Used for |
@@ -197,6 +229,7 @@ admin/admin) need the collector to compare a secret with a constant on the host,
 | `kmod.*` | network kernel modules: loaded, built in, loadable, blocked or absent |
 | dependency lock files (`F` blocks) | Packagist and npm packages installed under site roots |
 | running containers (`K` blocks) | each container's packages, published ports and networks |
+| published files (`A webroot-*` records) | repositories, environment files, dumps, backups, archives, phpinfo and Adminer in what nginx serves |
 | authentication checks (`A` records) | whether datastores (Redis, memcached, MongoDB, Elasticsearch), control APIs (Docker, kubelet) and admin interfaces (Grafana, Jenkins, Prometheus, Jupyter) require authentication |
 
 Run the collector as root (or through sudo) so listeners are attributed to processes. Without root, services are

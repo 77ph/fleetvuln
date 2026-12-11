@@ -288,6 +288,26 @@ def reach_state(host, comp, vuln) -> tuple:
     return "unreachable", "does not listen on a public address"
 
 
+def _webroot_reach(host, comp, src: str) -> tuple:
+    """A file nobody meant to publish, in a directory nginx serves: reached when a public web listener serves it."""
+    data = _data()
+    path = comp["path"] or ""
+    e = host_exposure(host["facts"])
+    if e["derived"] == "unknown":
+        return "unverified", f"{path}, on an internet-facing host (listeners not collected)"
+    cands = [x for x in e["listeners"] if x["reach"] == "public" or (src == "label" and x["reach"] == "private")]
+    anon = [x for x in cands if not (x.get("exe") or x.get("process") or x.get("package"))]
+    web = [x for x in cands if (x.get("proto") == "tcp" or x.get("port") == 443) and (
+        _listener_names(x) & set(data.get("web_servers") or []) or (x in anon and x.get("port") in
+                                                                       set(data.get("web_ports") or [])))]
+    if not web:
+        return "unreachable", f"{path}, but no public web listener serves it"
+    off = _not_served(host, path, web)
+    if off:
+        return "unreachable", f"{path}, but {off}"
+    return "reachable", f"anyone can request {path.rsplit('/', 1)[-1]}: nginx serves its directory ({describe(web[0])})"
+
+
 _RUNTIMES = {"java", "python", "node", "nodejs", "ruby", "perl", "php"}
 
 
@@ -295,6 +315,8 @@ def _exposure_reach(host, comp, src: str) -> tuple:
     """A service that may answer without authentication (noauth.py): reached when it listens on a public address."""
     from . import noauth
     s = noauth.services().get(comp["name"]) or {}
+    if s.get("where") == "webroot":
+        return _webroot_reach(host, comp, src)
     names = {n.lower() for n in s.get("names") or []} | {comp["name"].lower()}
     ports = set(s.get("ports") or [])
     path = comp["path"] or ""

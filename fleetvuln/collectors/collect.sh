@@ -40,6 +40,7 @@
 #         FV_GLOBALS=0      do not list globally installed tools (npm -g, pipx, pip --user, cargo install)
 #         FV_AUDITABLE=0    do not read the dependency lists Rust programs built with cargo auditable carry
 #         FV_AUTH=0         do not check whether datastores and control APIs require authentication
+#         FV_WEBROOT=0      do not look for repositories, dumps and backups in what nginx serves
 
 FV_VERSION=1
 LC_ALL=C
@@ -364,6 +365,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGPROXY=""
     NGROOTS=""
     NGSERVED=""
+    NGDOT=""
     for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
         [ -r "$c" ] || continue
         d=${c%/*}
@@ -416,6 +418,29 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
             NGPROXY="$NGPROXY $(ng_pass "${k}_pass" "$body" | tr '\n' ' ')"
         done
         printf '%s\n' "$body" | grep -qE '(^|[[:space:];])fastcgi_pass[[:space:]]' && NGUP="$NGUP fastcgi"
+        # files whose name starts with a dot (.git, .env): does a server block refuse them all (a location for /. or
+        # /\. alone, or followed by (?!...), * or .*, that denies all or returns 403/404; /\.ht refuses only .ht*)?
+        # 'ROOT deny|open' for each root a server block declares
+        NGDOT="$NGDOT
+$(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
+            { t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t) }
+            t == "" { next }
+            t == "{" { d++; if (pend == "server") { n++; sd[d] = n }
+                       if (pend == "dot") dl = d
+                       pend = ""; st = ""; next }
+            t == "}" { if (dl == d) dl = 0; d--; st = ""; next }
+            t == ";" { if (dl && (st ~ /^deny[[:space:]]+all$/ || st ~ /^return[[:space:]]+40[34]/)) den[cur] = 1
+                       if (cur && st ~ /^root[[:space:]]+[^$[:space:]]+$/) { v = st; sub(/^root[[:space:]]+/, "", v)
+                           gsub(/["\047]/, "", v); sub(/\/+$/, "", v); rt[cur] = rt[cur] " " (v == "" ? "/" : v) }
+                       st = ""; pend = ""; next }
+            { st = (st == "" ? t : st " " t)
+              if (st == "server") pend = "server"
+              else if (st ~ /^location[[:space:]]/) { c = split(st, q, /[[:space:]]+/); gsub(/["\047]/, "", q[c])
+                  pend = (q[c] ~ /^\^?\/(\\)?\.($|\(\?!|\.?\*)/) ? "dot" : "" }
+              else pend = "" }
+            { cur = 0; for (i = d; 0 < i; i--) if (i in sd) { cur = sd[i]; break } }
+            END { for (i = 1; i <= n; i++) { c = split(rt[i], w, " ")
+                      for (j = 1; j <= c; j++) print w[j], (i in den ? "deny" : "open") } }')"
     done
     if [ -n "$NGDIRS" ]; then
         meta fact.nginx.conf_dirs "${NGDIRS# }"
@@ -426,6 +451,43 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         # where it forwards requests (proxy, grpc, uwsgi, scgi): which local services and containers it exposes
         meta fact.nginx.roots "$(printf '%s\n' $NGSERVED | awk 'NF && !s[$0]++' | head -n 300 | tr '\n' ' ' | sed 's/ $//')"
         meta fact.nginx.proxy "$(printf '%s\n' $NGPROXY | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"
+    fi
+
+    # files nobody meant to publish, in what nginx serves: a repository, an environment file, a database dump, a
+    # backup or editor copy, a site archive, a phpinfo page, Adminer. Names only: no file is read except a phpinfo
+    # candidate, for the call. Two levels deep, at most 50 a root.
+    #   A webroot-<kind> <off|unknown|on> <path> <why>   (dot files: on when every server block refuses them)
+    if [ "${FV_WEBROOT:-1}" = 1 ]; then
+        for r in $(printf '%s\n' $NGSERVED | awk 'NF && !s[$0]++' | head -n 100); do
+            case "$r" in variable|/|/usr|/usr/*|/etc|/etc/*|/bin|/sbin|/lib*|/proc*|/sys*|/dev*|/var|/var/lib*|/home|/root|/opt|/srv|/tmp|/run*) continue ;; esac
+            [ -d "$r" ] && ! [ -L "$r" ] || continue
+            # the server blocks that declare this root: do they all refuse dot files?
+            case "$(printf '%s\n' "$NGDOT" | awk -v r="$r" '$1 == r { s[$2] = 1 }
+                    END { if (("deny" in s) && ("open" in s)) print "mixed"; else if ("deny" in s) print "deny"; else print "open" }')" in
+                deny) dot="on dotfiles-denied" ;; mixed) dot="unknown dotfiles-denied-in-some" ;; *) dot="off dotfiles-served" ;;
+            esac
+            for dir in "$r" "$r"/*/; do
+                dir=${dir%/}
+                [ -d "$dir" ] && ! [ -L "$dir" ] || continue
+                case "${dir##*/}" in node_modules|vendor|.git) [ "$dir" = "$r" ] || continue ;; esac
+                for f in "$dir"/* "$dir"/.[!.]*; do
+                    [ -e "$f" ] && ! [ -L "$f" ] || continue
+                    b=${f##*/}; k=""
+                    case "$b" in
+                        .git) [ -f "$f/HEAD" ] && k=git ;;
+                        .env|.env.local|.env.prod*|.env.dev*|.env.stag*|.env.test|.env.backup|.env.bak|.env.old) [ -f "$f" ] && k=env ;;
+                        *.sql|*.sql.gz|*.sql.bz2|*.sql.xz|*.sql.zip|*.dump) [ -f "$f" ] && k=dump ;;
+                        *.bak|*.old|*.orig|*.save|*.swp|*.swo|*~) [ -f "$f" ] && k=backup ;;
+                        *.zip|*.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tar.xz|*.7z|*.rar) [ -f "$f" ] && [ "$dir" = "$r" ] && k=archive ;;
+                        phpinfo.php|info.php|php_info.php|pi.php|i.php|test.php) [ -f "$f" ] && grep -qs 'phpinfo[[:space:]]*(' "$f" && k=phpinfo ;;
+                        adminer*.php) [ -f "$f" ] && k=adminer ;;
+                    esac
+                    [ -n "$k" ] || continue
+                    case "$k" in git|env) v=$dot ;; *) v="off served" ;; esac
+                    printf 'A\twebroot-%s\t%s\t%s\t%s\n' "$k" "${v%% *}" "$f" "${v#* }"
+                done
+            done | head -n 50
+        done
     fi
 
     # a proxy URL (one per line on stdin) as host:port, unix:path, 'variable' (the host is set at run time) or

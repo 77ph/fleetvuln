@@ -723,12 +723,14 @@ class Correlator:
             ev.verdict = AFFECTED
         elif state == "unknown":
             ev.verdict, ev.confidence = POSSIBLY, "low"
-            ev.notes.append("whether it requires authentication could not be read: counted as possibly open")
-        ev.checks.append({"check": "authentication", "result": state, "evidence": why or "-"})
+            ev.notes.append("whether it is open could not be read: counted as possibly open")
+        ev.checks.append({"check": "published file" if comp["name"].startswith("webroot-") else "authentication",
+                          "result": state, "evidence": why or "-"})
         fix = (loads(rows[0]["meta"], {}) or {}).get("fix") if "meta" in rows[0].keys() else None
         if ev.verdict != NOT_AFFECTED:
-            ev.remediation = {"action": "configure", "component": comp["name"], "path": comp["path"],
-                              "note": fix or "turn authentication on"}
+            webroot = (noauth.services().get(comp["name"]) or {}).get("where") == "webroot"
+            ev.remediation = {"action": "remove-file" if webroot else "configure", "component": comp["name"],
+                              "path": comp["path"], "note": fix or "turn authentication on"}
         return ev
 
     def _subsystem_gate(self, ctx: HostContext, comp, vid: str, ev: Evaluation) -> None:
