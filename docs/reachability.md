@@ -241,11 +241,38 @@ A remote entry plus one of the ways to root is `remote-to-root`, the same as an 
 escalation CVE. "Beyond the host" is added to the path's story; it does not change its priority. An entry is also a
 service that answers without authentication (`FV-EXPOSURE-*`), not only a CVE.
 
+## The host firewall
+
+A service that listens on a public address but sits behind the host's own firewall is not reached from the
+internet. As root, the collector sends the filter table as `iptables-save` and `ip6tables-save` print it. That covers
+the legacy and nft back ends, so ufw and Docker rules are included. It reads the table only when the kernel already
+has it loaded, because reading would otherwise load it. If no netfilter table is loaded for a family, nothing filters
+that family (`firewall.v4` or `firewall.v6` is `none`).
+
+`fleetvuln/firewall.py` follows the INPUT chain, including its jumps into user chains, for one packet: a new TCP or
+UDP connection to the listening port, from an internet address, not on loopback. Each rule matches, may match or
+cannot. The port is:
+- **`filtered`** when every outcome is DROP, REJECT or a DROP policy. Such a listener's reach becomes `filtered`, and
+  a finding on it is `unreachable` ("the host firewall drops new connections to it");
+- **`open`** when any outcome accepts it. A rule limited to some sources still counts, because the attacker may be
+  among them;
+- **`unknown`** when the reader meets something it does not understand: an unknown target, a loop, a table cut short.
+  The listener keeps its reach.
+
+A dual-stack listener is `filtered` only if both families drop it.
+
+Not judged:
+- ports that Docker (`docker-proxy`) or kube-proxy publish, because that traffic is DNATed through FORWARD and never
+  reaches INPUT;
+- native nftables tables (firewalld, hand-written nft configurations), which are not read yet. A base chain there can
+  only drop more, so it never makes a port read as `filtered` open.
+
 ## What the collector reads
 
 | Fact | Used for |
 |---|---|
 | `exposure.listeners` (address, port, executable, process, package, user) | entry: who listens where, as whom |
+| `exposure.listeners[].firewall`, `firewall.v4`, `firewall.v6` | the host firewall: is a listening port dropped |
 | `exposure.users` (`U` records), `cloud` | after the entry: what a foothold as that user gets |
 | `nginx.upstreams`, `nginx.fastcgi`, `php.fpm_pools` | hand-off: which PHP branch nginx reaches |
 | `nginx.proxy` | hand-off: the addresses nginx forwards to (upstream names resolved; `variable` when set at run time) |

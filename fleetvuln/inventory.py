@@ -155,6 +155,26 @@ GLOBAL_INSTALLS = ("npm-global", "pipx", "pip-user", "cargo-install")
 _CTR_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
+def _split_rulesets(lines: list) -> tuple:
+    """Lines outside 'R begin iptables <family> ... R end', and {family: the lines of its filter table}."""
+    rest, out, cur = [], {}, None
+    for line in lines:
+        if line.startswith("R\t"):
+            f = line.split("\t")
+            if f[1:3] == ["begin", "iptables"] and len(f) > 3 and f[3] in ("4", "6"):
+                cur = int(f[3])
+                out[cur] = []
+            elif f[1:2] == ["end"]:
+                cur = None
+            continue
+        if cur is not None:
+            if line.startswith("X\t") and len(out[cur]) < 40000:
+                out[cur].append(line[2:])
+            continue
+        rest.append(line)
+    return rest, out
+
+
 def _split_containers(lines: list) -> tuple:
     """Host lines, and the 'K begin ... K end' blocks of running containers (collectors since 0.1.x)."""
     top, blocks, cur = [], [], None
@@ -208,6 +228,7 @@ def parse_collector_output(text: str) -> dict:
     lines, blocks = _split_containers(lines)
     from . import lockfiles
     lines, locks = lockfiles.split(lines)
+    lines, rulesets = _split_rulesets(lines)
     containers, bad = [], []
     for b in blocks[:MAX_CONTAINERS]:
         head = _container_head(b["head"])
@@ -299,6 +320,18 @@ def parse_collector_output(text: str) -> dict:
     if auth:
         from . import noauth
         comps.extend(noauth.merge(auth))
+    if rulesets or any(meta.get(f"fact.firewall.v{f}") == "none" for f in (4, 6)):
+        from . import firewall
+        absent = {f for f in (4, 6) if meta.get(f"fact.firewall.v{f}") == "none"}
+        parsed = {f: firewall.parse(r) for f, r in rulesets.items()}
+        for fam, fw in parsed.items():
+            if fw is None:
+                warnings.append(f"firewall: the IPv{fam} filter table could not be read (cut short?)")
+        parsed = {f: fw for f, fw in parsed.items() if fw is not None}
+        for x in listeners:
+            st = firewall.listener_state(x, parsed, absent)
+            if st:
+                x["firewall"] = st
     for lk in locks:
         found, warns = lockfiles.components(lk)
         comps.extend(found)
@@ -613,7 +646,7 @@ def resolve_host_id(db: Database, manifest: dict, host_id: Optional[str] = None)
 
 # what a push collector (inventory-only token) may assert about its host: observations, not decisions
 PUSH_FACTS_ALLOWED = {"container", "cloud"}
-PUSH_FACT_PREFIXES_ALLOWED = ("kmod.", "nginx.", "php.", "apps.")  # observations of the host's own state
+PUSH_FACT_PREFIXES_ALLOWED = ("kmod.", "nginx.", "php.", "apps.", "firewall.")  # observations of the host's own state
 
 
 def restrict_push_manifest(manifest: dict) -> dict:
@@ -661,7 +694,8 @@ def _clean_exposure(exp) -> Optional[dict]:
             continue
         out.append({"proto": str(x.get("proto") or "")[:8], "address": str(x.get("address") or "")[:64], "port": port,
                     "exe": str(x.get("exe") or "")[:MAX_FIELD], "process": str(x.get("process") or "")[:64],
-                    "package": str(x.get("package") or "")[:200], "user": str(x.get("user") or "")[:64]})
+                    "package": str(x.get("package") or "")[:200], "user": str(x.get("user") or "")[:64],
+                    "firewall": x.get("firewall") if x.get("firewall") in ("filtered", "open", "unknown") else ""})
     addrs = exp.get("addresses") if isinstance(exp.get("addresses"), list) else []
     users = {}
     for name, u in list((exp.get("users") or {}).items())[:MAX_USERS] if isinstance(exp.get("users"), dict) else []:
@@ -721,7 +755,7 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
         facts = loads(old["facts"], {}) if old else {}
         exp = _clean_exposure(manifest.get("exposure"))
         if exp is not None:  # a collector that reports exposure reports all of it: drop what it no longer sees
-            facts = {k: v for k, v in facts.items() if not k.startswith(("kmod.", "nginx.", "php.", "apps."))
+            facts = {k: v for k, v in facts.items() if not k.startswith(("kmod.", "nginx.", "php.", "apps.", "firewall."))
                      and k != "cloud"}
             facts["exposure"] = dict(exp, at=now())
         elif manifest.get("collector"):
