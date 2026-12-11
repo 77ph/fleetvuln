@@ -74,6 +74,8 @@ def _host_exposure(f) -> dict:
     for x in exp.get("listeners") or []:
         s = scope(x.get("address", ""))
         reach = widest if s == "any" else s
+        if x.get("firewall") == "filtered" and reach in ("public", "private"):
+            reach = "filtered"   # the host firewall drops new connections to it (firewall.py)
         out.append(dict(x, reach=reach))
     public = [x for x in out if x["reach"] == "public"]
     private = [x for x in out if x["reach"] == "private"]
@@ -249,7 +251,10 @@ def reach_state(host, comp, vuln) -> tuple:
     # a label saying internet covers NAT and port forwarding the host cannot see: private listeners count too
     cands = [x for x in e["listeners"] if x["reach"] == "public" or (src == "label" and x["reach"] == "private")]
     if not cands:
-        return "unreachable", "nothing listens on a public address"
+        dropped = [x for x in e["listeners"] if x["reach"] == "filtered"]
+        return "unreachable", "nothing listens on a public address" + (
+            f" (the host firewall drops new connections to {len(dropped)} listening port(s), e.g. "
+            f"{describe(dropped[0])})" if dropped else "")
     own = listeners_of({"listeners": cands}, names, comp["name"])
     path = (comp["path"] or "") if "path" in comp.keys() else ""
     own += [x for x in cands if path and (x.get("exe") or "").replace(" (deleted)", "") == path and x not in own]
@@ -285,7 +290,18 @@ def reach_state(host, comp, vuln) -> tuple:
     if web and _matches(names, parsers):
         return "conditional", ("parses files a web application may hand it (uploads, imports, fetched URLs): "
                                "reachable only if the application routes attacker input to it")
+    dropped = _firewalled(e, names, comp["name"], path)
+    if dropped:
+        return "unreachable", f"listens on {describe(dropped[0])}, but the host firewall drops new connections to it"
     return "unreachable", "does not listen on a public address"
+
+
+def _firewalled(e: dict, names: set, package: Optional[str], path: str) -> list:
+    """A component's own listeners that the host firewall closes."""
+    filt = {"listeners": [x for x in e["listeners"] if x["reach"] == "filtered"]}
+    own = listeners_of(filt, names, package)
+    return own + [x for x in filt["listeners"] if path and (x.get("exe") or "").replace(" (deleted)", "") == path
+                  and x not in own]
 
 
 def _webroot_reach(host, comp, src: str) -> tuple:
@@ -342,6 +358,10 @@ def _exposure_reach(host, comp, src: str) -> tuple:
     if anon:
         return "unverified", (f"a public listener on a port {comp['name']} uses is not attributed (collector without "
                               f"root): {describe(anon[0])}")
+    dropped = _firewalled(e, names - _RUNTIMES, None, path)
+    if dropped:
+        return "unreachable", (f"{comp['name']} listens on {describe(dropped[0])}, but the host firewall drops new "
+                               "connections to it: open to whoever is already on the host")
     return "unreachable", (f"{comp['name']} listens on no public address: open to whoever is already on the host or "
                            "its network, or reaches it through an application there (request forgery)")
 

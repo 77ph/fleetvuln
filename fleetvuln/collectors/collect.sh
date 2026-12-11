@@ -41,6 +41,7 @@
 #         FV_AUDITABLE=0    do not read the dependency lists Rust programs built with cargo auditable carry
 #         FV_AUTH=0         do not check whether datastores and control APIs require authentication
 #         FV_WEBROOT=0      do not look for repositories, dumps and backups in what nginx serves
+#         FV_FIREWALL=0     do not read the host firewall's filter table (iptables-save)
 
 FV_VERSION=1
 LC_ALL=C
@@ -243,6 +244,7 @@ fi
 # collector user's), the state of kernel modules that unprivileged sockets autoload, and the features a
 # web server's configuration enables.  Reads only: ss/netstat output, /proc, /sys, configuration files.
 #   S <tcp|udp> <address> <port> <executable|-> <process name|-> <package owning the executable|-> <user|->
+#   R begin iptables <4|6> ... R end   the firewall's filter table, line by line as 'X <line>'
 #   U <user> <uid> <what>   what a foothold as that user gets (fixed words; names of files are never sent)
 fh_ppids() {   # "parent pid name" for every process (a function: bash before 4.3 misparses ')' inside $(...))
     for st in /proc/[0-9]*/stat; do
@@ -381,6 +383,22 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         printf 'S\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$net" "$addr" "$port" "$exe" "$name" "$own" "$un"
     done
     for un in $(printf '%s\n' $FHUSERS | awk '!s[$0]++' | head -n 50); do fh_user "$un"; done; }
+
+    # the host firewall's filter table as iptables-save prints it (legacy and nft back ends: ufw and Docker rules too);
+    # the server works out which listening ports it drops. Only as root, and only when the kernel already has the
+    # tables (otherwise reading them would load them); 'none' when no netfilter table is loaded for a family.
+    #   R begin iptables <4|6> / X <line> / R end
+    if [ "$(id -u 2>/dev/null)" = 0 ] && [ "$IN_CONTAINER" = 0 ] && [ "${FV_FIREWALL:-1}" = 1 ]; then
+        for fam in 4 6; do
+            if [ "$fam" = 4 ]; then sv=iptables-save; mre='^(ip_tables|iptable_filter|nf_tables) '
+            else sv=ip6tables-save; mre='^(ip6_tables|ip6table_filter|nf_tables) '; fi
+            if ! grep -qsE "$mre" /proc/modules; then meta "fact.firewall.v$fam" none; continue; fi
+            have "$sv" || continue
+            printf 'R\tbegin\tiptables\t%s\n' "$fam"
+            $TMO "$sv" 2>/dev/null | sed -n '/^\*filter/,/^COMMIT/p' | head -n 20000 | tr '\t' ' ' | sed 's/^/X\t/'
+            printf 'R\tend\n'
+        done
+    fi
 
     # network kernel modules: loaded, built in, blocked ("install <m> /bin/false"; a 'blacklist' line does not
     # stop autoloading), loadable, or absent
