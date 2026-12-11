@@ -18,6 +18,8 @@
 #                                    tree), line by line as 'X <line>'
 #   F installed <names>              what is actually installed next to it (vendor/, node_modules/; '*' when
 #                                    a Rust target/ directory shows it was built here)
+#                                    (kind cargo-auditable: a Rust program's own dependency list, the hex of its
+#                                    ELF section .dep-v0; installed '*')
 #   F end
 #   K begin <name> <image> <image-id> <network-mode> <published ports> <networks> <workdir> <routing hints>
 #   ...  the lines of one running container (M os.*, P, L, F, W), read from its root filesystem
@@ -35,6 +37,7 @@
 #         FV_LOCKFILES=0    do not send dependency lock files found under site roots
 #         FV_DEVTREES=1     also send lock files from developer and CI build trees (/home, runner workspaces)
 #         FV_GLOBALS=0      do not list globally installed tools (npm -g, pipx, pip --user, cargo install)
+#         FV_AUDITABLE=0    do not read the dependency lists Rust programs built with cargo auditable carry
 
 FV_VERSION=1
 LC_ALL=C
@@ -731,6 +734,82 @@ if [ "${FV_GLOBALS:-1}" = 1 ]; then
     done
 fi
 
+# ------------------------------------------------------------------ Rust programs (cargo auditable)
+# A Rust program built with cargo auditable carries its dependency list in the ELF section .dep-v0 (zlib-compressed
+# JSON, parsed by the server). It is found through the ELF headers alone: od reads the 64-byte header, the section
+# header table and the section name table, then the section itself (at most 512 KB), sent as hex in a block
+#   F begin cargo-auditable <path> <bytes> site / X <hex> / F installed * / F end
+aud_hdr() {   # FILE -> "class endian shoff shentsize shnum shstrndx", or nothing for a file that is not ELF
+    od -An -v -tu1 -N 64 "$1" 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) b[n++] = $i }
+        function num(o, l,   i, v) { v = 0
+            for (i = l - 1; 0 <= i; i--) v = v * 256 + (b[5] == 2 ? b[o + l - 1 - i] : b[o + i])
+            return v }
+        END { if (n != 64 || b[0] != 127 || b[1] != 69 || b[2] != 76 || b[3] != 70) exit
+              o = (b[4] == 2) ? num(40, 8) : num(32, 4)
+              if (1099511627776 < o) exit
+              if (b[4] == 2) printf "2 %d %.0f %d %d %d\n", b[5], o, num(58, 2), num(60, 2), num(62, 2)
+              else if (b[4] == 1) printf "1 %d %.0f %d %d %d\n", b[5], o, num(46, 2), num(48, 2), num(50, 2) }'
+}
+aud_hex() {   # FILE PATH: the F block for FILE (reported as PATH) when it has a .dep-v0 section
+    hd=$(aud_hdr "$1")
+    [ -n "$hd" ] || return 0
+    set -- "$1" "$2" $hd
+    case "$5$6$7$8" in *[!0-9]*) return 0 ;; esac
+    [ "$5" -le 0 ] || [ "$7" -le 0 ] || [ "$7" -gt 4096 ] || [ "$8" -ge "$7" ] && return 0
+    case "$6" in 40|64) ;; *) return 0 ;; esac
+    # every section: "name-offset offset size", and the name table's offset and size first
+    secs=$(od -An -v -tu1 -j "$5" -N $(($6 * $7)) "$1" 2>/dev/null | awk -v c="$3" -v e="$4" -v ent="$6" -v k="$7" -v sx="$8" '
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        function num(o, l,   i, v) { v = 0
+            for (i = l - 1; 0 <= i; i--) v = v * 256 + (e == 2 ? b[o + l - 1 - i] : b[o + i])
+            return v }
+        END { if (n != ent * k) exit
+              for (s = 0; s < k; s++) { o = s * ent
+                  if (c == 2) { nm[s] = num(o, 4); of[s] = num(o + 24, 8); sz[s] = num(o + 32, 8) }
+                  else { nm[s] = num(o, 4); of[s] = num(o + 16, 4); sz[s] = num(o + 20, 4) } }
+              for (s = 0; s < k; s++) if (1099511627776 < of[s] || 1099511627776 < sz[s]) of[s] = sz[s] = 0
+              printf "%.0f %.0f\n", of[sx], sz[sx]
+              for (s = 0; s < k; s++) printf "%.0f %.0f %.0f\n", nm[s], of[s], sz[s] }')
+    [ -n "$secs" ] || return 0
+    st=$(printf '%s\n' "$secs" | head -n 1)
+    case "$st" in *[!0-9\ ]*) return 0 ;; esac
+    [ "${st#* }" -gt 0 ] && [ "${st#* }" -le 1048576 ] || return 0
+    # the name-table offset of ".dep-v0" (46 100 101 112 45 118 48 0), then the section with that name
+    at=$(od -An -v -tu1 -j "${st% *}" -N "${st#* }" "$1" 2>/dev/null | awk -v s="$secs" '
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        END { split("46 100 101 112 45 118 48 0", w, " ")
+              for (p = 0; p + 8 <= n; p++) { for (j = 1; j <= 8 && b[p + j - 1] == w[j]; j++) ;
+                  if (j == 9 && (p == 0 || b[p - 1] == 0)) break }
+              if (n < p + 8) exit
+              m = split(s, l, "\n"); for (i = 2; i <= m; i++) { split(l[i], f, " "); if (f[1] == p) { print f[2], f[3]; exit } } }')
+    case "$at" in ''|*[!0-9\ ]*) return 0 ;; esac
+    [ "${at#* }" -gt 0 ] && [ "${at#* }" -le 524288 ] || { warn "$2: its cargo auditable section is empty or larger than 512 KB"; return 0; }
+    printf 'F\tbegin\tcargo-auditable\t%s\t%s\tsite\n' "$2" "${at#* }"
+    od -An -v -tx1 -j "${at% *}" -N "${at#* }" "$1" 2>/dev/null | tr -d ' \n' | fold -w 128 | sed 's/^/X\t/'
+    printf '\nF\tinstalled\t*\nF\tend\n'
+}
+AUDPROCS=""
+if [ "${FV_AUDITABLE:-1}" = 1 ] && have od; then
+    # running programs (root sees every process) with their mount namespace: a process in a container is read with
+    # that container, under the path it has there
+    AUDPROCS=$(for p in /proc/[0-9]*; do
+                   x=$(readlink "$p/exe" 2>/dev/null) || continue
+                   case "$x" in /*" (deleted)") continue ;; /*) ;; *) continue ;; esac
+                   printf '%s\t%s\t%s\n' "$(readlink "$p/ns/mnt" 2>/dev/null)" "${p#/proc/}" "$x"
+               done | head -n 4000)
+    MYMNT=$(readlink /proc/self/ns/mnt 2>/dev/null)
+    # then where programs nobody packaged are installed
+    { printf '%s\n' "$AUDPROCS" | awk -F '\t' -v m="$MYMNT" '$1 == m { printf "%s\t/proc/%s/exe\n", $3, $2 }'
+      for d in /usr/local/bin /usr/local/sbin /opt/*/bin /opt/*/sbin /opt/*/*/bin /usr/local/*/bin /srv/*/bin \
+               /root/.cargo/bin /home/*/.cargo/bin $FV_EXTRA_DIRS; do
+          [ -d "$d" ] || continue
+          for x in "$d"/*; do [ -f "$x" ] && [ -x "$x" ] && printf '%s\t%s\n' "$x" "$x"; done
+      done | head -n 4000
+    } | awk -F '\t' '!s[$1]++' | head -n 3000 | while IFS="$TAB" read -r x src; do
+        aud_hex "$src" "$x"
+    done
+fi
+
 # ------------------------------------------------------------------ language ecosystems (opt-in)
 if [ "${FV_ECOSYSTEMS:-0}" = 1 ]; then
     for d in /usr/lib/python3*/site-packages /usr/lib/python3/dist-packages /usr/local/lib/python3*/site-packages \
@@ -980,6 +1059,12 @@ if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
                     printf 'L\tPyPI\t%s\t%s\t%s\n' "${b%%-[0-9]*}" "${b#*-}" "${sp#"$R"}"
                 done
             done
+            # Rust programs built with cargo auditable that run in it, under their paths there
+            if [ -n "$AUDPROCS" ] && [ -n "$R" ]; then
+                cmnt=$(readlink "/proc/$cpid/ns/mnt" 2>/dev/null)
+                [ -n "$cmnt" ] && printf '%s\n' "$AUDPROCS" | awk -F '\t' -v m="$cmnt" '$1 == m && !s[$3]++ { print $2 "\t" $3 }' |
+                    head -n 50 | while IFS="$TAB" read -r ap ax; do aud_hex "/proc/$ap/exe" "$ax"; done
+            fi
             # rpm: querying a database can create lock files beside it, so the container's database is copied to a
             # temporary directory on the host and the host's rpm reads the copy; nothing is written to the container
             rdb=""
