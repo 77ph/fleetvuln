@@ -1,0 +1,67 @@
+{
+  "_comment": "Services that answer anyone who connects unless authentication is turned on (docs/reachability.md, 'Exposed without authentication'). The collector reports, per running instance, whether authentication is on, off or unknown (record A) and fixed words saying why; each service here is one finding without a CVE, id FV-EXPOSURE-*, scored by its vector like any advisory. 'why' explains the collector's words. A change here is detected like any data-table change.",
+  "services": {
+    "redis": {
+      "id": "FV-EXPOSURE-REDIS",
+      "summary": "Redis answers without authentication: anyone who reaches its port reads and writes every key, and CONFIG SET / MODULE LOAD lead to code execution on the host.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "names": ["redis-server", "redis"],
+      "ports": [6379],
+      "fix": "set requirepass or ACL users with passwords (and protected-mode yes), and bind it to the addresses that need it"
+    },
+    "memcached": {
+      "id": "FV-EXPOSURE-MEMCACHED",
+      "summary": "memcached answers without authentication: anyone who reaches its port reads and overwrites cached data (sessions, tokens), and a public UDP port amplifies reflection attacks.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "names": ["memcached"],
+      "ports": [11211],
+      "fix": "bind it to loopback or a private address (-l), disable UDP (-U 0), or turn on SASL (-S)"
+    },
+    "mongodb": {
+      "id": "FV-EXPOSURE-MONGODB",
+      "summary": "MongoDB answers without authentication: anyone who reaches its port reads, changes and deletes every database.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "names": ["mongod", "mongodb"],
+      "ports": [27017],
+      "fix": "set security.authorization: enabled with users, and bind it to the addresses that need it"
+    },
+    "elasticsearch": {
+      "id": "FV-EXPOSURE-ELASTICSEARCH",
+      "summary": "Elasticsearch answers without authentication: anyone who reaches its port reads, changes and deletes every index.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "names": ["elasticsearch", "java"],
+      "ports": [9200, 9300],
+      "fix": "set xpack.security.enabled: true with users and TLS (the default since 8.0), and bind it to the addresses that need it"
+    },
+    "docker-api": {
+      "id": "FV-EXPOSURE-DOCKER-API",
+      "summary": "The Docker API listens on TCP without client certificates: anyone who reaches it starts a privileged container that mounts the host's filesystem, which is root on the host.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+      "names": ["dockerd"],
+      "ports": [2375, 2376],
+      "fix": "remove the tcp:// host, or require client certificates (tlsverify with tlscacert); reach it over SSH instead"
+    }
+  },
+  "why": {
+    "requirepass": "a password is set (requirepass)",
+    "acl-user": "the default user has a password (ACL)",
+    "aclfile": "users come from an ACL file, which is not read",
+    "no-password": "no password is set",
+    "protected-mode": "protected mode is on: it refuses clients from other addresses only on some versions and bind settings",
+    "protected-mode-off": "protected mode is off",
+    "config-not-found": "its configuration file was not found",
+    "config-unreadable": "its configuration file is not readable (collector without root?)",
+    "sasl": "SASL authentication is on (-S)",
+    "no-sasl": "SASL authentication is off (no -S)",
+    "auth-option": "started with --auth",
+    "noauth-option": "started with --noauth",
+    "authorization-enabled": "security.authorization is enabled",
+    "authorization-not-enabled": "security.authorization is not enabled (off by default)",
+    "keyfile": "a keyFile is set, which turns authorization on",
+    "xpack-security": "xpack.security.enabled is true",
+    "xpack-security-disabled": "xpack.security.enabled is false",
+    "xpack-security-unset": "xpack.security.enabled is not set: on by default since 8.0, off before",
+    "tlsverify": "TCP with client certificates (tlsverify)",
+    "tcp-without-tlsverify": "a tcp:// host without tlsverify"
+  }
+}

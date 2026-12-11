@@ -370,6 +370,8 @@ class Correlator:
                 add("upstream", self._rows(f"a.kind='upstream' AND a.package IN ({','.join('?' * len(cpes))})", cpes, vuln_ids))
             if cna:
                 add("cna", self._rows(f"a.kind='cna' AND a.package IN ({','.join('?' * len(cna))})", cna, vuln_ids))
+        if cls == "exposure":
+            add("exposure", self._rows("a.kind='exposure' AND a.package=?", [comp["name"]], vuln_ids))
         if cls == "ecosystem" and comp["ecosystem"]:
             name = comp["name"]
             names = sorted({name, name.lower(), re.sub(r"[-_.]+", "-", name.lower())})
@@ -388,6 +390,8 @@ class Correlator:
             pass
         elif cls == "ecosystem":
             ev = self._eval_ecosystem(comp, vid, rows.get("ecosystem", []))
+        elif cls == "exposure":
+            ev = self._eval_exposure(comp, vid, rows.get("exposure", []))
         elif cls == "package" and is_snap_stub(comp):
             ev = Evaluation(vid, NOT_AFFECTED, "distro-package", "high",
                             "transitional package: it only installs the snap and carries no code of its own")
@@ -704,6 +708,27 @@ class Correlator:
             ev.remediation = {"action": "upgrade-dependency", "package": comp["name"], "to": ev.fix_version,
                               "path": comp["path"]}
         ev.checks.append({"check": "installed version", "result": comp["version"], "evidence": comp["path"] or ""})
+        return ev
+
+    def _eval_exposure(self, comp, vid: str, rows: list) -> Evaluation:
+        """A service that answers without authentication (noauth.py): the collector's check is the evidence."""
+        from .. import noauth
+        extra = loads(comp["extra"], {}) or {}
+        state = comp["version"] or "unknown"
+        why = noauth.why_text(extra.get("why") or [])
+        ev = Evaluation(vid, NOT_AFFECTED, "exposure", "high", rule="authentication check")
+        if not rows:
+            return ev
+        if state == "off":
+            ev.verdict = AFFECTED
+        elif state == "unknown":
+            ev.verdict, ev.confidence = POSSIBLY, "low"
+            ev.notes.append("whether it requires authentication could not be read: counted as possibly open")
+        ev.checks.append({"check": "authentication", "result": state, "evidence": why or "-"})
+        fix = (loads(rows[0]["meta"], {}) or {}).get("fix") if "meta" in rows[0].keys() else None
+        if ev.verdict != NOT_AFFECTED:
+            ev.remediation = {"action": "configure", "component": comp["name"], "path": comp["path"],
+                              "note": fix or "turn authentication on"}
         return ev
 
     def _subsystem_gate(self, ctx: HostContext, comp, vid: str, ev: Evaluation) -> None:

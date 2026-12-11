@@ -139,6 +139,43 @@ directory on the host, reads the copy with the host's `rpm` and removes it. A ho
 cannot read the database's format, gets a warning; inventory such an image with `reachability = { method = "docker",
 image = … }`.
 
+## Exposed without authentication
+
+Real intrusions mostly go through a service that answers whoever connects, not through a CVE in a library: a
+datastore with no password, or a control API with no client certificate. No advisory describes these, so fleetvuln has
+its own, one per service, in `fleetvuln/data/exposures.json`:
+
+| Service | Finding | Open when |
+|---|---|---|
+| Redis | `FV-EXPOSURE-REDIS` | no `requirepass` and no ACL user with a password, and `protected-mode no` |
+| memcached | `FV-EXPOSURE-MEMCACHED` | started without `-S` (SASL) |
+| MongoDB | `FV-EXPOSURE-MONGODB` | no `--auth`, and `security.authorization` is not `enabled` (and no `keyFile`) |
+| Elasticsearch | `FV-EXPOSURE-ELASTICSEARCH` | `xpack.security.enabled: false` |
+| Docker API | `FV-EXPOSURE-DOCKER-API` | a `tcp://` host without `tlsverify` |
+
+The collector finds each running instance by its command line. It reads the configuration file there and sends one
+record, `A <service> <on|off|unknown> <executable> <why>`, where `why` is a list of fixed words. A value from the file
+(a password) is never sent. Some states cannot be read:
+- the configuration file is not readable, as with a collector without root;
+- users come from an ACL file;
+- Redis has no password and relies on protected mode, which refuses clients from other addresses only on some versions
+  and bind settings;
+- `xpack.security.enabled` is not set: it is on by default since 8.0 and off before.
+
+Such an instance is `unknown`, and its finding is `possibly-affected`, not dropped.
+
+Each finding carries the CVSS vector of what anyone who connects can do: read, write, and run code through the
+service. It takes the usual path from there:
+- reachability comes from the listener: `reachable` on a public address, `unreachable` on loopback or a private
+  address only, `unverified` when a collector without root sees a public listener on the service's port but not
+  whose it is;
+- priority comes from policy: open and public is P1;
+- the remediation unit is "configure redis on hosts ...";
+- turning authentication on makes the finding `not-affected` at the next inventory.
+
+Containers are not checked yet: a process in a container reads its own files. Admin interfaces (Grafana, Jenkins,
+Kibana, kubelet and others) come next.
+
 ## What the collector reads
 
 | Fact | Used for |
@@ -151,6 +188,7 @@ image = … }`.
 | `kmod.*` | network kernel modules: loaded, built in, loadable, blocked or absent |
 | dependency lock files (`F` blocks) | Packagist and npm packages installed under site roots |
 | running containers (`K` blocks) | each container's packages, published ports and networks |
+| authentication checks (`A` records) | whether Redis, memcached, MongoDB, Elasticsearch and the Docker API require authentication |
 
 Run the collector as root (or through sudo) so listeners are attributed to processes. Without root, services are
 matched by their usual ports and the result is `unverified`.

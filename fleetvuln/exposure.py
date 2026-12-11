@@ -212,6 +212,8 @@ def reach_state(host, comp, vuln) -> tuple:
             return "reachable", "a network-exploitable kernel flaw on an internet-facing host" + (
                 f" ({sub})" if sub else "")
         return "conditional", "a kernel flaw with no attack vector published yet (most need a local foothold)"
+    if comp["class"] == "exposure":
+        return _exposure_reach(host, comp, src)
     from .apps import profile_of
     prof = profile_of(comp)
     if prof is not None:
@@ -284,6 +286,30 @@ def reach_state(host, comp, vuln) -> tuple:
         return "conditional", ("parses files a web application may hand it (uploads, imports, fetched URLs): "
                                "reachable only if the application routes attacker input to it")
     return "unreachable", "does not listen on a public address"
+
+
+def _exposure_reach(host, comp, src: str) -> tuple:
+    """A service that may answer without authentication (noauth.py): reached when it listens on a public address."""
+    from . import noauth
+    s = noauth.services().get(comp["name"]) or {}
+    names = {n.lower() for n in s.get("names") or []} | {comp["name"].lower()}
+    ports = set(s.get("ports") or [])
+    path = comp["path"] or ""
+    e = host_exposure(host["facts"])
+    if e["derived"] == "unknown":
+        return "unverified", f"{comp['name']} on an internet-facing host (listeners not collected)"
+    cands = [x for x in e["listeners"] if x["reach"] == "public" or (src == "label" and x["reach"] == "private")]
+    own = [x for x in cands if (x.get("exe") or "").replace(" (deleted)", "") == path] if path else \
+        [x for x in cands if _listener_names(x) & names]
+    if own:
+        more = f" and {len(own) - 1} more" if len(own) > 1 else ""
+        return "reachable", f"{comp['name']} listens on a public address: {describe(own[0])}{more}"
+    anon = [x for x in cands if not (x.get("exe") or x.get("process") or x.get("package")) and x.get("port") in ports]
+    if anon:
+        return "unverified", (f"a public listener on a port {comp['name']} uses is not attributed (collector without "
+                              f"root): {describe(anon[0])}")
+    return "unreachable", (f"{comp['name']} listens on no public address: open to whoever is already on the host or "
+                           "its network, or reaches it through an application there (request forgery)")
 
 
 def _binary_of(comp) -> Optional[dict]:

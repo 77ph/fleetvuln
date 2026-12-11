@@ -88,6 +88,11 @@ def correlate(db: Database, since_seq: Optional[int] = None, host_ids: Optional[
       ``since_seq`` is None): full pass;
     * other hosts: only vulnerabilities whose data changed after ``since_seq``.
     """
+    try:  # the built-in advisories of services open without authentication (data/exposures.json)
+        from .. import noauth
+        noauth.sync_catalog(db)
+    except Exception as e:  # never fail the run on it
+        log(f"correlate: exposure catalog: {e}")
     findings = Findings(db)
     correlator = Correlator(db, findings.policy)
     total: dict = {"hosts": 0}
