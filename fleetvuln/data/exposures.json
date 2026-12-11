@@ -80,6 +80,55 @@
       "names": ["jupyter-lab", "jupyter-notebook", "jupyter-server", "jupyter"],
       "ports": [8888],
       "fix": "remove the empty token setting (a random token is the default) or set a password, and bind it to loopback"
+    },
+    "webroot-git": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-GIT",
+      "summary": "A git repository inside a directory the web server serves: anyone downloads .git and rebuilds the site's source and its whole history, with the credentials ever committed to it.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+      "fix": "move the repository out of the document root (deploy a build, not a checkout), or deny /. in every server block that serves it"
+    },
+    "webroot-env": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-ENV",
+      "summary": "An environment file (.env) inside a directory the web server serves: anyone downloads the application's secrets (database passwords, API and cloud keys) and uses them against the services they open.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:N/A:N",
+      "fix": "keep .env above the document root (frameworks expect a public/ directory), or deny /. in every server block that serves it; rotate what it held"
+    },
+    "webroot-dump": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-DUMP",
+      "summary": "A database dump inside a directory the web server serves: anyone downloads the data and the password hashes in it.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+      "fix": "remove the dump from the document root and keep backups where the web server does not serve them"
+    },
+    "webroot-backup": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-BACKUP",
+      "summary": "A backup or editor copy (.bak, .old, .orig, ~, .swp) inside a directory the web server serves: the server sends it as a plain file, so the source of a script (with the passwords in a configuration file) can be read.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+      "fix": "remove backup and editor copies from the document root"
+    },
+    "webroot-archive": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-ARCHIVE",
+      "summary": "An archive at the top of a directory the web server serves (often a backup of the site): anyone downloads it with the source and configuration inside.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+      "fix": "move site archives out of the document root"
+    },
+    "webroot-phpinfo": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-PHPINFO",
+      "summary": "A phpinfo() page inside a directory the web server serves: it shows paths, versions, loaded modules and environment variables, which may hold secrets.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+      "fix": "remove the phpinfo page"
+    },
+    "webroot-adminer": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-ADMINER",
+      "summary": "Adminer inside a directory the web server serves: a database login page open to anyone, a target for password guessing and, on old versions, for reading files from the server.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N",
+      "fix": "remove Adminer, or protect its location with authentication and an address allow-list"
     }
   },
   "why": {
@@ -122,6 +171,10 @@
     "admin-api": "the admin or lifecycle API is on",
     "empty-token": "the token is empty and no password is set",
     "token": "a token is required (random by default)",
-    "password": "a password is set"
+    "password": "a password is set",
+    "served": "the web server serves this directory",
+    "dotfiles-served": "no server block that serves this directory refuses names starting with a dot",
+    "dotfiles-denied": "every server block that serves this directory refuses names starting with a dot",
+    "dotfiles-denied-in-some": "some server blocks that serve this directory refuse names starting with a dot, others do not"
   }
 }
