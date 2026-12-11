@@ -267,6 +267,34 @@ Not judged:
 - native nftables tables (firewalld, hand-written nft configurations), which are not read yet. A base chain there can
   only drop more, so it never makes a port read as `filtered` open.
 
+## An external scan
+
+From the host you cannot see a firewall in front of it, or a NAT that forwards a public port to a private address.
+A scan from the internet shows both. The operator runs it, and fleetvuln imports it; fleetvuln itself never scans.
+
+```sh
+nmap -Pn -oX scan.xml 203.0.113.0/28              # from outside, as the attacker would
+fleetvuln scan import scan.xml --correlate
+fleetvuln scan import edge.xml --host syn-web      # a public address NAT forwards to a host with private addresses
+curl -X POST -H "Authorization: Bearer $AGENT" --data-binary @scan.xml \
+     "https://fleetvuln.example.internal/api/v1/scans?correlate=true"
+```
+
+`fleetvuln/scan.py` reads typed fields only: address, protocol, port, port state, the scan's start time and its
+port ranges. Banners and script output are ignored. A file that defines XML entities is refused. A scan is placed on
+the hosts whose reported addresses it covers, or entirely on the host named with `--host`. It is kept until a newer
+scan replaces it, and it is used for 30 days.
+
+For each listener, against the scanned addresses (its own address if that was scanned, otherwise all of the host's):
+- **open**: its reach becomes `public`, whatever the host's own view. That covers NAT forwards and a firewall the
+  server misread. The explanation says "seen open by an external scan on DATE";
+- **closed or filtered** at every scanned address that covers the port: a public listener becomes `filtered`, and a
+  finding on it is `unreachable` ("an external scan from the internet on DATE found it closed or filtered");
+- **anything else** changes nothing: the port was outside the scanned range, the state was ambiguous (`open|filtered`,
+  common for UDP), or the scan is stale.
+
+A loopback listener is never judged.
+
 ## What the collector reads
 
 | Fact | Used for |

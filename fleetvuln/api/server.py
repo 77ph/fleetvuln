@@ -492,6 +492,23 @@ def h_inventory(app: App, req: Request):
     return 200, res
 
 
+@route("POST", "/api/v1/scans", "agent", "Import an external scan (nmap -oX) as evidence of what the internet reaches",
+       params={"host": "optional: put the whole scan on this host (a public address NAT forwards to it)",
+               "vantage": "where the scan ran from: internet (the only one used for now)",
+               "correlate": "bool: re-evaluate the hosts now"},
+       body={"_": "nmap XML output"})
+def h_scan_import(app: App, req: Request):
+    from .. import scan
+    try:
+        res = scan.import_scan(app.db, req.body, req.actor, host=req.q("host"), vantage=req.q("vantage", "internet"))
+    except scan.ScanError as e:
+        raise APIError(422, "invalid_scan", str(e))
+    if req.qbool("correlate") and res["hosts"]:
+        from ..correlate.runner import correlate
+        res["correlation"] = correlate(app.db, host_ids=res["hosts"])
+    return 200, res
+
+
 @route("POST", "/api/v1/hosts/{host_id}/components", "agent",
        "Declare components found by the agent/operator (e.g. a hand-built binary)",
        body={"components": "[{class: source-build|firmware|ecosystem, name, version, path, cpe, detection}]",

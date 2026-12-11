@@ -71,12 +71,22 @@ def _host_exposure(f) -> dict:
     addrs = [a for a in exp.get("addresses") or [] if scope(a) not in ("loopback", "any")]
     widest = "public" if any(scope(a) == "public" for a in addrs) else "private" if addrs else "private"
     out = []
+    from .scan import listener_state
+    scan = (f or {}).get("scan")
     for x in exp.get("listeners") or []:
         s = scope(x.get("address", ""))
         reach = widest if s == "any" else s
         if x.get("firewall") == "filtered" and reach in ("public", "private"):
             reach = "filtered"   # the host firewall drops new connections to it (firewall.py)
-        out.append(dict(x, reach=reach))
+        seen = listener_state(scan, x, s == "loopback")   # an external scan: what the attacker sees wins (scan.py)
+        if seen == "open":
+            reach = "public"
+        elif seen == "closed" and reach == "public":
+            reach = "filtered"
+        y = dict(x, reach=reach)
+        if seen:
+            y["scan"] = f"{seen} {str(scan.get('at', ''))[:10]}"
+        out.append(y)
     public = [x for x in out if x["reach"] == "public"]
     private = [x for x in out if x["reach"] == "private"]
     derived = "internet" if public else "internal" if private else "local-only"
@@ -119,7 +129,17 @@ def describe(x: dict) -> str:
     addr = x.get("address") or "*"
     addr = f"[{addr}]" if ":" in addr else addr
     who = (x.get("exe") or x.get("process") or "?")
-    return f"{who} {x.get('proto')} {addr}:{x.get('port')} ({x.get('reach', '?')})"
+    seen = (x.get("scan") or "").split()
+    how = (f", seen open by an external scan on {seen[1]}" if seen and seen[0] == "open" and len(seen) > 1 else "")
+    return f"{who} {x.get('proto')} {addr}:{x.get('port')} ({x.get('reach', '?')}{how})"
+
+
+def closed_by(x: dict) -> str:
+    """Why a listener whose reach is 'filtered' is not reached."""
+    seen = (x.get("scan") or "").split()
+    if seen and seen[0] == "closed":
+        return f"an external scan from the internet on {seen[1] if len(seen) > 1 else '?'} found it closed or filtered"
+    return "the host firewall drops new connections to it"
 
 
 def _vector(v: Optional[str]) -> dict:
@@ -253,8 +273,8 @@ def reach_state(host, comp, vuln) -> tuple:
     if not cands:
         dropped = [x for x in e["listeners"] if x["reach"] == "filtered"]
         return "unreachable", "nothing listens on a public address" + (
-            f" (the host firewall drops new connections to {len(dropped)} listening port(s), e.g. "
-            f"{describe(dropped[0])})" if dropped else "")
+            f" ({len(dropped)} listening port(s) are not reached, e.g. {describe(dropped[0])}: "
+            f"{closed_by(dropped[0])})" if dropped else "")
     own = listeners_of({"listeners": cands}, names, comp["name"])
     path = (comp["path"] or "") if "path" in comp.keys() else ""
     own += [x for x in cands if path and (x.get("exe") or "").replace(" (deleted)", "") == path and x not in own]
@@ -292,12 +312,12 @@ def reach_state(host, comp, vuln) -> tuple:
                                "reachable only if the application routes attacker input to it")
     dropped = _firewalled(e, names, comp["name"], path)
     if dropped:
-        return "unreachable", f"listens on {describe(dropped[0])}, but the host firewall drops new connections to it"
+        return "unreachable", f"listens on {describe(dropped[0])}, but {closed_by(dropped[0])}"
     return "unreachable", "does not listen on a public address"
 
 
 def _firewalled(e: dict, names: set, package: Optional[str], path: str) -> list:
-    """A component's own listeners that the host firewall closes."""
+    """A component's own listeners that the host firewall or an external scan closes."""
     filt = {"listeners": [x for x in e["listeners"] if x["reach"] == "filtered"]}
     own = listeners_of(filt, names, package)
     return own + [x for x in filt["listeners"] if path and (x.get("exe") or "").replace(" (deleted)", "") == path
@@ -360,8 +380,8 @@ def _exposure_reach(host, comp, src: str) -> tuple:
                               f"root): {describe(anon[0])}")
     dropped = _firewalled(e, names - _RUNTIMES, None, path)
     if dropped:
-        return "unreachable", (f"{comp['name']} listens on {describe(dropped[0])}, but the host firewall drops new "
-                               "connections to it: open to whoever is already on the host")
+        return "unreachable", (f"{comp['name']} listens on {describe(dropped[0])}, but {closed_by(dropped[0])}: open "
+                               "to whoever is already on the host")
     return "unreachable", (f"{comp['name']} listens on no public address: open to whoever is already on the host or "
                            "its network, or reaches it through an application there (request forgery)")
 
