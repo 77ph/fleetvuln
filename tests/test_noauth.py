@@ -75,6 +75,54 @@ class CollectorTest(unittest.TestCase):
                     self.assertEqual(r.stdout, "6380|syn-secret|yes|false||")
 
 
+def shell_run(fn_from: str, fn_to: str, body: str, files: dict) -> dict:
+    """Run collector functions (the text from fn_from up to fn_to) in every shell; {shell: (stdout, stderr)}."""
+    col = os.path.join(os.path.dirname(__file__), "..", "fleetvuln", "collectors", "collect.sh")
+    with open(col) as f:
+        src = f.read()
+    fn = src[src.index(fn_from):src.index(fn_to)]
+    shells = [s.split() for s in ("dash", "bash", "busybox sh") if shutil.which(s.split()[0])] or [["sh"]]
+    out = {}
+    with TempDir() as tmp:
+        for name, content in files.items():
+            with open(os.path.join(tmp, name), "w") as f:
+                f.write(content)
+        for sh in shells:
+            r = subprocess.run(sh + ["-c", fn + body, "sh", tmp], capture_output=True, text=True, timeout=30)
+            out[sh[0]] = (r.stdout, r.stderr)
+    return out
+
+
+class ConfigReaderTest(unittest.TestCase):
+    INI = ("[server]\nhttp_port = 3000\n[auth.anonymous]\n; enabled = true\nenabled = false\n"
+           "  enabled = true  \n[auth.proxy]\nenabled = true\n")
+    YAML = ("kind: KubeletConfiguration\nauthentication:\n  anonymous:\n    enabled: true  # test\n"
+            "  webhook:\n    enabled: false\nauthorization:\n  mode: \"Webhook\"\nlist:\n  - mode: x\n")
+
+    def test_ini_and_yaml(self):
+        body = ('printf "%s|" "$(au_ini "$1/g.ini" auth.anonymous enabled)" "$(au_ini "$1/g.ini" auth.proxy whitelist)" '
+                '"$(au_yaml "$1/k.yaml" authentication.anonymous.enabled)" "$(au_yaml "$1/k.yaml" authorization.mode)" '
+                '"$(au_yaml "$1/k.yaml" authentication.webhook.enabled)" "$(au_yaml "$1/k.yaml" list.mode)"\n')
+        for sh, (out, err) in shell_run("au_ini() {", "au_grafana() {", body,
+                                        {"g.ini": self.INI, "k.yaml": self.YAML}).items():
+            with self.subTest(sh=sh):
+                self.assertEqual(err, "")
+                self.assertEqual(out, "true||true|Webhook|false||")
+
+    def test_kubelet_rules(self):
+        cases = {"--config=$D/none.yaml": "unknown", "": "off",                   # flags' defaults: AlwaysAllow
+                 "--config=$D/empty.yaml": "on", "--config=$D/open.yaml": "off",  # the file's defaults are safe
+                 "--config=$D/open.yaml --authorization-mode=Webhook": "on",
+                 "--anonymous-auth=false": "on"}
+        body = 'D=$1\n' + "".join(f'set -- kubelet {a}; v=$(au_kubelet "$@"); echo "${{v%% *}}"\n' for a in cases)
+        files = {"empty.yaml": "kind: KubeletConfiguration\n",
+                 "open.yaml": "authentication:\n  anonymous:\n    enabled: true\nauthorization:\n  mode: AlwaysAllow\n"}
+        for sh, (out, err) in shell_run("au_ini() {", "au_prometheus() {", body, files).items():
+            with self.subTest(sh=sh):
+                self.assertEqual(err, "")
+                self.assertEqual(out.split(), list(cases.values()))
+
+
 class FindingTest(unittest.TestCase):
     def setUp(self):
         self.tmp = TempDir()
@@ -118,6 +166,17 @@ class FindingTest(unittest.TestCase):
                 ["S\ttcp\t0.0.0.0\t27017\t/usr/bin/mongod\tmongod\tmongodb-org-server"])
         self.assertEqual(f["FV-EXPOSURE-MONGODB"]["verdict"], "not-affected")
         self.assertNotEqual(f["FV-EXPOSURE-MONGODB"]["state"], "new")
+
+    def test_a_runtime_is_matched_by_its_ports(self):
+        java = "/usr/lib/jvm/bin/java"
+        f = run(self.db, [f"A\tjenkins\toff\t{java}\tsecurity-disabled",
+                          f"A\telasticsearch\toff\t{java}\txpack-security-disabled"],
+                [f"S\ttcp\t0.0.0.0\t9200\t{java}\tjava\t-"])
+        jen = loads(f["FV-EXPOSURE-JENKINS"]["explanation"])["reachability"]
+        es = loads(f["FV-EXPOSURE-ELASTICSEARCH"]["explanation"])["reachability"]
+        self.assertEqual(es["state"], "reachable")
+        self.assertEqual(jen["state"], "unverified")      # java listens, but not on a port Jenkins uses
+        self.assertIn("whether that listener is jenkins is not known", jen["why"])
 
     def test_catalog_is_stored_once(self):
         run(self.db)

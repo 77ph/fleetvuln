@@ -40,6 +40,46 @@
       "names": ["dockerd"],
       "ports": [2375, 2376],
       "fix": "remove the tcp:// host, or require client certificates (tlsverify with tlscacert); reach it over SSH instead"
+    },
+    "grafana": {
+      "id": "FV-EXPOSURE-GRAFANA",
+      "summary": "Grafana lets anyone in without logging in (anonymous access, or an auth proxy that trusts any client's user header): its dashboards show the data behind them, and its data source proxy forwards requests to the internal services it is connected to.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:L/A:N",
+      "names": ["grafana-server", "grafana"],
+      "ports": [3000],
+      "fix": "set [auth.anonymous] enabled = false; with [auth.proxy] enabled, set its whitelist to the proxy's address; and bind it to the addresses that need it"
+    },
+    "jenkins": {
+      "id": "FV-EXPOSURE-JENKINS",
+      "summary": "Jenkins runs without security (or grants anonymous users administer): anyone who reaches it runs code on the controller through its script console and reads every stored credential.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+      "names": ["jenkins"],
+      "ports": [8080],
+      "fix": "turn security on (useSecurity true) with a security realm and an authorization strategy that denies anonymous users"
+    },
+    "kubelet": {
+      "id": "FV-EXPOSURE-KUBELET",
+      "summary": "The kubelet accepts anonymous requests and authorizes every request (AlwaysAllow): anyone who reaches its port runs commands in every pod on the node and reads their secrets.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+      "names": ["kubelet"],
+      "ports": [10250],
+      "fix": "set authentication.anonymous.enabled: false and authorization.mode: Webhook in the kubelet configuration (or --anonymous-auth=false --authorization-mode=Webhook)"
+    },
+    "prometheus": {
+      "id": "FV-EXPOSURE-PROMETHEUS",
+      "summary": "Prometheus serves its API without authentication: anyone who reaches it reads every metric and label, which map the internal network and its services (and with the admin API on, deletes data).",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+      "names": ["prometheus"],
+      "ports": [9090],
+      "fix": "require basic_auth_users or client certificates in a --web.config.file, or keep it behind a proxy that authenticates; leave the admin API off"
+    },
+    "jupyter": {
+      "id": "FV-EXPOSURE-JUPYTER",
+      "summary": "A Jupyter server runs with an empty token and no password: anyone who reaches it runs code on the host as its user.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "names": ["jupyter-lab", "jupyter-notebook", "jupyter-server", "jupyter"],
+      "ports": [8888],
+      "fix": "remove the empty token setting (a random token is the default) or set a password, and bind it to loopback"
     }
   },
   "why": {
@@ -62,6 +102,26 @@
     "xpack-security-disabled": "xpack.security.enabled is false",
     "xpack-security-unset": "xpack.security.enabled is not set: on by default since 8.0, off before",
     "tlsverify": "TCP with client certificates (tlsverify)",
-    "tcp-without-tlsverify": "a tcp:// host without tlsverify"
+    "tcp-without-tlsverify": "a tcp:// host without tlsverify",
+    "anonymous-access": "[auth.anonymous] enabled = true",
+    "anonymous-admin": "anonymous users get the Admin role",
+    "auth-proxy-without-whitelist": "[auth.proxy] is on with no whitelist: any client may claim a user",
+    "login-required": "a login is required",
+    "security-disabled": "useSecurity is false",
+    "unsecured-authorization": "the authorization strategy is Unsecured",
+    "anonymous-administer": "anonymous users have the Administer permission",
+    "anonymous-read": "anonymous users have read access (jobs, builds, logs)",
+    "anonymous-auth": "anonymous requests are accepted",
+    "always-allow": "authorization mode AlwaysAllow",
+    "client-auth-required": "anonymous requests are refused",
+    "webhook-authorization": "every request is authorized by the API server (Webhook)",
+    "anonymous-auth-off": "anonymous requests are refused and requests are authorized",
+    "no-web-config": "no --web.config.file: the API has no authentication",
+    "no-web-config-auth": "its web configuration sets no basic_auth_users and no client certificates",
+    "web-config-auth": "its web configuration requires a login or a client certificate",
+    "admin-api": "the admin or lifecycle API is on",
+    "empty-token": "the token is empty and no password is set",
+    "token": "a token is required (random by default)",
+    "password": "a password is set"
   }
 }

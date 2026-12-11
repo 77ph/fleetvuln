@@ -288,6 +288,9 @@ def reach_state(host, comp, vuln) -> tuple:
     return "unreachable", "does not listen on a public address"
 
 
+_RUNTIMES = {"java", "python", "node", "nodejs", "ruby", "perl", "php"}
+
+
 def _exposure_reach(host, comp, src: str) -> tuple:
     """A service that may answer without authentication (noauth.py): reached when it listens on a public address."""
     from . import noauth
@@ -299,8 +302,17 @@ def _exposure_reach(host, comp, src: str) -> tuple:
     if e["derived"] == "unknown":
         return "unverified", f"{comp['name']} on an internet-facing host (listeners not collected)"
     cands = [x for x in e["listeners"] if x["reach"] == "public" or (src == "label" and x["reach"] == "private")]
-    own = [x for x in cands if (x.get("exe") or "").replace(" (deleted)", "") == path] if path else \
-        [x for x in cands if _listener_names(x) & names]
+    if path:
+        own = [x for x in cands if (x.get("exe") or "").replace(" (deleted)", "") == path]
+    else:
+        own = [x for x in cands if _listener_names(x) & (names - _RUNTIMES)]
+    if _RUNTIMES & {path.rsplit("/", 1)[-1].lower().rstrip("0123456789.")} and own:
+        # a runtime (java, python, node) runs other programs too: only its listeners on the service's ports are it
+        mine = [x for x in own if x.get("port") in ports]
+        if not mine:
+            return "unverified", (f"{comp['name']} runs in {path}, which listens on a public address "
+                                  f"({describe(own[0])}); whether that listener is {comp['name']} is not known")
+        own = mine
     if own:
         more = f" and {len(own) - 1} more" if len(own) > 1 else ""
         return "reachable", f"{comp['name']} listens on a public address: {describe(own[0])}{more}"

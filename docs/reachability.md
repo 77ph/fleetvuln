@@ -152,6 +152,11 @@ its own, one per service, in `fleetvuln/data/exposures.json`:
 | MongoDB | `FV-EXPOSURE-MONGODB` | no `--auth`, and `security.authorization` is not `enabled` (and no `keyFile`) |
 | Elasticsearch | `FV-EXPOSURE-ELASTICSEARCH` | `xpack.security.enabled: false` |
 | Docker API | `FV-EXPOSURE-DOCKER-API` | a `tcp://` host without `tlsverify` |
+| Grafana | `FV-EXPOSURE-GRAFANA` | `[auth.anonymous] enabled = true`, or `[auth.proxy]` on with no whitelist (any client may claim a user) |
+| Jenkins | `FV-EXPOSURE-JENKINS` | `useSecurity` false, the Unsecured strategy, or anonymous Administer; anonymous read is `unknown` |
+| kubelet | `FV-EXPOSURE-KUBELET` | anonymous requests accepted and `AlwaysAllow` (the flags' defaults; a configuration file defaults to safe values) |
+| Prometheus | `FV-EXPOSURE-PROMETHEUS` | no `--web.config.file` requiring `basic_auth_users` or client certificates |
+| Jupyter | `FV-EXPOSURE-JUPYTER` | an empty token and no password, on the command line or in the user's `~/.jupyter` |
 
 The collector finds each running instance by its command line. It reads the configuration file there and sends one
 record, `A <service> <on|off|unknown> <executable> <why>`, where `why` is a list of fixed words. A value from the file
@@ -173,8 +178,12 @@ service. It takes the usual path from there:
 - the remediation unit is "configure redis on hosts ...";
 - turning authentication on makes the finding `not-affected` at the next inventory.
 
-Containers are not checked yet: a process in a container reads its own files. Admin interfaces (Grafana, Jenkins,
-Kibana, kubelet and others) come next.
+A service run by a language runtime (Jenkins and Elasticsearch on `java`, Jupyter on `python`) shares its
+executable with other programs. Only the runtime's listeners on the service's usual ports count as that service. A
+public listener of the same runtime on another port is `unverified`.
+
+Containers are not checked yet: a process in a container reads its own files. Default passwords (Grafana's
+admin/admin) need the collector to compare a secret with a constant on the host, so they are a separate decision.
 
 ## What the collector reads
 
@@ -188,7 +197,7 @@ Kibana, kubelet and others) come next.
 | `kmod.*` | network kernel modules: loaded, built in, loadable, blocked or absent |
 | dependency lock files (`F` blocks) | Packagist and npm packages installed under site roots |
 | running containers (`K` blocks) | each container's packages, published ports and networks |
-| authentication checks (`A` records) | whether Redis, memcached, MongoDB, Elasticsearch and the Docker API require authentication |
+| authentication checks (`A` records) | whether datastores (Redis, memcached, MongoDB, Elasticsearch), control APIs (Docker, kubelet) and admin interfaces (Grafana, Jenkins, Prometheus, Jupyter) require authentication |
 
 Run the collector as root (or through sudo) so listeners are attributed to processes. Without root, services are
 matched by their usual ports and the result is `unverified`.
