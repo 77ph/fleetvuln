@@ -242,9 +242,73 @@ fi
 # Listening sockets with the executable behind them (root sees every process; without root only the
 # collector user's), the state of kernel modules that unprivileged sockets autoload, and the features a
 # web server's configuration enables.  Reads only: ss/netstat output, /proc, /sys, configuration files.
-#   S <tcp|udp> <address> <port> <executable|-> <process name|-> <package owning the executable|->
+#   S <tcp|udp> <address> <port> <executable|-> <process name|-> <package owning the executable|-> <user|->
+#   U <user> <uid> <what>   what a foothold as that user gets (fixed words; names of files are never sent)
+fh_ppids() {   # "parent pid name" for every process (a function: bash before 4.3 misparses ')' inside $(...))
+    for st in /proc/[0-9]*/stat; do
+        l=$(cat "$st" 2>/dev/null) || continue
+        c=${l#*(}; c=${c%)*}
+        l=${l##*) }
+        # shellcheck disable=SC2086
+        set -- $l
+        q=${st#/proc/}
+        printf '%s %s %s\n' "$2" "${q%/stat}" "$(printf '%s' "$c" | tr ' ' '_')"
+    done
+}
+fh_name() { n=$(awk -F: -v u="$1" '$3 == u { print $1; exit }' /etc/passwd 2>/dev/null); printf '%s' "${n:-$1}"; }
+# fh_user USER: root, the groups that are root without a CVE (docker, lxd, disk), sudo without a password, a
+# container runtime socket it may write, and credentials kept in its home that reach other systems
+fh_user() {
+    nm=$1
+    ent=$(awk -F: -v n="$nm" '$1 == n { print $3 ":" $4 ":" $6; exit }' /etc/passwd 2>/dev/null)
+    case "$nm" in *[!0-9]*) ;; *) [ -n "$ent" ] || ent="$nm::" ;; esac
+    [ -n "$ent" ] || return 0
+    uid=${ent%%:*}; home=${ent##*:}; w=""
+    [ "$uid" = 0 ] && w="$w root"
+    gn=" $(id -Gn "$nm" 2>/dev/null) "; gi=" $(id -G "$nm" 2>/dev/null) "
+    [ "$uid" = 0 ] && gn="" && gi=""   # root needs no group, rule or socket to be root
+    for g in docker lxd disk; do case "$gn" in *" $g "*) w="$w group-$g" ;; esac; done
+    # sudoers: a NOPASSWD rule for the user, one of its groups or ALL (aliases are not resolved)
+    for sf in /etc/sudoers /etc/sudoers.d/*; do
+        [ -r "$sf" ] && [ -f "$sf" ] || continue
+        sed 's/#.*//' "$sf" 2>/dev/null | grep 'NOPASSWD' | awk '{ print $1 }'
+    done | while read -r who; do
+        case "$who" in "$nm"|ALL) echo sudo-nopasswd ;; %*) case "$gn" in *" ${who#%} "*) echo sudo-nopasswd ;; esac ;; esac
+    done | head -n 1 | grep -q . && w="$w sudo-nopasswd"
+    for sk in /var/run/docker.sock:docker-socket /run/docker.sock:docker-socket /run/podman/podman.sock:podman-socket \
+              /run/containerd/containerd.sock:containerd-socket; do
+        f=${sk%:*}
+        [ -S "$f" ] || continue
+        case " $w " in *" ${sk#*:} "*) continue ;; esac
+        set -- $(ls -ln "$f" 2>/dev/null)
+        m=$1; so=$3; sg=$4
+        if { [ "$so" = "$uid" ] && [ "$(printf '%s' "$m" | cut -c3)" = w ]; } ||
+           { case "$gi" in *" $sg "*) true ;; *) false ;; esac && [ "$(printf '%s' "$m" | cut -c6)" = w ]; } ||
+           { [ "$uid" != 0 ] && [ "$(printf '%s' "$m" | cut -c9)" = w ]; }; then w="$w ${sk#*:}"; fi
+    done
+    if [ -n "$home" ] && [ "$home" != / ] && [ -d "$home" ]; then
+        [ -e "$home/.aws/credentials" ] && w="$w aws-credentials"
+        { [ -e "$home/.config/gcloud/application_default_credentials.json" ] || [ -e "$home/.config/gcloud/credentials.db" ]; } && w="$w gcloud-credentials"
+        { [ -e "$home/.azure/msal_token_cache.json" ] || [ -e "$home/.azure/accessTokens.json" ]; } && w="$w azure-credentials"
+        [ -e "$home/.kube/config" ] && w="$w kubeconfig"
+        for k in id_rsa id_ed25519 id_ecdsa id_dsa; do [ -e "$home/.ssh/$k" ] && { w="$w ssh-private-key"; break; }; done
+        { [ -e "$home/.pgpass" ] || [ -e "$home/.my.cnf" ]; } && w="$w database-credentials"
+        grep -qs '"auth"' "$home/.docker/config.json" && w="$w registry-credentials"
+    fi
+    printf 'U\t%s\t%s\t%s\n' "$nm" "$uid" "${w# }"
+}
 if [ "${FV_EXPOSURE:-1}" != 0 ]; then
-    meta exposure 1  # this section ran: an empty listener list means none, not "not collected"
+    meta exposure 1
+    # a cloud VM whose metadata service hands any process on it the credentials of the VM's role
+    dmi=$(cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/bios_vendor /sys/class/dmi/id/product_name \
+              /sys/class/dmi/id/chassis_asset_tag 2>/dev/null | tr '\n' ' ')
+    case "$dmi" in
+        *"Amazon EC2"*) meta fact.cloud amazon ;;
+        *"Google Compute Engine"*|*Google*) meta fact.cloud google ;;
+        *7783-7084-3265-9085-8269-3286-77*) meta fact.cloud azure ;;
+        *OracleCloud*) meta fact.cloud oracle ;;
+        *"Alibaba Cloud"*) meta fact.cloud alibaba ;;
+    esac  # this section ran: an empty listener list means none, not "not collected"
     if have ss; then
         ss -lntup 2>/dev/null | awk 'NR>1'
     elif have netstat; then
@@ -275,9 +339,12 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         else if (match(proc, /[0-9]+\/[^ ]+/)) { split(substr(proc, RSTART, RLENGTH), q, "/"); pid = q[1]; name = q[2] }
         if (match(proc, /\(\("[^"]+"/)) name = substr(proc, RSTART + 3, RLENGTH - 4)
         sub(/:$/, "", name)
+        all = ""; t = proc
+        while (match(t, /pid=[0-9]+/)) { all = all (all == "" ? "" : ",") substr(t, RSTART + 4, RLENGTH - 4); t = substr(t, RSTART + RLENGTH) }
+        if (all == "") all = pid
         key = net " " addr " " port
-        if (!(key in seen) && port ~ /^[0-9]+$/) { seen[key] = 1; print net, addr, port, pid, name }
-    }' | head -n 300 | { OWNED=""; while read -r net addr port pid name; do
+        if (!(key in seen) && port ~ /^[0-9]+$/) { seen[key] = 1; print net, addr, port, pid, all, name }
+    }' | head -n 300 | { OWNED=""; FHUSERS=""; PPIDS=""; while read -r net addr port pid pids name; do
         exe="-"
         if [ "$pid" != "-" ] && [ -r "/proc/$pid/exe" ] || [ -L "/proc/$pid/exe" ]; then
             exe=$(readlink "/proc/$pid/exe" 2>/dev/null | clean | sed 's/[[:space:]]*$//')
@@ -291,8 +358,29 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                    *) own=$(owner_of "$exe"); [ -z "$own" ] && own="-"; OWNED="$OWNED|$exe=$own|" ;;
                esac ;;
         esac
-        printf 'S\t%s\t%s\t%s\t%s\t%s\t%s\n' "$net" "$addr" "$port" "$exe" "$name" "$own"
-    done; }
+        # who handles its requests: a worker's user when a root master shares the socket with workers (nginx,
+        # Apache), else the owner's
+        un=-
+        for q in $(printf '%s' "$pids" | tr ',' ' '); do
+            id=$(awk '$1 == "Uid:" { print $3 }' "/proc/$q/status" 2>/dev/null)
+            [ -n "$id" ] || continue
+            un=$id
+            [ "$id" = 0 ] || break
+        done
+        if [ "$un" = 0 ] && [ "$pid" != - ]; then
+            # netstat names only the master: a worker of the same program it started tells who handles requests
+            [ -n "$PPIDS" ] || PPIDS=$(fh_ppids)
+            # (the name, not the executable: a worker that changed its user cannot be read through /proc/<pid>/exe)
+            pc=$(printf '%s\n' "$PPIDS" | awk -v p="$pid" '$2 == p { print $3; exit }')
+            for q in $(printf '%s\n' "$PPIDS" | awk -v p="$pid" -v c="$pc" '$1 == p && $3 == c { print $2 }' | head -n 20); do
+                id=$(awk '$1 == "Uid:" { print $3 }' "/proc/$q/status" 2>/dev/null)
+                [ -n "$id" ] && [ "$id" != 0 ] && { un=$id; break; }
+            done
+        fi
+        [ "$un" = - ] || { un=$(fh_name "$un"); FHUSERS="$FHUSERS $un"; }
+        printf 'S\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$net" "$addr" "$port" "$exe" "$name" "$own" "$un"
+    done
+    for un in $(printf '%s\n' $FHUSERS | awk '!s[$0]++' | head -n 50); do fh_user "$un"; done; }
 
     # network kernel modules: loaded, built in, blocked ("install <m> /bin/false"; a 'blacklist' line does not
     # stop autoloading), loadable, or absent
@@ -559,13 +647,15 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
     # php-fpm pools: which PHP branch listens where (version|listen|up when the socket or port is bound now)
     FPM=""
     for f in /etc/php/*/fpm/pool.d/*.conf /etc/php-fpm.d/*.conf /etc/opt/remi/php*/php-fpm.d/*.conf \
-             /opt/remi/php*/root/etc/php-fpm.d/*.conf; do
+             /opt/remi/php*/root/etc/php-fpm.d/*.conf /etc/php[0-9]*/php-fpm.d/*.conf; do
         [ -r "$f" ] || continue
         case "$f" in
             /etc/php/*/fpm/*) v=${f#/etc/php/}; v=${v%%/*} ;;
             */remi/php*) v=${f#*/remi/php}; v=${v%%/*}; v=$(printf '%s' "$v" | sed 's/^\([0-9]\)\([0-9]\)$/\1.\2/') ;;
+            /etc/php[0-9]*/php-fpm.d/*) v=${f#/etc/php}; v=${v%%/*}; v=$(printf '%s' "$v" | sed 's/^\([0-9]\)\([0-9]\)$/\1.\2/') ;;
             *) v=default ;;
         esac
+        pu=$(sed -n 's/^[[:space:]]*user[[:space:]]*=[[:space:]]*\([^[:space:];]*\).*/\1/p' "$f" 2>/dev/null | tail -n 1)
         for l in $(sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*\([^[:space:];]*\).*/\1/p' "$f" 2>/dev/null); do
             st=down
             case "$l" in
@@ -574,9 +664,11 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
                    awk -v p="$pt" 'NR != 1 && $4 == "0A" { split($2, a, ":"); if (a[2] == sprintf("%04X", p)) f = 1 }
                                    END { exit !f }' /proc/net/tcp /proc/net/tcp6 2>/dev/null && st=up ;;
             esac
-            FPM="$FPM $v|$l|$st"
+            FPM="$FPM $v|$l|$st|${pu:--}"
         done
     done
+    # what a foothold in a PHP pool gets: its user's (a pool runs as its own user, not the web server's)
+    for pu in $(printf '%s\n' $FPM | awk -F '|' '$4 != "-" && $4 != "" && !s[$4]++ { print $4 }' | head -n 20); do fh_user "$pu"; done
     [ -n "$FPM" ] && meta fact.php.fpm_pools "$(printf '%s\n' $FPM | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
 fi
 
