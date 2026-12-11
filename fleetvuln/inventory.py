@@ -144,6 +144,13 @@ def _parse_rpm_source(srpm: str) -> tuple[str, str]:
 
 
 MAX_CONTAINERS = 200
+MAX_USERS = 200
+_WORD = re.compile(r"^[a-z0-9-]{1,40}$")
+
+
+def _words(s: str) -> list:
+    """Fixed words of a collector record (U): anything else is dropped."""
+    return [w for w in s.split() if _WORD.match(w)][:20]
 GLOBAL_INSTALLS = ("npm-global", "pipx", "pip-user", "cargo-install")
 _CTR_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
@@ -214,6 +221,7 @@ def parse_collector_output(text: str) -> dict:
     warnings: list[str] = []
     probes: list[dict] = []
     listeners: list[dict] = []
+    users: dict = {}
     auth: list[dict] = []
     for ln, line in enumerate(lines[1:], 2):
         if not line.strip():
@@ -271,7 +279,12 @@ def parse_collector_output(text: str) -> dict:
                     listeners.append({"proto": f[1][:8], "address": f[2][:64], "port": int(f[3]),
                                       "exe": f[4][:MAX_FIELD] if len(f) > 4 and f[4] != "-" else "",
                                       "process": f[5][:64] if len(f) > 5 and f[5] != "-" else "",
-                                      "package": f[6][:200] if len(f) > 6 and f[6] != "-" else ""})
+                                      "package": f[6][:200] if len(f) > 6 and f[6] != "-" else "",
+                                      "user": f[7][:64] if len(f) > 7 and f[7] != "-" else ""})
+            elif t == "U":
+                if len(users) < MAX_USERS and len(f) > 2:
+                    users[f[1][:64]] = {"uid": int(f[2]) if f[2].isdigit() else None,
+                                        "what": _words(f[3] if len(f) > 3 else "")}
             elif t == "A":
                 from . import noauth
                 c = noauth.component(f)
@@ -315,7 +328,8 @@ def parse_collector_output(text: str) -> dict:
         "warnings": warnings,
         "probes": probes,
         # collectors since 0.1.6: what listens, and on which addresses the host is reachable
-        "exposure": {"listeners": listeners, "addresses": [a for a in meta.get("addresses", "").split() if a]}
+        "exposure": {"listeners": listeners, "addresses": [a for a in meta.get("addresses", "").split() if a],
+                     "users": users}
         if meta.get("exposure") == "1" else None,
     }
     if blocks:
@@ -598,7 +612,7 @@ def resolve_host_id(db: Database, manifest: dict, host_id: Optional[str] = None)
 
 
 # what a push collector (inventory-only token) may assert about its host: observations, not decisions
-PUSH_FACTS_ALLOWED = {"container"}
+PUSH_FACTS_ALLOWED = {"container", "cloud"}
 PUSH_FACT_PREFIXES_ALLOWED = ("kmod.", "nginx.", "php.", "apps.")  # observations of the host's own state
 
 
@@ -647,9 +661,16 @@ def _clean_exposure(exp) -> Optional[dict]:
             continue
         out.append({"proto": str(x.get("proto") or "")[:8], "address": str(x.get("address") or "")[:64], "port": port,
                     "exe": str(x.get("exe") or "")[:MAX_FIELD], "process": str(x.get("process") or "")[:64],
-                    "package": str(x.get("package") or "")[:200]})
+                    "package": str(x.get("package") or "")[:200], "user": str(x.get("user") or "")[:64]})
     addrs = exp.get("addresses") if isinstance(exp.get("addresses"), list) else []
-    return {"listeners": out, "addresses": [str(a)[:64] for a in addrs[:64]]}
+    users = {}
+    for name, u in list((exp.get("users") or {}).items())[:MAX_USERS] if isinstance(exp.get("users"), dict) else []:
+        if isinstance(u, dict):
+            uid = u.get("uid")
+            users[str(name)[:64]] = {"uid": uid if isinstance(uid, int) and not isinstance(uid, bool) else None,
+                                     "what": _words(" ".join(str(w) for w in u.get("what") or []
+                                                             if isinstance(u.get("what"), list)))}
+    return {"listeners": out, "addresses": [str(a)[:64] for a in addrs[:64]], "users": users}
 
 
 def _facts_core(facts_json: Optional[str]) -> dict:
@@ -700,7 +721,8 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
         facts = loads(old["facts"], {}) if old else {}
         exp = _clean_exposure(manifest.get("exposure"))
         if exp is not None:  # a collector that reports exposure reports all of it: drop what it no longer sees
-            facts = {k: v for k, v in facts.items() if not k.startswith(("kmod.", "nginx.", "php.", "apps."))}
+            facts = {k: v for k, v in facts.items() if not k.startswith(("kmod.", "nginx.", "php.", "apps."))
+                     and k != "cloud"}
             facts["exposure"] = dict(exp, at=now())
         elif manifest.get("collector"):
             facts.pop("exposure", None)  # collected without it (FV_EXPOSURE=0, an older collector)

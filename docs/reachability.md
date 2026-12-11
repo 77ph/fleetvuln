@@ -217,11 +217,36 @@ Reachability comes from the web listener and the document roots, like an applica
 
 The remediation is `remove-file`.
 
+## After the entry: what a foothold gets
+
+An entry gives the attacker the user that handles the service's requests. Often that alone is root, with no CVE
+needed, or it opens the cloud account, the cluster or the next host. Attack paths (`fleetvuln/attack_paths.py`) now
+add both to a host's path:
+- **The user behind each public listener.** It is the owner of the socket. When a root master shares the socket with
+  its workers, as nginx and Apache do, it is the workers' user. A PHP pool's user comes from its `user =` line.
+- **What a foothold as that user gets.** For each such user the collector sends `U <user> <uid> <words>`, with fixed
+  words only: never a file's content and never a file's name beyond the ones listed here.
+
+| Word | Meaning | In the path |
+|---|---|---|
+| `root` | the service runs as root | way to root |
+| `group-docker`, `docker-socket`, `podman-socket`, `containerd-socket`, `group-lxd` | starts a privileged container that mounts the host | way to root |
+| `group-disk` | raw read and write of the filesystems | way to root |
+| `sudo-nopasswd` | a `NOPASSWD` sudoers rule for the user, its group or ALL | way to root |
+| `aws-credentials`, `gcloud-credentials`, `azure-credentials` | cloud credentials in its home | beyond the host |
+| `kubeconfig`, `ssh-private-key`, `database-credentials`, `registry-credentials` | credentials for a cluster, other hosts, databases, a registry | beyond the host |
+| fact `cloud` (from DMI) | an AWS, GCP, Azure, Oracle or Alibaba VM, whose metadata service hands out its role's credentials | beyond the host |
+
+A remote entry plus one of the ways to root is `remote-to-root`, the same as an entry plus a local privilege
+escalation CVE. "Beyond the host" is added to the path's story; it does not change its priority. An entry is also a
+service that answers without authentication (`FV-EXPOSURE-*`), not only a CVE.
+
 ## What the collector reads
 
 | Fact | Used for |
 |---|---|
-| `exposure.listeners` (address, port, executable, process, package) | entry: who listens where |
+| `exposure.listeners` (address, port, executable, process, package, user) | entry: who listens where, as whom |
+| `exposure.users` (`U` records), `cloud` | after the entry: what a foothold as that user gets |
 | `nginx.upstreams`, `nginx.fastcgi`, `php.fpm_pools` | hand-off: which PHP branch nginx reaches |
 | `nginx.proxy` | hand-off: the addresses nginx forwards to (upstream names resolved; `variable` when set at run time) |
 | `apache.proxy`, `haproxy.proxy` | the same for Apache (mod_proxy) and HAProxy (`server` lines); `unresolved` for a `server-template`, a server without a port, or an Apache `Include` from outside the directory read |

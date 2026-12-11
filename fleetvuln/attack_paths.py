@@ -83,6 +83,8 @@ def classify(row) -> Optional[tuple]:
     m = vector(row["cvss_vector"])
     names = _names(row)
     client = any(fnmatchcase((row["comp_name"] or "").lower(), w) for w in DATA.get("not_services") or [])
+    if is_entry_vector(m) and row["comp_class"] == "exposure":
+        return "entry", "open without authentication"   # noauth.py: the service itself is the way in
     if is_entry_vector(m) and not client and _matches(names, DATA["network_services"]):
         return "entry", "cvss"
     kernel = row["comp_class"] == "kernel"
@@ -92,6 +94,84 @@ def classify(row) -> Optional[tuple]:
         if kernel and not m and _UNSCORED_KERNEL.search(row["summary"] or ""):
             return "escalation", "description (no CVSS yet)"
     return None
+
+
+# What a foothold gets without a CVE (collector U records): words that make the entry's user root, and words that
+# reach beyond the host. Each with how.
+MISCONFIG = {
+    "root": "the service runs as root: whoever takes it over is root",
+    "group-docker": "its user is in group docker: a privileged container that mounts the host's filesystem is root",
+    "docker-socket": "its user can write the Docker socket: a privileged container that mounts the host is root",
+    "podman-socket": "its user can write the Podman socket: a privileged container that mounts the host is root",
+    "containerd-socket": "its user can write the containerd socket: a privileged container is root",
+    "group-lxd": "its user is in group lxd: a privileged container that mounts the host is root",
+    "group-disk": "its user is in group disk: it reads and writes the filesystems' raw devices, which is root",
+    "sudo-nopasswd": "its user may run sudo without a password (sudoers NOPASSWD): root, or the commands it allows",
+}
+PIVOTS = {
+    "aws-credentials": "AWS credentials in its home (~/.aws/credentials)",
+    "gcloud-credentials": "Google Cloud credentials in its home (~/.config/gcloud)",
+    "azure-credentials": "Azure tokens in its home (~/.azure)",
+    "kubeconfig": "a Kubernetes cluster's credentials in its home (~/.kube/config)",
+    "ssh-private-key": "an SSH private key in its home: logins to other hosts",
+    "database-credentials": "database passwords in its home (~/.pgpass, ~/.my.cnf)",
+    "registry-credentials": "container registry credentials in its home (~/.docker/config.json)",
+}
+CLOUD_PIVOT = "a cloud VM: its metadata service hands any process on it the credentials of the VM's role"
+
+
+def _entry_users(host, comp) -> set:
+    """Who handles the requests of an entry's component: the users of its own listeners; for code served through a
+    web server (PHP and the like), the users of the PHP pools nginx hands requests to, else of the public web
+    listeners. Empty when the collector did not say (an older collector, no root)."""
+    from .exposure import _listener_names, _data as _exp_data, component_names, host_exposure, listeners_of
+    if comp is None:
+        return set()
+    e = host_exposure(host["facts"])
+    path = (comp["path"] or "") if "path" in comp.keys() else ""
+    names = component_names(comp)
+    if comp["class"] == "exposure":
+        from .noauth import services
+        names |= {n.lower() for n in (services().get(comp["name"]) or {}).get("names") or []}
+    own = [x for x in listeners_of(e, names, comp["name"]) if x["reach"] == "public"]
+    own += [x for x in e["listeners"] if path and (x.get("exe") or "").replace(" (deleted)", "") == path
+            and x["reach"] == "public" and x not in own]
+    users = {x.get("user") for x in own if x.get("user")}
+    if users:
+        return users
+    if comp["name"].lower().startswith("php") or comp["class"] in ("ecosystem", "application", "exposure"):
+        f = loads(host["facts"], {}) or {}
+        pools = {p.split("|")[3] for p in str(f.get("php.fpm_pools") or "").split()
+                 if len(p.split("|")) > 3 and p.split("|")[2] == "up" and p.split("|")[3] not in ("", "-")}
+        if pools and comp["class"] != "exposure":
+            return pools
+        web = set(_exp_data().get("web_servers") or [])
+        return {x.get("user") for x in e["public"] if x.get("user") and _listener_names(x) & web}
+    return set()
+
+
+def foothold(db: Database, host, entries: list) -> tuple:
+    """(misconfigurations that make an entry root, credentials that reach beyond the host) for a host's entries:
+    lists of {user, what, how, entry}. A user the collector reported nothing for adds nothing."""
+    f = loads(host["facts"], {}) or {}
+    known = ((f.get("exposure") or {}).get("users") or {}) if isinstance(f.get("exposure"), dict) else {}
+    mis, piv, seen = [], [], set()
+    for e in entries:
+        comp = db.one("SELECT * FROM components WHERE host_id=? AND key=?", (host["id"], e["component_key"]))
+        for u in sorted(_entry_users(host, comp)):
+            for w in (known.get(u) or {}).get("what") or []:
+                if (u, w) in seen:
+                    continue
+                seen.add((u, w))
+                item = {"user": u, "what": w, "entry": e["vuln"]}
+                if w in MISCONFIG:
+                    mis.append(dict(item, how=MISCONFIG[w].replace("its user", u)))
+                elif w in PIVOTS:
+                    piv.append(dict(item, how=PIVOTS[w].replace("its home", f"{u}'s home")))
+    if f.get("cloud") and entries:
+        piv.append({"user": "", "what": f"cloud-{f['cloud']}", "entry": entries[0]["vuln"], "how": CLOUD_PIVOT})
+    mis.sort(key=lambda i: (i["what"] != "root", i["what"]))
+    return mis, piv
 
 
 def _entry_reachable(db: Database, host, e: dict) -> bool:
@@ -172,8 +252,9 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
                 h["entry"] = reach
         entries = _ordered(h["entry"])
         escal = _ordered(h["escalation"])
+        mis, piv = foothold(db, host, entries) if host is not None else ([], [])
         fresh = [e for e in entries if _age_days(e["published"], now) < FRESH_DAYS]
-        to_root = bool(escal)
+        to_root = bool(escal) or bool(mis)
         internet = exposure == "internet"
         kind = "remote-to-root" if to_root else "remote-entry"
         priority = "P1" if internet and (to_root or any(e["kev"] for e in entries) or fresh) else \
@@ -182,9 +263,12 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
             # only possibly-affected entries (a backporting vendor's build) or medium/low ones: not an incident yet
             priority = "P2"
         e0 = entries[0]
-        story = (f"{e0['component']} {e0['vuln']} (network, no authentication)"
-                 + (f" then {escal[0]['component']} {escal[0]['vuln']} (local privilege escalation)" if to_root else "")
+        then = (f" then {escal[0]['component']} {escal[0]['vuln']} (local privilege escalation)" if escal else
+                f" then {mis[0]['how']}" if mis else "")
+        story = (f"{e0['component']} {e0['vuln']} (network, no authentication)" + then
                  + (": remote code execution to root" if to_root else ": remote compromise of the service")
+                 + (f"; beyond the host: {piv[0]['how']}" + (f" (and {len(piv) - 1} more)" if len(piv) > 1 else "")
+                    if piv else "")
                  + ("" if internet else f"; exposure '{exposure}'"))
         out.append({
             "host": hid, "kind": kind, "priority": priority, "exposure": exposure, "exposure_source": source,
@@ -193,9 +277,10 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
             "kev": any(i["kev"] for i in entries + escal),
             "entries": entries[:LISTED], "entry_count": len(entries),
             "escalations": escal[:LISTED], "escalation_count": len(escal),
+            "misconfig_escalations": mis[:LISTED], "pivots": piv[:LISTED],
             "fix_units": {"entry": sorted(h["units"]["entry"]), "escalation": sorted(h["units"]["escalation"])},
-            "confidence": "high" if e0["verdict"] == "affected" and (not to_root or escal[0]["verdict"] == "affected")
-            and (not to_root or escal[0]["basis"] == "cvss") else "low",
+            "confidence": "high" if e0["verdict"] == "affected" and (
+                not escal or mis or (escal[0]["verdict"] == "affected" and escal[0]["basis"] == "cvss")) else "low",
         })
     order = {"P1": 0, "P2": 1, "P3": 2}
     out.sort(key=lambda p: (order[p["priority"]], p["kind"] != "remote-to-root", not p["fresh"], not p["kev"],
