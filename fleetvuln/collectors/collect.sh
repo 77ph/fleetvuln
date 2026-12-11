@@ -788,15 +788,18 @@ aud_hex() {   # FILE PATH: the F block for FILE (reported as PATH) when it has a
     od -An -v -tx1 -j "${at% *}" -N "${at#* }" "$1" 2>/dev/null | tr -d ' \n' | fold -w 128 | sed 's/^/X\t/'
     printf '\nF\tinstalled\t*\nF\tend\n'
 }
+# running programs (root sees every process) with their mount namespace: a process in a container is read with that
+# container, under the path it has there (a function: bash before 4.3 misparses a case inside $(...))
+aud_procs() {
+    for p in /proc/[0-9]*; do
+        x=$(readlink "$p/exe" 2>/dev/null) || continue
+        case "$x" in /*" (deleted)") continue ;; /*) ;; *) continue ;; esac
+        printf '%s\t%s\t%s\n' "$(readlink "$p/ns/mnt" 2>/dev/null)" "${p#/proc/}" "$x"
+    done | head -n 4000
+}
 AUDPROCS=""
 if [ "${FV_AUDITABLE:-1}" = 1 ] && have od; then
-    # running programs (root sees every process) with their mount namespace: a process in a container is read with
-    # that container, under the path it has there
-    AUDPROCS=$(for p in /proc/[0-9]*; do
-                   x=$(readlink "$p/exe" 2>/dev/null) || continue
-                   case "$x" in /*" (deleted)") continue ;; /*) ;; *) continue ;; esac
-                   printf '%s\t%s\t%s\n' "$(readlink "$p/ns/mnt" 2>/dev/null)" "${p#/proc/}" "$x"
-               done | head -n 4000)
+    AUDPROCS=$(aud_procs)
     MYMNT=$(readlink /proc/self/ns/mnt 2>/dev/null)
     # then where programs nobody packaged are installed
     { printf '%s\n' "$AUDPROCS" | awk -F '\t' -v m="$MYMNT" '$1 == m { printf "%s\t/proc/%s/exe\n", $3, $2 }'
