@@ -24,7 +24,7 @@
 #   K begin <name> <image> <image-id> <network-mode> <published ports> <networks> <workdir> <routing hints>
 #   ...  the lines of one running container (M os.*, P, L, F, W), read from its root filesystem
 #   K end
-#   A <service> <on|off|unknown> <executable|-> <why>   does a datastore or control API require authentication
+#   A <service> <on|off|unknown> <executable|-> <why>   does a datastore, control API or admin interface require authentication
 #   W <message>                               warning (collection degraded)
 #
 # Usage:  sh collect.sh > inventory.txt
@@ -816,9 +816,9 @@ if [ "${FV_AUDITABLE:-1}" = 1 ] && have od; then
 fi
 
 # ------------------------------------------------------------------ services that answer without authentication
-# Datastores and control APIs serve anyone who connects unless authentication is turned on. For each one running on
-# the host: whether it is, read from its command line and its configuration file. Only the verdict and fixed words
-# saying why are sent, never a value from the file.
+# Datastores, control APIs and admin interfaces serve anyone who connects unless authentication is turned on. For
+# each one running on the host: whether it is, read from its command line and its configuration file. Only the
+# verdict and fixed words saying why are sent, never a value from the file.
 #   A <service> <on|off|unknown> <executable|-> <why>
 # au_val FILE KEY: the value of the last active 'KEY value', 'KEY: value' or 'KEY = value' line ('' when none)
 au_val() {
@@ -842,6 +842,103 @@ au_redis() {   # PORT: the configuration file of the instance on PORT, then its 
         return
     done
     if [ "${au_unread:-0}" = 1 ]; then echo "unknown config-unreadable"; else echo "unknown config-not-found"; fi
+}
+au_ini() {     # FILE SECTION KEY: the value of KEY in [SECTION] of an INI file (Grafana)
+    awk -v s="$2" -v k="$3" '{ l = $0; sub(/^[[:space:]]+/, "", l) }
+        l ~ /^[;#]/ { next }
+        l ~ /^\[/ { sec = l; gsub(/^\[|\].*$/, "", sec); next }
+        sec == s && index(l, "=") { kk = substr(l, 1, index(l, "=") - 1); sub(/[[:space:]]+$/, "", kk)
+            if (kk == k) { v = substr(l, index(l, "=") + 1); sub(/^[[:space:]]+/, "", v); sub(/[[:space:]]+$/, "", v); val = v } }
+        END { print val }' "$1" 2>/dev/null
+}
+au_yaml() {    # FILE a.b.c: the scalar at that path of a YAML file, '' when none (block style only)
+    awk -v want="$2" '{ l = $0; sub(/[[:space:]]#.*/, "", l); sub(/^#.*/, "", l) }
+        l ~ /^[[:space:]]*$/ || l ~ /^[[:space:]]*-/ || !index(l, ":") { next }
+        { match(l, /^ */); ind = RLENGTH; t = substr(l, ind + 1)
+          k = substr(t, 1, index(t, ":") - 1); v = substr(t, index(t, ":") + 1)
+          sub(/^[[:space:]]+/, "", v); sub(/[[:space:]]+$/, "", v); gsub(/^["'"'"']|["'"'"']$/, "", v)
+          while (0 < n && ind <= lv[n]) n--
+          n++; lv[n] = ind; ky[n] = k
+          path = ky[1]; for (i = 2; i <= n; i++) path = path "." ky[i]
+          if (path == want) val = v }
+        END { print val }' "$1" 2>/dev/null
+}
+au_grafana() {  # CONFIG
+    [ -r "$1" ] || { echo "unknown config-unreadable"; return; }
+    an=$(au_ini "$1" auth.anonymous enabled)
+    if [ "$an" = true ]; then
+        if [ "$(au_ini "$1" auth.anonymous org_role)" = Admin ]; then echo "off anonymous-access anonymous-admin"
+        else echo "off anonymous-access"; fi
+    elif [ "$(au_ini "$1" auth.proxy enabled)" = true ] && [ -z "$(au_ini "$1" auth.proxy whitelist)" ]; then
+        echo "off auth-proxy-without-whitelist"
+    else echo "on login-required"
+    fi
+}
+au_jenkins() {  # JENKINS_HOME
+    f=$1/config.xml
+    if ! [ -e "$f" ]; then echo "unknown config-not-found"
+    elif ! [ -r "$f" ]; then echo "unknown config-unreadable"
+    elif grep -qs '<useSecurity>false' "$f"; then echo "off security-disabled"
+    elif grep -qs 'AuthorizationStrategy$Unsecured' "$f"; then echo "off unsecured-authorization"
+    elif grep -qsE 'Hudson\.Administer:anonymous|Administer:anonymous' "$f"; then echo "off anonymous-administer"
+    elif grep -qs '<denyAnonymousReadAccess>false' "$f"; then echo "unknown anonymous-read"
+    else echo "on login-required"
+    fi
+}
+au_kubelet() {  # the command line: the flags' defaults, then the config file's, then flags given
+    an=true; md=AlwaysAllow; cf=""
+    for w in "$@"; do case "$w" in --config=*) cf=${w#--config=} ;; esac; done
+    if [ -n "$cf" ]; then
+        an=false; md=Webhook
+        [ -r "$cf" ] || { echo "unknown config-unreadable"; return; }
+        v=$(au_yaml "$cf" authentication.anonymous.enabled); [ -n "$v" ] && an=$v
+        v=$(au_yaml "$cf" authorization.mode); [ -n "$v" ] && md=$v
+    fi
+    for w in "$@"; do
+        case "$w" in --anonymous-auth=*) an=${w#--anonymous-auth=} ;; --authorization-mode=*) md=${w#--authorization-mode=} ;; esac
+    done
+    if [ "$an" = true ] && [ "$md" = AlwaysAllow ]; then echo "off anonymous-auth always-allow"
+    elif [ "$md" = AlwaysAllow ]; then echo "on client-auth-required always-allow"
+    elif [ "$an" = true ]; then echo "on anonymous-auth webhook-authorization"
+    else echo "on anonymous-auth-off"
+    fi
+}
+au_prometheus() {  # the command line
+    wc=""; adm=""
+    for w in "$@"; do
+        case "$w" in --web.config.file=*) wc=${w#--web.config.file=} ;; --web.enable-admin-api|--web.enable-lifecycle) adm=" admin-api" ;; esac
+    done
+    if [ -z "$wc" ]; then echo "off no-web-config$adm"
+    elif ! [ -r "$wc" ]; then echo "unknown config-unreadable"
+    elif grep -qsE '^[[:space:]]*basic_auth_users[[:space:]]*:' "$wc" ||
+         grep -qsE 'client_auth_type[[:space:]]*:[[:space:]]*"?RequireAndVerifyClientCert' "$wc"; then echo "on web-config-auth"
+    else echo "off no-web-config-auth$adm"
+    fi
+}
+au_jupyter() {  # PID, then the command line: an empty token and no password is a shell for anyone
+    tok=unset; pw=""
+    for w in "$@"; do
+        case "$w" in
+            --*App.token=|--*App.token=\'\'|--*App.token=\"\"|--IdentityProvider.token=|--IdentityProvider.token=\'\'|--IdentityProvider.token=\"\") tok=empty ;;
+            --*App.token=*|--IdentityProvider.token=*) tok=set ;;
+            --*App.password=?*|--*hashed_password=?*) pw=1 ;;
+        esac
+    done
+    uid=$(awk '$1 == "Uid:" { print $2 }' "/proc/$1/status" 2>/dev/null)
+    home=$(awk -F: -v u="$uid" '$3 == u { print $6; exit }' /etc/passwd 2>/dev/null)
+    for f in "$home"/.jupyter/jupyter_server_config.py "$home"/.jupyter/jupyter_notebook_config.py \
+             "$home"/.jupyter/jupyter_lab_config.py "$home"/.jupyter/jupyter_server_config.json \
+             "$home"/.jupyter/jupyter_notebook_config.json; do
+        [ -n "$home" ] && [ -e "$f" ] || continue
+        [ -r "$f" ] || { echo "unknown config-unreadable"; return; }
+        grep -qsE "(App|IdentityProvider)\.token[[:space:]]*=[[:space:]]*(''|\"\")" "$f" && [ "$tok" = unset ] && tok=empty
+        grep -qsE '"token"[[:space:]]*:[[:space:]]*""' "$f" && [ "$tok" = unset ] && tok=empty
+        grep -qsE "(password|hashed_password)[\"']?[[:space:]]*[=:][[:space:]]*[u]?[\"'][^\"']" "$f" && pw=1
+    done
+    if [ -n "$pw" ]; then echo "on password"
+    elif [ "$tok" = empty ]; then echo "off empty-token"
+    else echo "on token"
+    fi
 }
 if [ "${FV_AUTH:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
     for p in /proc/[0-9]*; do
@@ -897,17 +994,43 @@ if [ "${FV_AUTH:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
                 elif [ "$tcp" = 1 ]; then printf 'A\tdocker-api\toff\t%s\ttcp-without-tlsverify\n' "$x"
                 fi ;;
             java)
-                case " $cl " in *org.elasticsearch.bootstrap*) ;; *) continue ;; esac
-                cd=/etc/elasticsearch
-                for w in $cl; do case "$w" in -Des.path.conf=*) cd=${w#-Des.path.conf=} ;; esac; done
-                f=$cd/elasticsearch.yml
-                if ! [ -r "$f" ]; then v="unknown config-unreadable"
-                else
-                    s=$(au_val "$f" 'xpack\.security\.enabled')
-                    case "$s" in true) v="on xpack-security" ;; false) v="off xpack-security-disabled" ;;
-                                 *) v="unknown xpack-security-unset" ;; esac
-                fi
-                printf 'A\telasticsearch\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+                case " $cl " in
+                    *org.elasticsearch.bootstrap*)
+                        cd=/etc/elasticsearch
+                        for w in $cl; do case "$w" in -Des.path.conf=*) cd=${w#-Des.path.conf=} ;; esac; done
+                        f=$cd/elasticsearch.yml
+                        if ! [ -r "$f" ]; then v="unknown config-unreadable"
+                        else
+                            s=$(au_val "$f" 'xpack\.security\.enabled')
+                            case "$s" in true) v="on xpack-security" ;; false) v="off xpack-security-disabled" ;;
+                                         *) v="unknown xpack-security-unset" ;; esac
+                        fi
+                        printf 'A\telasticsearch\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+                    *jenkins.war*)
+                        jh=/var/lib/jenkins
+                        for w in $cl; do case "$w" in -DJENKINS_HOME=*) jh=${w#-DJENKINS_HOME=} ;; esac; done
+                        v=$(au_jenkins "$jh")
+                        printf 'A\tjenkins\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+                esac ;;
+            grafana-server|grafana)
+                [ "$a0" = grafana ] && [ "$2" != server ] && continue
+                gc=/etc/grafana/grafana.ini; nx=""
+                for w in $cl; do
+                    [ -n "$nx" ] && { gc=$w; nx=""; continue; }
+                    case "$w" in --config=*|-config=*) gc=${w#*=} ;; --config|-config) nx=1 ;; esac
+                done
+                v=$(au_grafana "$gc")
+                printf 'A\tgrafana\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+            kubelet)
+                v=$(au_kubelet "$@")
+                printf 'A\tkubelet\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+            prometheus)
+                v=$(au_prometheus "$@")
+                printf 'A\tprometheus\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+            jupyter-lab|jupyter-notebook|jupyter-server|jupyter|python*)
+                case " $cl " in *jupyter-lab*|*jupyter-notebook*|*jupyter-server*|*jupyter_server*|*" -m notebook"*|*"jupyter lab"*|*"jupyter notebook"*|*"jupyter server"*) ;; *) continue ;; esac
+                v=$(au_jupyter "${p#/proc/}" "$@")
+                printf 'A\tjupyter\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
         esac
     done | awk '!s[$0]++' | head -n 200
 fi
