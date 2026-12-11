@@ -1,16 +1,22 @@
 """Dependency lock files the collector found under site roots (composer.lock, package-lock.json,
 npm-shrinkwrap.json, yarn.lock, Cargo.lock): parsed here, not on the host. A locked package that is not installed beside the
-lock file (vendor/, node_modules/) is not on disk, so it is not a component; the count is reported instead."""
+lock file (vendor/, node_modules/) is not on disk, so it is not a component; the count is reported instead.
+
+A Rust program built with cargo auditable carries its own dependency list (ELF section .dep-v0: zlib-compressed JSON);
+the collector sends the section as hex in a block of kind cargo-auditable, and every crate in it is compiled into
+that program."""
 from __future__ import annotations
 
 import json
 import re
+import zlib
 from typing import Optional
 
 KINDS = {"composer.lock": "Packagist", "package-lock.json": "npm", "npm-shrinkwrap.json": "npm", "yarn.lock": "npm",
-         "Cargo.lock": "crates.io"}
+         "Cargo.lock": "crates.io", "cargo-auditable": "crates.io"}
 SCOPES = ("site", "dev")
 MAX_PER_FILE = 20000
+MAX_AUDITABLE = 8 << 20  # decompressed size of one program's dependency list
 _NAME = re.compile(r"^(@[A-Za-z0-9._~-]+/)?[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)?$")
 _VER = re.compile(r"^[0-9A-Za-z.+_~-]{1,100}$")
 
@@ -53,6 +59,8 @@ def components(block: dict) -> tuple:
             found = _yarn(text)
         elif kind == "Cargo.lock":
             found = _cargo(text)
+        elif kind == "cargo-auditable":
+            return _auditable(path, text)
         else:
             found = _npm(json.loads(text))
     except (ValueError, RecursionError, TypeError, AttributeError) as e:
@@ -87,6 +95,34 @@ def components(block: dict) -> tuple:
 
 
 _BESIDE = {"composer.lock": "vendor", "Cargo.lock": "target"}
+
+
+def _auditable(path: str, text: str) -> tuple:
+    """The crates cargo auditable recorded in the program at path: registry crates only (a local or git crate has no
+    crates.io data). A build dependency (build script, procedural macro) ran when the program was built and is not
+    in it; it is kept, marked, so its findings say so."""
+    try:
+        z = zlib.decompressobj()
+        raw = z.decompress(bytes.fromhex("".join(text.split())), MAX_AUDITABLE)
+        if z.unconsumed_tail:
+            raise ValueError("dependency list larger than 8 MB")
+        pk = json.loads(raw.decode("utf-8")).get("packages")
+        if not isinstance(pk, list):
+            raise ValueError("no package list")
+    except (ValueError, UnicodeDecodeError, zlib.error, AttributeError, RecursionError) as e:
+        return [], [f"cargo auditable data not readable: {path[:200]} ({str(e)[:80]})"]
+    out, seen = [], set()
+    for p in pk[:MAX_PER_FILE]:
+        if not isinstance(p, dict) or p.get("source") != "crates.io":
+            continue
+        name, ver = str(p.get("name") or ""), str(p.get("version") or "")
+        if not _NAME.match(name) or not _VER.match(ver) or (name, ver) in seen:
+            continue
+        seen.add((name, ver))
+        build = p.get("kind") == "build"
+        out.append({"class": "ecosystem", "ecosystem": "crates.io", "name": name, "version": ver, "path": path,
+                    "detection": "cargo auditable", "extra": {"binary": path, "build": build}})
+    return out, []
 
 
 def _cargo(text: str) -> list:

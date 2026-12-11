@@ -177,6 +177,10 @@ def reach_state(host, comp, vuln) -> tuple:
         return "conditional", f"needs a foothold on the host first (CVSS AV:{av})"
     names = component_names(comp)
     f = loads(host["facts"], {}) or {}
+    binary = _binary_of(comp)
+    if binary is not None and binary.get("build"):
+        return "unreachable", (f"a build dependency of {binary.get('binary', '?')} (a build script or procedural "
+                               "macro): it ran when the program was built and is not compiled into it")
     if f.get("container.route") and comp["class"] == "ecosystem":
         # the application a container runs, and its dependencies: in the request path whenever input gets in
         if f["container.route"] in ("isolated", "no-network"):
@@ -212,6 +216,8 @@ def reach_state(host, comp, vuln) -> tuple:
     prof = profile_of(comp)
     if prof is not None:
         return _app_reach(host, comp, prof, src, data)
+    if binary is not None:
+        return _binary_reach(host, binary.get("binary") or "", src)
     lock = _lockfile_of(comp)
     if lock is not None:
         # a dependency installed under a site root: served the way the application there is served
@@ -278,6 +284,30 @@ def reach_state(host, comp, vuln) -> tuple:
         return "conditional", ("parses files a web application may hand it (uploads, imports, fetched URLs): "
                                "reachable only if the application routes attacker input to it")
     return "unreachable", "does not listen on a public address"
+
+
+def _binary_of(comp) -> Optional[dict]:
+    """extra of a crate cargo auditable recorded in a program: {binary, build}."""
+    keys = comp.keys() if hasattr(comp, "keys") else comp
+    if comp["class"] != "ecosystem" or "extra" not in keys or not comp["extra"]:
+        return None
+    extra = comp["extra"] if isinstance(comp["extra"], dict) else loads(comp["extra"], {})
+    return extra if isinstance(extra, dict) and extra.get("binary") else None
+
+
+def _binary_reach(host, path: str, src: str) -> tuple:
+    """A crate compiled into a Rust program: reached when that program listens on a public address."""
+    what = f"a crate compiled into {path}"
+    e = host_exposure(host["facts"])
+    if e["derived"] == "unknown":
+        return "unverified", f"{what} on an internet-facing host (listeners not collected)"
+    cands = [x for x in e["listeners"] if x["reach"] == "public" or (src == "label" and x["reach"] == "private")]
+    own = [x for x in cands if path and (x.get("exe") or "").replace(" (deleted)", "") == path]
+    if own:
+        more = f" and {len(own) - 1} more" if len(own) > 1 else ""
+        return "reachable", f"{what}, which listens: {describe(own[0])}{more}"
+    return "conditional", (f"{what}: the program does not listen on a public address; its code runs when a user, a "
+                           "job or a local service invokes it")
 
 
 def _lockfile_of(comp) -> Optional[dict]:

@@ -143,8 +143,34 @@ turns this off):
 
 Homes are `/root` and `/home/*`. Such code runs when someone invokes it, so a finding in it is `conditional`, unless a
 public listener runs from where it is installed, or runs its runtime (`node` for npm, `python` for pipx and pip),
-which may have loaded it: then `unverified`. A dependency compiled into a Rust binary (cargo-auditable) is not read
-yet.
+which may have loaded it: then `unverified`.
+
+## Rust programs built with cargo auditable
+
+[cargo auditable](https://github.com/rust-secure-code/cargo-auditable) writes a program's dependency list into the
+program itself: an ELF section `.dep-v0` holding zlib-compressed JSON. Alpine and NixOS, among others, build their Rust
+packages this way, and so do some projects' release builds. The collector finds the section through the ELF headers
+alone: `od` reads the 64-byte header, the section header table and the section name table, then the section (at most
+512 KB). Nothing is run. It is sent as hex in a block of kind `cargo-auditable`, and the server decompresses it and
+reads the crates (`FV_AUDITABLE=0` turns this off).
+
+Programs looked at:
+* the program of every running process (root sees all of them);
+* every executable in `/usr/local/bin`, `/usr/local/sbin`, `/opt/*/bin`, `/srv/*/bin`, `~/.cargo/bin` and
+  `FV_EXTRA_DIRS`;
+* in a running container, the programs its processes run, under their paths there.
+
+Only crates from crates.io become components, since a local or git crate has no advisory data. Each is matched like
+any crates.io package, at the program's path:
+
+| The crate | Reachability |
+|---|---|
+| compiled into a program that listens on a public address | `reachable` |
+| compiled into a program that does not listen | `conditional`: its code runs when someone or something invokes the program |
+| a build dependency (a build script or procedural macro) | `unreachable`: it ran when the program was built and is not in it |
+| in a container | the container's route, like any application dependency there |
+
+A Rust program built without cargo auditable carries no such list, so its crates are not seen.
 
 ## Adding a profile
 
