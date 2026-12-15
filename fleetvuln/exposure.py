@@ -290,6 +290,11 @@ def reach_state(host, comp, vuln) -> tuple:
         if not web:
             return "unreachable", "no public web listener to serve it through"
         php = _php_wiring(host, comp, names, web)
+        if php is not None and php[0]:
+            gate = _gated(host, None, web)   # PHP runs only for requests nginx let through
+            if gate:
+                return "conditional", (f"{php[1]}; but every site nginx serves asks for {gate} first: reachable "
+                                       "without authentication only through a flaw in that check")
         if php is not None:
             return ("reachable" if php[0] else "unreachable"), php[1]
         if php_branch(comp) is not None:
@@ -341,6 +346,9 @@ def _webroot_reach(host, comp, src: str) -> tuple:
     off = _not_served(host, path, web)
     if off:
         return "unreachable", f"{path}, but {off}"
+    gate = _gated(host, path, web)
+    if gate:
+        return "conditional", f"{path}, but nginx serves its directory only to a client with {gate}"
     return "reachable", f"anyone can request {path.rsplit('/', 1)[-1]}: nginx serves its directory ({describe(web[0])})"
 
 
@@ -769,6 +777,46 @@ def _not_served(host, path: str, web: list) -> Optional[str]:
             "requested")
 
 
+_GATE_WORDS = {"basic": "a password (auth_basic)", "request": "a login checked by another service (auth_request)",
+               "allow": "an address on its allow list (allow ... deny all)"}
+
+
+def _gated(host, path: str, web: list) -> Optional[str]:
+    """What nginx asks before it serves the files at path (every file it serves, for path None), or None when anyone
+    may request them: nginx is the only public web server, and every server block whose root covers the path
+    guards all of it (nginx.gates)."""
+    f = loads(host["facts"], {}) or {}
+    gates, roots = f.get("nginx.gates"), f.get("nginx.roots")
+    if not gates or roots is None or (path is not None and not path.startswith("/")):
+        return None
+    if any("nginx" not in _listener_names(x) for x in web):
+        return None
+    roots = str(roots).split()
+    if "variable" in roots:
+        return None
+    if path is None:
+        covering = roots
+    else:
+        p = path.rstrip("/") or "/"
+        covering = [r for r in roots if r == "/" or p == r or p.startswith(r + "/") or r.startswith(p + "/")]
+    by_root = {}
+    for g in str(gates).split():
+        r, _, kinds = g.rpartition("=")
+        by_root.setdefault(r, []).append(set(kinds.split("+")))
+    need = set()
+    for r in covering:
+        if r not in by_root:
+            return None   # served through an alias or a script path: who may request it is not known
+        for kinds in by_root[r]:
+            kinds &= set(_GATE_WORDS)
+            if not kinds:
+                return None
+            need |= kinds
+    if not covering or not need:
+        return None
+    return " or ".join(_GATE_WORDS[k] for k in sorted(need))
+
+
 def _app_reach(host, comp, prof: dict, src: str, data: dict) -> tuple:
     """A web application found by its profile (data/apps), or one of its extensions. Every file under the site's
     root can be requested directly, so an installed extension counts whether or not it is enabled."""
@@ -787,6 +835,10 @@ def _app_reach(host, comp, prof: dict, src: str, data: dict) -> tuple:
     off = _not_served(host, prof.get("root") or comp["path"] or "", web)
     if off:
         return "unreachable", f"{what}, but {off}"
+    gate = _gated(host, prof.get("root") or comp["path"] or "", web)
+    if gate:
+        return "conditional", (f"{what}, but nginx serves it only to a client with {gate}: reachable without "
+                               "authentication only through a flaw in that check, or with stolen credentials")
     if prof.get("runtime") != "php":
         return "unverified", f"{what} under a public web listener ({describe(web[0])}); how it is served is not known"
     php = _php_wiring(host, comp, set(), web, branch="default")

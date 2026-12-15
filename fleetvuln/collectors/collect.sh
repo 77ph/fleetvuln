@@ -457,6 +457,43 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         done
     }
 
+    # who may request what a server block serves: 'ROOT GATE' for each root a server block declares. GATE is
+    # basic, request and/or allow (auth_basic, auth_request, allow + deny all) joined with '+', each counted only
+    # when it guards the whole server block: set in it or inherited from http, and switched off (auth_basic off,
+    # auth_request off) or replaced (allow/deny of its own) in none of its locations. Otherwise 'open'.
+    ng_gates() {
+        printf '%s\n' "$1" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
+            { t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t) }
+            t == "" { next }
+            t == "{" { d++; if (pend == "server") { n++; sd[d] = n }
+                       if (pend == "location") lc[d] = 1
+                       pend = ""; st = ""; next }
+            t == "}" { delete sd[d]; delete lc[d]; d--; st = ""; next }
+            t == ";" { cur = 0; inl = 0
+                       for (i = d; 0 < i; i--) { if (i in lc) inl = 1; if (i in sd) { cur = sd[i]; break } }
+                       c = split(st, w, /[[:space:]]+/); k = w[1]; v = w[2]; gsub(/["\047]/, "", v)
+                       if (k == "auth_basic" || k == "auth_request") {
+                           g = (k == "auth_basic" ? "b" : "r")
+                           if (!cur) { if (v == "off") gl[g] = 0; else gl[g] = 1 }
+                           else if (inl) { if (v == "off") lo[cur, g] = 1 }
+                           else if (v == "off") so[cur, g] = 1; else sv[cur, g] = 1 }
+                       if (k == "allow" || k == "deny") {
+                           if (!cur) { ga = 1; if (k == "deny" && v == "all") gd = 1; if (k == "allow" && v == "all") gall = 1 }
+                           else if (inl) la[cur] = 1
+                           else { sa[cur] = 1; if (k == "deny" && v == "all") sdn[cur] = 1; if (k == "allow" && v == "all") sal[cur] = 1 } }
+                       if (cur && k == "root" && c == 2 && v !~ /[$]/) { sub(/\/+$/, "", v); rt[cur] = rt[cur] " " (v == "" ? "/" : v) }
+                       st = ""; pend = ""; next }
+            { st = (st == "" ? t : st " " t)
+              if (st == "server") pend = "server"; else if (st ~ /^location[[:space:]]/) pend = "location"; else pend = "" }
+            END { for (i = 1; i <= n; i++) {
+                      g = ""
+                      if (((i SUBSEP "b") in sv || (gl["b"] && !((i SUBSEP "b") in so))) && !((i SUBSEP "b") in lo)) g = g "+basic"
+                      if (((i SUBSEP "r") in sv || (gl["r"] && !((i SUBSEP "r") in so))) && !((i SUBSEP "r") in lo)) g = g "+request"
+                      if (!(i in la) && ((i in sa) ? ((i in sdn) && !(i in sal)) : (gd && !gall))) g = g "+allow"
+                      g = (g == "" ? "open" : substr(g, 2))
+                      c = split(rt[i], w, " "); for (j = 1; j <= c; j++) print w[j], g } }'
+    }
+
     # nginx: features enabled anywhere in its configuration (sites-available and backups excluded: not loaded)
     NGCONF=""
     for b in $(for d in $(probe_dirs); do [ -x "$d/nginx" ] && printf '%s\n' "$d/nginx"; done | awk '!s[$0]++'); do
@@ -472,6 +509,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGROOTS=""
     NGSERVED=""
     NGDOT=""
+    NGGATE=""
     for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
         [ -r "$c" ] || continue
         d=${c%/*}
@@ -524,6 +562,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
             NGPROXY="$NGPROXY $(ng_pass "${k}_pass" "$body" | tr '\n' ' ')"
         done
         printf '%s\n' "$body" | grep -qE '(^|[[:space:];])fastcgi_pass[[:space:]]' && NGUP="$NGUP fastcgi"
+        NGGATE="$NGGATE $(ng_gates "$body" | tr ' ' '=' | tr '\n' ' ')"
         # files whose name starts with a dot (.git, .env): does a server block refuse them all (a location for /. or
         # /\. alone, or followed by (?!...), * or .*, that denies all or returns 403/404; /\.ht refuses only .ht*)?
         # 'ROOT deny|open' for each root a server block declares
@@ -556,6 +595,8 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
         meta fact.nginx.fastcgi "$(printf '%s\n' $NGFCGI | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
         # where it forwards requests (proxy, grpc, uwsgi, scgi): which local services and containers it exposes
         meta fact.nginx.roots "$(printf '%s\n' $NGSERVED | awk 'NF && !s[$0]++' | head -n 300 | tr '\n' ' ' | sed 's/ $//')"
+        # who may request each root: ROOT=open, or =basic, =request, =allow joined with '+' (one entry per server block)
+        meta fact.nginx.gates "$(printf '%s\n' $NGGATE | awk 'NF' | head -n 300 | tr '\n' ' ' | sed 's/ $//')"
         meta fact.nginx.proxy "$(printf '%s\n' $NGPROXY | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"
     fi
 

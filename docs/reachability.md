@@ -267,6 +267,30 @@ Not judged:
 - native nftables tables (firewalld, hand-written nft configurations), which are not read yet. A base chain there can
   only drop more, so it never makes a port read as `filtered` open.
 
+## Behind a login or an allow list
+
+A site that nginx serves only after `auth_basic`, `auth_request` or an allow list is not open to anyone on the
+internet. The attacker needs credentials, an allowed address, or a flaw in the check itself. Such a finding is
+`conditional`, not `reachable`.
+
+The collector reads each server block and sends `nginx.gates`, one `ROOT=GATE` entry per root a server block
+declares. GATE is `basic`, `request` and/or `allow`, joined with `+`, or `open`. A gate counts only when it guards the
+whole server block:
+- it is set in the server block, or inherited from `http` and not switched off there;
+- no location switches it off (`auth_basic off`, `auth_request off`);
+- for `allow`, no location has an allow or deny of its own (nginx then replaces the server's list for that location),
+  and the server's list ends in `deny all` with no `allow all`.
+
+A gate set only in `location /` counts for nothing, because a `location ~ \.php$` beside it is not inside it.
+
+On the server:
+- **an application or a file in the web root** is `conditional` when every server block whose root covers it is
+  gated. A root in two server blocks, one of them open, is open. A path served through an alias or a fixed script
+  path that `nginx.gates` does not cover is not judged;
+- **PHP itself** is `conditional` when it is wired to nginx and every site nginx serves is gated, because PHP runs
+  only for requests nginx let through;
+- **TLS libraries and nginx itself** are not affected, because they handle the request before the check.
+
 ## An external scan
 
 From the host you cannot see a firewall in front of it, or a NAT that forwards a public port to a private address.
@@ -300,6 +324,7 @@ A loopback listener is never judged.
 | Fact | Used for |
 |---|---|
 | `exposure.listeners` (address, port, executable, process, package, user) | entry: who listens where, as whom |
+| `nginx.gates` | does nginx ask for a login or an allowed address before it serves a root |
 | `exposure.listeners[].firewall`, `firewall.v4`, `firewall.v6` | the host firewall: is a listening port dropped |
 | `exposure.users` (`U` records), `cloud` | after the entry: what a foothold as that user gets |
 | `nginx.upstreams`, `nginx.fastcgi`, `php.fpm_pools` | hand-off: which PHP branch nginx reaches |
