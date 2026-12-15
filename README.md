@@ -116,6 +116,7 @@ least-privilege tokens (`read`, `inventory`, `agent`, `admin`).
 * [ROADMAP.md](ROADMAP.md) — where the project is going, and what is out of scope
 * [docs/legacy-and-heterogeneous.md](docs/legacy-and-heterogeneous.md) — EOL systems, SSH-only hosts, appliances, source builds, air-gapped segments
 * [docs/architecture.md](docs/architecture.md) — data model, correlation rules, extension points
+* [docs/red-team-tooling-2026.md](docs/red-team-tooling-2026.md) — how agentic attack tools choose and reach targets, and the gaps that leaves for a host-side monitor
 * [docs/requirements-traceability.md](docs/requirements-traceability.md) — every requirement ID → code → test
 * [examples/fleet.toml](examples/fleet.toml) — a heterogeneous example fleet
 * [contrib/](contrib/) — systemd units, cron entries
