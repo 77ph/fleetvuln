@@ -461,6 +461,9 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     # basic, request and/or allow (auth_basic, auth_request, allow + deny all) joined with '+', each counted only
     # when it guards the whole server block: set in it or inherited from http, and switched off (auth_basic off,
     # auth_request off) or replaced (allow/deny of its own) in none of its locations. Otherwise 'open'.
+    # An allow list is 'allow-spoofable' when the realip module trusts a client-supplied header from (nearly) any
+    # address (set_real_ip_from 0.0.0.0/0, ::/0 or another prefix shorter than /8, /16 for IPv6) in the server
+    # block, any of its locations or http: then anyone can name an allowed address.
     ng_gates() {
         printf '%s\n' "$1" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
             { t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t) }
@@ -481,6 +484,8 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                            if (!cur) { ga = 1; if (k == "deny" && v == "all") gd = 1; if (k == "allow" && v == "all") gall = 1 }
                            else if (inl) la[cur] = 1
                            else { sa[cur] = 1; if (k == "deny" && v == "all") sdn[cur] = 1; if (k == "allow" && v == "all") sal[cur] = 1 } }
+                       if (k == "set_real_ip_from" && v ~ /\/[0-9]+$/) { pl = v; sub(/.*\//, "", pl)
+                           if ((v ~ /:/) ? (pl + 0 < 16) : (pl + 0 < 8)) { if (cur) rb[cur] = 1; else grb = 1 } }
                        if (cur && k == "root" && c == 2 && v !~ /[$]/) { sub(/\/+$/, "", v); rt[cur] = rt[cur] " " (v == "" ? "/" : v) }
                        st = ""; pend = ""; next }
             { st = (st == "" ? t : st " " t)
@@ -489,7 +494,8 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                       g = ""
                       if (((i SUBSEP "b") in sv || (gl["b"] && !((i SUBSEP "b") in so))) && !((i SUBSEP "b") in lo)) g = g "+basic"
                       if (((i SUBSEP "r") in sv || (gl["r"] && !((i SUBSEP "r") in so))) && !((i SUBSEP "r") in lo)) g = g "+request"
-                      if (!(i in la) && ((i in sa) ? ((i in sdn) && !(i in sal)) : (gd && !gall))) g = g "+allow"
+                      if (!(i in la) && ((i in sa) ? ((i in sdn) && !(i in sal)) : (gd && !gall)))
+                          g = g ((grb || (i in rb)) ? "+allow-spoofable" : "+allow")
                       g = (g == "" ? "open" : substr(g, 2))
                       c = split(rt[i], w, " "); for (j = 1; j <= c; j++) print w[j], g } }'
     }

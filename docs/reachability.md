@@ -281,6 +281,13 @@ whole server block:
 - for `allow`, no location has an allow or deny of its own (nginx then replaces the server's list for that location),
   and the server's list ends in `deny all` with no `allow all`.
 
+An allow list does not count when nginx takes the client's address from a header that any client can set. That is
+the case when `set_real_ip_from` trusts almost every address (`0.0.0.0/0`, `::/0`, or a prefix shorter than /8 for
+IPv4 or /16 for IPv6), in the server block, any of its locations or `http`. Automated attack tools forge
+`X-Forwarded-For` and `X-Real-IP` as soon as they get a 403 (`docs/red-team-tooling-2026.md`). Such a gate is sent
+as `allow-spoofable`, and a finding behind it stays `reachable` with a note saying why. Trusting only your own
+proxies (`set_real_ip_from 198.51.100.0/24`) keeps the list.
+
 A gate set only in `location /` counts for nothing, because a `location ~ \.php$` beside it is not inside it.
 
 On the server:
