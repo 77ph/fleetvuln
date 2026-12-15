@@ -355,6 +355,21 @@ def cmd_config(args):
         sys.exit(0 if not errs else 1)
 
 
+def cmd_scan(args):
+    from . import scan
+    db = _db(args)
+    with open(args.file, "rb") as f:
+        data = f.read(scan.MAX_BYTES + 1)
+    try:
+        res = scan.import_scan(db, data, _human(), host=args.host, vantage=args.vantage)
+    except scan.ScanError as e:
+        raise SystemExit(f"fleetvuln: {e}")
+    if args.correlate and res["hosts"]:
+        from .correlate.runner import correlate
+        res["correlation"] = correlate(db, host_ids=res["hosts"], log=lambda m: None)
+    _out(args, res)
+
+
 def cmd_export(args):
     from .portability import export_all
     db = _db(args)
@@ -476,6 +491,15 @@ def main(argv=None):
     x = cs.add_parser("check")
     x.add_argument("file")
     s.set_defaults(fn=cmd_config)
+
+    s = sub.add_parser("scan", help="import an external scan (nmap -oX) as evidence of what the internet reaches")
+    ss = s.add_subparsers(dest="scmd", required=True)
+    x = ss.add_parser("import")
+    x.add_argument("file", help="nmap XML output (nmap -oX FILE ...), run from the internet")
+    x.add_argument("--host", help="put the whole scan on this host (the public address NAT forwards to it)")
+    x.add_argument("--vantage", default="internet", help="where the scan ran from (only 'internet' is used for now)")
+    x.add_argument("--correlate", action="store_true", help="re-evaluate the hosts now")
+    x.set_defaults(fn=cmd_scan)
 
     s = sub.add_parser("export", help="export everything that is yours as JSON")
     s.add_argument("-o", "--output")

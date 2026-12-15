@@ -72,6 +72,15 @@ class ServerSecurityTest(unittest.TestCase):
         s.close()
         return out
 
+    def test_scan_import_needs_agent(self):
+        doc = b'<nmaprun start="1797365244"><scaninfo protocol="tcp" services="1-1000"/></nmaprun>'
+        read = auth.create_token(self.db, "reader-scan", ["read"], "ai", SYSTEM)
+        self.assertEqual(self.call("POST", "/api/v1/scans", doc, read)[0], 403)
+        self.assertEqual(self.call("POST", "/api/v1/scans", doc)[0], 401)
+        st, body = self.call("POST", "/api/v1/scans?host=no-such-host", doc, self.agent)
+        self.assertEqual((st, body["error"]["code"] if isinstance(body, dict) and "error" in body else body),
+                         (422, "invalid_scan"))
+
     # --- ssh option injection (agent token -> command execution on the server)
     def test_reachability_option_injection_refused(self):
         for target in ("-oProxyCommand=touch /tmp/pwn", "x -oProxyCommand=id", "a;id", "$(id)", "a b"):
@@ -263,6 +272,24 @@ class ServerSecurityTest(unittest.TestCase):
 
 
 class ParserSecurityTest(unittest.TestCase):
+    def test_scan_xml_entities_refused(self):
+        # an imported nmap file is operator-supplied XML: no entity expansion (billion laughs), no external entities
+        from fleetvuln import scan
+        bombs = [b'<?xml version="1.0"?><!DOCTYPE nmaprun [<!ENTITY a "' + b"a" * 1000 + b'">'
+                 + b"".join(b'<!ENTITY a%d "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">' % i for i in range(9))
+                 + b']><nmaprun start="1797365244">&a8;</nmaprun>',
+                 b'<?xml version="1.0"?><!DOCTYPE nmaprun SYSTEM "file:///etc/passwd"><nmaprun start="1797365244"/>',
+                 b'<?xml version="1.0"?><!DOCTYPE nmaprun [<!ENTITY x SYSTEM "file:///etc/hostname">]>'
+                 b'<nmaprun start="1797365244">&x;</nmaprun>']
+        for b in bombs:
+            t0 = time.time()
+            try:
+                r = scan.parse_nmap(b)
+            except scan.ScanError:
+                r = None
+            self.assertLess(time.time() - t0, 1)
+            self.assertNotIn("root:", json.dumps(r))
+
     def test_manifest_types_validated(self):
         for bad in ("[]", '{"components": [1]}', '{"components": [{"name": "x"}]}', '{"host": "x"}',
                     "{" * 50000):
