@@ -1159,6 +1159,70 @@ au_jupyter() {  # PID, then the command line: an empty token and no password is 
     else echo "on token"
     fi
 }
+au_env() {     # PID VAR: the value of VAR in the process's environment; status 2 when it cannot be read
+    head -c 1 "/proc/$1/environ" >/dev/null 2>&1 || return 2
+    tr '\000' '\n' < "/proc/$1/environ" 2>/dev/null | sed -n "s/^$2=//p" | tail -n 1
+}
+au_flag() {    # NAME WORDS...: the value of --NAME (as --NAME=V or --NAME V), '-' when given bare, '' when absent
+    n=$1; shift; r=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            "--$n="*) r=${1#*=} ;;
+            "--$n") if [ $# -gt 1 ] && [ "${2#-}" = "$2" ]; then r=$2; shift; else r=-; fi ;;
+        esac
+        shift
+    done
+    printf '%s' "$r"
+}
+au_vllm() {    # PID, then the command line: --api-key or VLLM_API_KEY guards the OpenAI routes
+    pid=$1; shift
+    if [ -n "$(au_flag api-key "$@")" ]; then echo "on api-key"; return; fi
+    k=$(au_env "$pid" VLLM_API_KEY); st=$?
+    if [ "$st" = 2 ]; then echo "unknown environment-unreadable"
+    elif [ -n "$k" ]; then echo "on api-key"
+    else echo "off no-api-key"
+    fi
+}
+au_webui() {   # PID: WEBUI_AUTH=False turns the login off and makes every visitor an administrator
+    v=$(au_env "$1" WEBUI_AUTH); st=$?
+    if [ "$st" = 2 ]; then echo "unknown environment-unreadable"; return; fi
+    case "$v" in [Ff]alse|0|[Nn]o) echo "off auth-disabled" ;; *) echo "on login-required" ;; esac
+}
+au_etcd() {    # PID, then the command line: client certificates; role-based users live in its data, not its files
+    pid=$1; shift
+    c=$(au_flag client-cert-auth "$@"); cf=$(au_flag config-file "$@")
+    [ -n "$c" ] || c=$(au_env "$pid" ETCD_CLIENT_CERT_AUTH)
+    [ -n "$cf" ] || cf=$(au_env "$pid" ETCD_CONFIG_FILE)
+    if [ -z "$c" ] && [ -n "$cf" ] && [ "$cf" != - ]; then
+        [ -r "$cf" ] || { echo "unknown config-unreadable"; return; }
+        c=$(au_yaml "$cf" client-cert-auth)
+    fi
+    case "$c" in -|true) echo "on client-cert-auth" ;; *) echo "unknown no-client-cert-auth" ;; esac
+}
+au_kibana() {  # the command line: Kibana asks for a login only when Elasticsearch security is on
+    nx=""
+    f=$(au_flag config "$@"); [ -n "$f" ] && [ "$f" != - ] || f=/etc/kibana/kibana.yml
+    for w in "$@"; do case "$w" in -c) nx=1 ;; *) [ -n "${nx:-}" ] && { f=$w; nx=""; } ;; esac; done
+    [ -r "$f" ] || { echo "unknown config-unreadable"; return; }
+    if [ "$(au_yaml "$f" xpack.security.enabled)" = false ]; then echo "off security-disabled"
+    elif [ -n "$(au_yaml "$f" elasticsearch.username)$(au_yaml "$f" elasticsearch.serviceAccountToken)" ]; then
+        echo "on elasticsearch-credentials"
+    elif [ -e "${f%/*}/kibana.keystore" ]; then echo "unknown keystore"
+    else echo "off no-elasticsearch-credentials"
+    fi
+}
+au_jolokia() { # the -javaagent options: user= (or a config file with user=) turns authentication on
+    for w in "$@"; do
+        case "$w" in -javaagent:*jolokia*) o=${w#*=}; [ "$o" = "$w" ] && o="" ;; *) continue ;; esac
+        case ",$o," in *,user=?*) echo "on agent-user"; return ;; esac
+        case ",$o," in *,config=*)
+            cf=${o#*config=}; cf=${cf%%,*}
+            [ -r "$cf" ] || { echo "unknown config-unreadable"; return; }
+            grep -qsE '^[[:space:]]*user[[:space:]]*=[[:space:]]*[^[:space:]]' "$cf" && { echo "on agent-user"; return; } ;;
+        esac
+        echo "off no-agent-user"; return
+    done
+}
 if [ "${FV_AUTH:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
     for p in /proc/[0-9]*; do
         set -f   # the command line is split into words, never expanded as a pattern
@@ -1230,6 +1294,10 @@ if [ "${FV_AUTH:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
                         for w in $cl; do case "$w" in -DJENKINS_HOME=*) jh=${w#-DJENKINS_HOME=} ;; esac; done
                         v=$(au_jenkins "$jh")
                         printf 'A\tjenkins\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+                esac
+                case " $cl " in *-javaagent:*jolokia*)
+                    v=$(au_jolokia "$@")
+                    printf 'A\tjolokia\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
                 esac ;;
             grafana-server|grafana)
                 [ "$a0" = grafana ] && [ "$2" != server ] && continue
@@ -1246,10 +1314,34 @@ if [ "${FV_AUTH:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
             prometheus)
                 v=$(au_prometheus "$@")
                 printf 'A\tprometheus\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
-            jupyter-lab|jupyter-notebook|jupyter-server|jupyter|python*)
-                case " $cl " in *jupyter-lab*|*jupyter-notebook*|*jupyter-server*|*jupyter_server*|*" -m notebook"*|*"jupyter lab"*|*"jupyter notebook"*|*"jupyter server"*) ;; *) continue ;; esac
-                v=$(au_jupyter "${p#/proc/}" "$@")
-                printf 'A\tjupyter\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+            jupyter-lab|jupyter-notebook|jupyter-server|jupyter|vllm|open-webui|mcp-proxy|python*)
+                case " $cl " in
+                    *jupyter-lab*|*jupyter-notebook*|*jupyter-server*|*jupyter_server*|*" -m notebook"*|*"jupyter lab"*|*"jupyter notebook"*|*"jupyter server"*)
+                        sv=jupyter; v=$(au_jupyter "${p#/proc/}" "$@") ;;
+                    *vllm.entrypoints*|*"vllm serve "*|*"/vllm serve "*)
+                        sv=vllm; v=$(au_vllm "${p#/proc/}" "$@") ;;
+                    *open-webui*serve*|*open_webui*)
+                        sv=open-webui; v=$(au_webui "${p#/proc/}") ;;
+                    *mcp-proxy*|*mcp_proxy*)
+                        # a bridge that puts a local MCP server's tools on HTTP; it has no login option of its own
+                        case " $cl " in *" --port"*|*" --sse-port"*|*" --host"*|*" --sse-host"*) ;; *) continue ;; esac
+                        sv=mcp-bridge; v="unknown mcp-bridge" ;;
+                    *) continue ;;
+                esac
+                printf 'A\t%s\t%s\t%s\t%s\n' "$sv" "${v%% *}" "$x" "${v#* }" ;;
+            ollama)
+                [ "$2" = serve ] || continue
+                printf 'A\tollama\toff\t%s\tno-authentication-built-in\n' "$x" ;;
+            etcd)
+                v=$(au_etcd "${p#/proc/}" "$@")
+                printf 'A\tetcd\t%s\t%s\t%s\n' "${v%% *}" "$x" "${v#* }" ;;
+            node*)
+                case " $cl " in
+                    */kibana/*|*kibana/src/cli*) sv=kibana; v=$(au_kibana "$@") ;;
+                    *supergateway*) sv=mcp-bridge; v="unknown mcp-bridge" ;;
+                    *) continue ;;
+                esac
+                printf 'A\t%s\t%s\t%s\t%s\n' "$sv" "${v%% *}" "$x" "${v#* }" ;;
         esac
     done | awk '!s[$0]++' | head -n 200
 fi

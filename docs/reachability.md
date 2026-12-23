@@ -157,6 +157,13 @@ its own, one per service, in `fleetvuln/data/exposures.json`:
 | kubelet | `FV-EXPOSURE-KUBELET` | anonymous requests accepted and `AlwaysAllow` (the flags' defaults; a configuration file defaults to safe values) |
 | Prometheus | `FV-EXPOSURE-PROMETHEUS` | no `--web.config.file` requiring `basic_auth_users` or client certificates |
 | Jupyter | `FV-EXPOSURE-JUPYTER` | an empty token and no password, on the command line or in the user's `~/.jupyter` |
+| Ollama | `FV-EXPOSURE-OLLAMA` | always: it has no authentication of its own (`ollama serve`) |
+| vLLM | `FV-EXPOSURE-VLLM` | no `--api-key` and no `VLLM_API_KEY` in its environment |
+| Open WebUI | `FV-EXPOSURE-OPEN-WEBUI` | `WEBUI_AUTH=False` in its environment: every visitor is an administrator |
+| MCP bridge | `FV-EXPOSURE-MCP-BRIDGE` | `mcp-proxy` or `supergateway` serving on HTTP: `unknown`, since they have no login option and what guards them in front is not seen |
+| Jolokia | `FV-EXPOSURE-JOLOKIA` | a JVM agent (`-javaagent:…jolokia…`) with no `user=`, in its options or its config file |
+| etcd | `FV-EXPOSURE-ETCD` | `unknown` without `client-cert-auth`: role-based users are kept in its data, not its files |
+| Kibana | `FV-EXPOSURE-KIBANA` | `xpack.security.enabled: false`, or no Elasticsearch credentials in `kibana.yml` (`unknown` when a keystore may hold them) |
 
 The collector finds each running instance by its command line. It reads the configuration file there and sends one
 record, `A <service> <on|off|unknown> <executable> <why>`, where `why` is a list of fixed words. A value from the file
@@ -165,7 +172,8 @@ record, `A <service> <on|off|unknown> <executable> <why>`, where `why` is a list
 - users come from an ACL file;
 - Redis has no password and relies on protected mode, which refuses clients from other addresses only on some versions
   and bind settings;
-- `xpack.security.enabled` is not set: it is on by default since 8.0 and off before.
+- `xpack.security.enabled` is not set: it is on by default since 8.0 and off before;
+- the environment of a process (vLLM, Open WebUI) is readable only by its user and root.
 
 Such an instance is `unknown`, and its finding is `possibly-affected`, not dropped.
 
@@ -178,7 +186,8 @@ service. It takes the usual path from there:
 - the remediation unit is "configure redis on hosts ...";
 - turning authentication on makes the finding `not-affected` at the next inventory.
 
-A service run by a language runtime (Jenkins and Elasticsearch on `java`, Jupyter on `python`) shares its
+A service run by a language runtime (Jenkins, Elasticsearch and Jolokia on `java`; Jupyter, vLLM,
+Open WebUI and `mcp-proxy` on `python`; Kibana and `supergateway` on `node`) shares its
 executable with other programs. Only the runtime's listeners on the service's usual ports count as that service. A
 public listener of the same runtime on another port is `unverified`.
 
@@ -342,7 +351,7 @@ A loopback listener is never judged.
 | dependency lock files (`F` blocks) | Packagist and npm packages installed under site roots |
 | running containers (`K` blocks) | each container's packages, published ports and networks |
 | published files (`A webroot-*` records) | repositories, environment files, dumps, backups, archives, phpinfo and Adminer in what nginx serves |
-| authentication checks (`A` records) | whether datastores (Redis, memcached, MongoDB, Elasticsearch), control APIs (Docker, kubelet) and admin interfaces (Grafana, Jenkins, Prometheus, Jupyter) require authentication |
+| authentication checks (`A` records) | whether datastores (Redis, memcached, MongoDB, Elasticsearch), control APIs (Docker, kubelet) and admin interfaces (Grafana, Jenkins, Prometheus, Jupyter, Kibana, Jolokia), AI and MCP services (Ollama, vLLM, Open WebUI, MCP bridges) and etcd require authentication |
 
 Run the collector as root (or through sudo) so listeners are attributed to processes. Without root, services are
 matched by their usual ports and the result is `unverified`.
