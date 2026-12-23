@@ -549,6 +549,34 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                       c = split(rt[i], w, " "); for (j = 1; j <= c; j++) print w[j], g } }'
     }
 
+    # what a server block shows anyone: 'ROOT autoindex' when it lists directories (autoindex on in it, any of its
+    # locations or http), 'ROOT status' when a location answers stub_status with no allow/deny, auth_basic or
+    # auth_request of its own or of the server block. ROOT is the block's first root, '-' when it declares none.
+    ng_leaks() {
+        printf '%s\n' "$1" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
+            { t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t) }
+            t == "" { next }
+            t == "{" { d++; if (pend == "server") { n++; sd[d] = n }
+                       if (pend == "location") { nl++; ld[d] = nl }
+                       pend = ""; st = ""; next }
+            t == "}" { if (d in ld) { l = ld[d]; if (lst[l] && !lpr[l]) stat[lsv[l]] = 1; delete ld[d] }
+                       delete sd[d]; d--; st = ""; next }
+            t == ";" { cur = 0; loc = 0
+                       for (i = d; 0 < i; i--) { if (!loc && (i in ld)) loc = ld[i]; if (i in sd) { cur = sd[i]; break } }
+                       c = split(st, w, /[[:space:]]+/); k = w[1]; v = w[2]; gsub(/["\047]/, "", v)
+                       prot = (k == "deny" && v == "all") || ((k == "auth_basic" || k == "auth_request") && v != "off")
+                       if (k == "autoindex" && v == "on") { if (cur) ai[cur] = 1; else gai = 1 }
+                       if (loc) { lsv[loc] = cur; if (k == "stub_status") lst[loc] = 1; if (prot) lpr[loc] = 1 }
+                       else if (cur && prot) spr[cur] = 1
+                       if (cur && !loc && k == "root" && c == 2 && !(cur in rt)) { sub(/\/+$/, "", v); rt[cur] = (v == "" ? "/" : v) }
+                       st = ""; pend = ""; next }
+            { st = (st == "" ? t : st " " t)
+              if (st == "server") pend = "server"; else if (st ~ /^location[[:space:]]/) pend = "location"; else pend = "" }
+            END { for (i = 1; i <= n; i++) { r = (i in rt) ? rt[i] : "-"
+                      if (gai || (i in ai)) print r, "autoindex"
+                      if ((i in stat) && !(i in spr)) print r, "status" } }'
+    }
+
     # nginx: features enabled anywhere in its configuration (sites-available and backups excluded: not loaded)
     NGCONF=""
     for b in $(for d in $(probe_dirs); do [ -x "$d/nginx" ] && printf '%s\n' "$d/nginx"; done | awk '!s[$0]++'); do
@@ -565,6 +593,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGSERVED=""
     NGDOT=""
     NGGATE=""
+    NGLEAK=""
     for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
         [ -r "$c" ] || continue
         d=${c%/*}
@@ -618,6 +647,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         done
         printf '%s\n' "$body" | grep -qE '(^|[[:space:];])fastcgi_pass[[:space:]]' && NGUP="$NGUP fastcgi"
         NGGATE="$NGGATE $(ng_gates "$body" | tr ' ' '=' | tr '\n' ' ')"
+        NGLEAK="$NGLEAK $(ng_leaks "$body" | tr ' ' '=' | tr '\n' ' ')"
         # files whose name starts with a dot (.git, .env): does a server block refuse them all (a location for /. or
         # /\. alone, or followed by (?!...), * or .*, that denies all or returns 403/404; /\.ht refuses only .ht*)?
         # 'ROOT deny|open' for each root a server block declares
@@ -662,6 +692,13 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
     # candidate, for the call. Two levels deep, at most 50 a root.
     #   A webroot-<kind> <off|unknown|on> <path> <why>   (dot files: on when every server block refuses them)
     if [ "${FV_WEBROOT:-1}" = 1 ]; then
+        # what nginx itself shows: directory listings and its status page
+        for l in $(printf '%s\n' $NGLEAK | awk 'NF && !s[$0]++' | head -n 100); do
+            case "${l##*=}" in
+                autoindex) printf 'A\twebroot-autoindex\toff\t%s\tautoindex-on\n' "${l%=*}" ;;
+                status) printf 'A\twebroot-status\toff\t%s\tstub-status-open\n' "${l%=*}" ;;
+            esac
+        done
         for r in $(printf '%s\n' $NGSERVED | awk 'NF && !s[$0]++' | head -n 100); do
             case "$r" in variable|/|/usr|/usr/*|/etc|/etc/*|/bin|/sbin|/lib*|/proc*|/sys*|/dev*|/var|/var/lib*|/home|/root|/opt|/srv|/tmp|/run*) continue ;; esac
             [ -d "$r" ] && ! [ -L "$r" ] || continue
@@ -679,6 +716,10 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
                     b=${f##*/}; k=""
                     case "$b" in
                         .git) [ -f "$f/HEAD" ] && k=git ;;
+                        .svn) { [ -f "$f/wc.db" ] || [ -f "$f/entries" ]; } && k=svn ;;
+                        .hg) { [ -f "$f/requires" ] || [ -d "$f/store" ]; } && k=hg ;;
+                        .DS_Store) [ -f "$f" ] && k=dsstore ;;
+                        web.config) [ -f "$f" ] && k=webconfig ;;
                         .env|.env.local|.env.prod*|.env.dev*|.env.stag*|.env.test|.env.backup|.env.bak|.env.old) [ -f "$f" ] && k=env ;;
                         *.sql|*.sql.gz|*.sql.bz2|*.sql.xz|*.sql.zip|*.dump) [ -f "$f" ] && k=dump ;;
                         *.bak|*.old|*.orig|*.save|*.swp|*.swo|*~) [ -f "$f" ] && k=backup ;;
@@ -687,7 +728,7 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
                         adminer*.php) [ -f "$f" ] && k=adminer ;;
                     esac
                     [ -n "$k" ] || continue
-                    case "$k" in git|env) v=$dot ;; *) v="off served" ;; esac
+                    case "$k" in git|env|svn|hg|dsstore) v=$dot ;; *) v="off served" ;; esac
                     printf 'A\twebroot-%s\t%s\t%s\t%s\n' "$k" "${v%% *}" "$f" "${v#* }"
                 done
             done | head -n 50

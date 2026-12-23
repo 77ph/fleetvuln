@@ -210,10 +210,14 @@ call:
 | `FV-EXPOSURE-WEBROOT-ARCHIVE` | `*.zip`, `*.tar.gz` and the like at the top of the root (deeper ones are usually downloads) |
 | `FV-EXPOSURE-WEBROOT-PHPINFO` | `info.php`, `phpinfo.php` and similar names that call `phpinfo()` |
 | `FV-EXPOSURE-WEBROOT-ADMINER` | `adminer*.php` |
+| `FV-EXPOSURE-WEBROOT-SVN` | `.svn` with a `wc.db` or `entries` |
+| `FV-EXPOSURE-WEBROOT-HG` | `.hg` with a `requires` or a `store/` |
+| `FV-EXPOSURE-WEBROOT-DSSTORE` | `.DS_Store` (lists the directory's file names) |
+| `FV-EXPOSURE-WEBROOT-WEBCONFIG` | `web.config`, which nginx serves as a plain file (IIS refuses it) |
 
 `node_modules/` and `vendor/` are skipped, and at most 50 files a root are reported.
 
-For `.git` and `.env` the collector also reads whether the server blocks that declare the root refuse names starting
+For `.git`, `.env`, `.svn`, `.hg` and `.DS_Store` the collector also reads whether the server blocks that declare the root refuse names starting
 with a dot:
 - the rule counts when a location for `/.` or `/\.` alone, or followed by `(?!...)`, `*` or `.*`, denies all or
   returns 403 or 404 (`/\.ht` refuses only `.htaccess`, so it does not count);
@@ -225,6 +229,25 @@ Reachability comes from the web listener and the document roots, like an applica
 - `unreachable` when no root nginx serves contains it.
 
 The remediation is `remove-file`.
+
+Two more come from nginx's configuration, per server block, rather than from files:
+
+| Finding | When |
+|---|---|
+| `FV-EXPOSURE-WEBROOT-AUTOINDEX` | `autoindex on` in the block, any of its locations, or `http`: anyone lists the directories |
+| `FV-EXPOSURE-WEBROOT-STATUS` | a location answers `stub_status` with no `allow`/`deny all`, `auth_basic` or `auth_request` of its own or of the block |
+
+Their path is the block's root (`-` when it declares none), so a block guarded as a whole (R5) makes them
+`conditional` like the files under it.
+
+### Published through the web server
+
+A service without authentication that listens on loopback only is `unreachable` on its own. If a public nginx,
+Apache or HAProxy on the host forwards requests to that address and port (`proxy_pass http://127.0.0.1:3000`, read
+into `nginx.proxy`, `apache.proxy`, `haproxy.proxy`), the service answers through the web server, so it is
+`reachable`. It is `conditional` when every site nginx serves asks for a password or an allowed address first.
+Which location forwards is not read: an admin interface published under one path of an otherwise open site counts as
+open.
 
 ## After the entry: what a foothold gets
 
