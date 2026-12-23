@@ -710,6 +710,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGGATE=""
     NGLEAK=""
     NGPHPDENY=""
+    NGTOK=""
     for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
         [ -r "$c" ] || continue
         d=${c%/*}
@@ -727,6 +728,21 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         printf '%s\n' "$body" | grep -qE '^[[:space:]]*mail[[:space:]]*\{' && NGF="$NGF mail"
         printf '%s\n' "$body" | grep -qE '^[[:space:]]*mirror[[:space:]]+[^o[:space:]]' && NGF="$NGF mirror"
         printf '%s\n' "$body" | grep -qE '^[[:space:]]*ssi[[:space:]]+on' && NGF="$NGF ssi"
+        # does it name its version in the Server header and error pages: server_tokens per server block, from the
+        # block or else http (on unless set off); 'some' when a location of the block sets it otherwise
+        NGTOK="$NGTOK $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
+            { t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t) }
+            t == "" { next }
+            t == "{" { d++; if (pend == "server") { n++; sd[d] = n } pend = ""; st = ""; next }
+            t == "}" { delete sd[d]; d--; st = ""; next }
+            t == ";" { split(st, w, /[[:space:]]+/)
+                       if (w[1] == "server_tokens") { v = (w[2] == "off") ? "off" : "on"; cur = 0; inner = 0
+                           for (i = d; 0 < i; i--) if (i in sd) { cur = sd[i]; inner = (i < d); break }
+                           if (!cur) g = v; else if (inner) lv[cur] = lv[cur] " " v; else sv[cur] = v }
+                       st = ""; pend = ""; next }
+            { st = (st == "" ? t : st " " t); pend = (st == "server") ? "server" : "" }
+            END { for (i = 1; i <= n; i++) { e = (i in sv) ? sv[i] : (g != "" ? g : "on")
+                      x = lv[i]; gsub(e, "", x); gsub(/ /, "", x); print (x == "" ? e : "some") } }' | tr '\n' ' ')"
         # document roots: where application profiles look for sites (a root set from a variable cannot be read)
         NGROOTS="$NGROOTS $(printf '%s\n' "$body" | tr ';{}' '\n\n\n' |
                              sed -n 's/^[[:space:]]*root[[:space:]]\{1,\}\([^$[:space:]]*\)[[:space:]]*$/\1/p' |
@@ -794,6 +810,13 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
         meta fact.nginx.conf_dirs "${NGDIRS# }"
         meta fact.nginx.conf_files "$NGFILES"
         meta fact.nginx.features "$(printf '%s\n' $NGF | awk '!s[$0]++' | tr '\n' ' ' | sed 's/ $//')"
+        # on (every server block shows it), off (none does), or some
+        case " $NGTOK " in
+            *" off "*) case " $NGTOK " in *" on "*|*" some "*) meta fact.nginx.server_tokens some ;;
+                                           *) meta fact.nginx.server_tokens off ;; esac ;;
+            *" some "*) meta fact.nginx.server_tokens some ;;
+            *) meta fact.nginx.server_tokens on ;;
+        esac
         meta fact.nginx.upstreams "$(printf '%s\n' $NGUP | awk 'NF && !s[$0]++' | tr '\n' ' ' | sed 's/ $//')"
         meta fact.nginx.fastcgi "$(printf '%s\n' $NGFCGI | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
         # where it forwards requests (proxy, grpc, uwsgi, scgi): which local services and containers it exposes
@@ -945,6 +968,26 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
     # what a foothold in a PHP pool gets: its user's (a pool runs as its own user, not the web server's)
     for pu in $(printf '%s\n' $FPM | awk -F '|' '$4 != "-" && $4 != "" && !s[$4]++ { print $4 }' | head -n 20); do fh_user "$pu"; done
     [ -n "$FPM" ] && meta fact.php.fpm_pools "$(printf '%s\n' $FPM | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
+    # does PHP name its version in X-Powered-By (expose_php, On by default and in php.ini-production): per FPM
+    # branch, php.ini then its conf.d in order, the last setting wins; 'VERSION=on|off'
+    if [ -n "$FPM" ]; then
+        XP=""
+        for v in $(printf '%s\n' $FPM | awk -F '|' '!s[$1]++ { print $1 }' | head -n 10); do
+            r=$(printf '%s' "$v" | tr -d .)
+            case "$v" in
+                default) xf="/etc/php.ini $(ls /etc/php.d/*.ini 2>/dev/null)" ;;
+                *) xf="/etc/php/$v/fpm/php.ini $(ls /etc/php/"$v"/fpm/conf.d/*.ini 2>/dev/null) /etc/opt/remi/php$r/php.ini $(ls /etc/opt/remi/php"$r"/php.d/*.ini 2>/dev/null)" ;;
+            esac
+            x=on
+            for f in $xf; do
+                [ -r "$f" ] || continue
+                w=$(sed -n 's/^[[:space:]]*expose_php[[:space:]]*=[[:space:]]*"\{0,1\}\([A-Za-z0-9]*\).*/\1/p' "$f" 2>/dev/null | tail -n 1)
+                case "$w" in [Oo]ff|0|[Ff]alse|[Nn]o) x=off ;; [Oo]n|1|[Tt]rue|[Yy]es) x=on ;; esac
+            done
+            XP="$XP $v=$x"
+        done
+        meta fact.php.expose_php "${XP# }"
+    fi
     # directories nginx serves that a PHP pool's user can write and where nginx hands .php files to PHP: a file put
     # there (an upload, a plugin flaw that writes) runs as code. The highest such directories, at most 5 a root.
     #   A webroot-writable-php off <dir> php-user-writable php-executed

@@ -351,6 +351,20 @@ A path's egress is `filtered` or `web-only` only when it holds for every entry u
 `open-or-unknown`, as when no table was read. It changes no priority. IPv4 only, since a reverse shell and the
 metadata service use it; the collector does not probe the metadata service.
 
+## Versions shown to anyone
+
+Scanners rank targets and match CVEs by the version a server names. nginx names it in the `Server` header and its
+error pages unless `server_tokens off`. PHP names it in `X-Powered-By` unless `expose_php = Off`, and both are on by
+default (`php.ini-production` included). The collector sends:
+- `nginx.server_tokens`: `on`, `off`, or `some`. Each server block takes it from the block, else from `http`;
+  `some` means a location sets it otherwise, or the blocks differ;
+- `php.expose_php`: `BRANCH=on|off` per PHP-FPM branch. It is read from that branch's `php.ini` and then its
+  `conf.d` in order, and the last setting wins. Pool-level `php_admin_flag` is not read.
+
+A finding on nginx, or on the PHP branch that shows it, that is `reachable` or `unverified` gets a note and
+`reachability.version_shown`: "scanners match this CVE from the banner, without probing". It changes no state or
+priority. Hiding the version does not fix a flaw; it only removes the cheapest way to find it.
+
 ## Behind a login or an allow list
 
 A site that nginx serves only after `auth_basic`, `auth_request` or an allow list is not open to anyone on the

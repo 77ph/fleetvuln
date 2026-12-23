@@ -201,6 +201,12 @@ class Findings:
                         "conditional": "reachable from the internet only if a condition holds: "}.get(
                     state, "not reachable from the internet: ")
                 expl["notes"] = expl["notes"] + [lead + why + " (reachability)"]
+                if state in ("reachable", "unverified"):
+                    from .exposure import version_shown
+                    shown = version_shown(host, comp)
+                    if shown:
+                        expl["reachability"]["version_shown"] = shown
+                        expl["notes"] = expl["notes"] + [shown + " (reachability)"]
         if ev.verdict != "not-affected" and ctx["kev"] and ev.weak_evidence in CONFIG_RULED_OUT:
             expl["notes"] = expl["notes"] + [
                 "known exploited (KEV), but this host's configuration rules it out (" + ev.weak_evidence + "): "

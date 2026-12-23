@@ -101,3 +101,7 @@ decision.
 S1 → S3 → S2 → S4 → S5 → S6 → S7 → S8, one PR each. S1 and S3 are small and close techniques verified in code;
 S2 and S5 are worth the most but need the largest collector changes. Implementation starts after the owner's
 decision on each item.
+
+Status (2026-12-23): the owner approved all eight, and all are implemented in that order: S1 #108, S3 #109, S2 #110,
+S4 #111, S5 #112, S6 #113 (with a bound on S5's scans), S7 #114, S8 #115. What each does and what it
+leaves out is in [reachability.md](reachability.md).
