@@ -349,6 +349,10 @@ def _webroot_reach(host, comp, src: str) -> tuple:
     gate = _gated(host, path, web)
     if gate:
         return "conditional", f"{path}, but nginx serves its directory only to a client with {gate}"
+    if comp["name"] in ("webroot-autoindex", "webroot-status"):
+        what = "a directory listing" if comp["name"] == "webroot-autoindex" else "the stub_status page"
+        site = f"the server block for {path}" if path else "a server block"
+        return "reachable", f"anyone can request {what} from {site} ({describe(web[0])}){_spoofed(host, path)}"
     return "reachable", (f"anyone can request {path.rsplit('/', 1)[-1]}: nginx serves its directory "
                          f"({describe(web[0])}){_spoofed(host, path)}")
 
@@ -387,12 +391,56 @@ def _exposure_reach(host, comp, src: str) -> tuple:
     if anon:
         return "unverified", (f"a public listener on a port {comp['name']} uses is not attributed (collector without "
                               f"root): {describe(anon[0])}")
+    inner = [x for x in e["listeners"] if x["reach"] != "public" and x not in cands and (
+        ((x.get("exe") or "").replace(" (deleted)", "") == path) if path else bool(_listener_names(x) & (names - _RUNTIMES)))]
+    if _RUNTIMES & {path.rsplit("/", 1)[-1].lower().rstrip("0123456789.")}:
+        inner = [x for x in inner if x.get("port") in ports]
+    hop = _forwarded_to(host, e, inner, src)
+    if hop:
+        x, server, t, web = hop
+        gate = _gated(host, None, web) if server == "nginx" else None
+        why = (f"{comp['name']} listens only on {describe(x)}, but {server} on the host forwards requests to it "
+               f"({t}), so it answers through the public web server")
+        if gate:
+            return "conditional", f"{why}; every site nginx serves asks for {gate} first"
+        return "reachable", why
     dropped = _firewalled(e, names - _RUNTIMES, None, path)
     if dropped:
         return "unreachable", (f"{comp['name']} listens on {describe(dropped[0])}, but {closed_by(dropped[0])}: open "
                                "to whoever is already on the host")
     return "unreachable", (f"{comp['name']} listens on no public address: open to whoever is already on the host or "
                            "its network, or reaches it through an application there (request forgery)")
+
+
+def _forwarded_to(host, e: dict, inner: list, src: str) -> Optional[tuple]:
+    """(listener, server, target, public web listeners) when a public web server on the host forwards requests to one
+    of these non-public listeners (nginx proxy_pass, Apache ProxyPass, HAProxy server lines, as collected)."""
+    if not inner:
+        return None
+    f = loads(host["facts"], {}) or {}
+    data = _data()
+    web_names = set(data.get("web_servers") or [])
+    web = [x for x in e["listeners"] if (x["reach"] == "public" or (src == "label" and x["reach"] == "private"))
+           and _listener_names(x) & web_names]
+    addrs = {a for a in ((f.get("exposure") or {}).get("addresses") or []) if isinstance(a, str)}
+    local = {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"} | addrs
+    for w in web:
+        names = _listener_names(w)
+        for key, fact in _PROXY_FACTS:
+            if key not in names or f.get(fact) is None:
+                continue
+            for t in str(f.get(fact)).split():
+                h, _, port = t.rpartition(":")
+                h = h[1:-1] if h.startswith("[") and h.endswith("]") else h
+                if not port.isdigit() or h not in local:
+                    continue
+                for x in inner:
+                    a = x.get("address") or ""
+                    if x.get("port") == int(port) and (a in ("0.0.0.0", "::", "*", h) or
+                                                       (scope(a) == "loopback" and scope(h) in ("loopback", "any"))
+                                                       or h == "localhost" and scope(a) == "loopback"):
+                        return x, key, t, [v for v in web if key in _listener_names(v)]
+    return None
 
 
 def _binary_of(comp) -> Optional[dict]:

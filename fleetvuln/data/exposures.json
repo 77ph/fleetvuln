@@ -185,6 +185,48 @@
       "names": ["kibana"],
       "ports": [5601],
       "fix": "turn Elasticsearch security on and give Kibana a service account token (elasticsearch.serviceAccountToken); bind server.host to the addresses that need it"
+    },
+    "webroot-svn": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-SVN",
+      "summary": "A Subversion working copy (.svn) sits in a directory the web server serves: its database holds every file's pristine copy, source and configuration included.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+      "fix": "deploy an export, not a working copy, or deny /. in every server block that serves it"
+    },
+    "webroot-hg": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-HG",
+      "summary": "A Mercurial repository (.hg) sits in a directory the web server serves: its store rebuilds the source and its history.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+      "fix": "move the repository out of the document root, or deny /. in every server block that serves it"
+    },
+    "webroot-dsstore": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-DSSTORE",
+      "summary": "A .DS_Store file sits in a directory the web server serves: it lists the directory's file names, backups and hidden paths included.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+      "fix": "remove .DS_Store files from the document root, or deny /. in every server block that serves it"
+    },
+    "webroot-webconfig": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-WEBCONFIG",
+      "summary": "A web.config sits in a directory nginx serves: nginx does not protect it as IIS does, and it often holds connection strings and machine keys.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+      "fix": "remove web.config from what nginx serves, or deny it with a location; rotate what it held"
+    },
+    "webroot-autoindex": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-AUTOINDEX",
+      "summary": "nginx lists directories (autoindex on): anyone sees every file name it serves, backups and uploads included.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+      "fix": "set autoindex off (the default), or limit it to the location that needs it behind authentication"
+    },
+    "webroot-status": {
+      "where": "webroot",
+      "id": "FV-EXPOSURE-WEBROOT-STATUS",
+      "summary": "nginx answers its stub_status page to anyone: connection counts that show load and confirm the server.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+      "fix": "allow only the monitoring addresses (allow ...; deny all;) in the stub_status location, or serve it on loopback"
     }
   },
   "why": {
@@ -244,6 +286,8 @@
     "no-client-cert-auth": "client certificates are not required; role-based authentication, if enabled, is kept in its data and not seen",
     "elasticsearch-credentials": "it connects to Elasticsearch with credentials, so a login is required",
     "no-elasticsearch-credentials": "it connects to Elasticsearch without credentials",
-    "keystore": "credentials may be in its keystore, which is not read"
+    "keystore": "credentials may be in its keystore, which is not read",
+    "autoindex-on": "autoindex is on",
+    "stub-status-open": "the stub_status location has no allow/deny and no authentication"
   }
 }
