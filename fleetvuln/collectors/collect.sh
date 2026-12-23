@@ -261,9 +261,10 @@ fh_ppids() {   # "parent pid name" for every process (a function: bash before 4.
 # secrets, each as 'kind:mode:uid:gid:dirmode:diruid:dirgid' so fh_user can tell whose foothold reads them. Contents
 # are matched here (a key named like a secret with a value); no name or value leaves the host.
 FS_KEY='^[[:space:]]*(export[[:space:]]+)?[A-Za-z0-9_]*(PASS|PASSWD|PASSWORD|SECRET|TOKEN|API_?KEY|ACCESS_KEY|PRIVATE_KEY|DATABASE_URL|DSN)[A-Za-z0-9_]*[[:space:]]*=[[:space:]]*[^[:space:]#]'
-fs_stat() {  # KIND FILE
-    fa=$(ls -lnd -- "$2" 2>/dev/null | awk '{ print $1 ":" $3 ":" $4 }')
-    fb=$(ls -lnd -- "$(dirname -- "$2")" 2>/dev/null | awk '{ print $1 ":" $3 ":" $4 }')
+fs_stat() {  # KIND FILE: the file a link points to, and its directory (a link's own mode says nothing)
+    fp=$(readlink -f -- "$2" 2>/dev/null); [ -n "$fp" ] || fp=$2
+    fa=$(ls -lnd -- "$fp" 2>/dev/null | awk '{ print $1 ":" $3 ":" $4 }')
+    fb=$(ls -lnd -- "$(dirname -- "$fp")" 2>/dev/null | awk '{ print $1 ":" $3 ":" $4 }')
     [ -n "$fa" ] && [ -n "$fb" ] && printf '%s:%s:%s\n' "$1" "$fa" "$fb"
 }
 fs_scan() {
@@ -294,6 +295,74 @@ fs_units() {  # systemd units an administrator wrote, with secrets in Environmen
             [ -f "$e" ] && grep -qsE "$FS_KEY" "$e" && fs_stat unit "$e"
         done
     done
+}
+# pe_scan: what root runs or trusts that a user might change, as 'kind:mode:uid:gid:dirmode:diruid:dirgid' for fh_user:
+# cron (root's cron files and the programs and scripts they name), unit (enabled units that run as root and the
+# programs they start), auth (passwd, shadow, sudoers), capx (an interpreter or shell escape with a capability that
+# makes it root), path (a directory in root's PATH). Host-wide candidates go to PE_HOST.
+PE_CAPS='cap_setuid|cap_setgid|cap_sys_admin|cap_dac_override|cap_chown|cap_fowner|cap_sys_ptrace|cap_sys_module'
+pe_words() {  # absolute paths of the regular files a command line names (redirection targets left out)
+    sed 's/[0-9]*>>*[[:space:]]*[^[:space:]]*//g; s/<[[:space:]]*[^[:space:]]*//g; s/[;&|(){}"'"'"'`]/ /g' |
+        tr ' \t' '\n\n' | sed -n 's/^[-@:+!]*\(\/[^[:space:]]*\)$/\1/p' | while read -r w; do
+            [ -f "$w" ] && printf '%s\n' "$w"
+        done
+}
+pe_scan() {
+    for f in /etc/crontab /etc/cron.d/*; do
+        [ -f "$f" ] || continue
+        fs_stat cron "$f"
+        grep -v '^[[:space:]]*#' "$f" 2>/dev/null | awk '$1 ~ /^@/ && $2 == "root" { $1 = $2 = ""; print; next }
+            6 < NF && $1 !~ /=/ && $6 == "root" { $1 = $2 = $3 = $4 = $5 = $6 = ""; print }' | pe_words |
+            while read -r w; do fs_stat cron "$w"; done
+    done
+    for f in /var/spool/cron/crontabs/root /var/spool/cron/root; do
+        [ -f "$f" ] || continue
+        fs_stat cron "$f"
+        grep -v '^[[:space:]]*#' "$f" 2>/dev/null | awk '$1 ~ /^@/ { $1 = ""; print; next }
+            5 < NF && $1 !~ /=/ { $1 = $2 = $3 = $4 = $5 = ""; print }' | pe_words |
+            while read -r w; do fs_stat cron "$w"; done
+    done
+    for f in /etc/cron.hourly/* /etc/cron.daily/* /etc/cron.weekly/* /etc/cron.monthly/*; do
+        [ -f "$f" ] && fs_stat cron "$f"
+    done
+    for l in /etc/systemd/system/*.wants/*.service; do
+        u=$(readlink -f "$l" 2>/dev/null); [ -f "$u" ] || continue
+        us=$(sed -n 's/^[[:space:]]*User=[[:space:]]*//p' "$u" 2>/dev/null | tail -n 1)
+        case "$us" in ''|root|0) ;; *) continue ;; esac
+        grep -qsE '^[[:space:]]*DynamicUser=(yes|true|1)' "$u" && continue
+        fs_stat unit "$u"
+        sed -n 's/^[[:space:]]*Exec[A-Za-z]*=//p' "$u" 2>/dev/null | pe_words |
+            while read -r w; do fs_stat unit "$w"; done
+    done | awk '!s[$0]++' | head -n 400
+    for f in /etc/passwd /etc/shadow /etc/sudoers /etc/sudoers.d/*; do
+        [ -f "$f" ] && fs_stat auth "$f"
+    done
+    pth=$(sed -n 's/^[[:space:]]*PATH=//p' /etc/crontab 2>/dev/null | tail -n 1)
+    for d in $(printf '%s\n' "${pth:-/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin}" \
+               /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin | tr ':' '\n' | awk 'NF && !s[$0]++'); do
+        case "$d" in /*) [ -d "$d" ] && fs_stat path "$d" ;; esac
+    done
+    if have getcap; then
+        $TMO getcap -r /usr/bin /usr/sbin /usr/local /opt 2>/dev/null | head -n 200 | while read -r f rest; do
+            printf '%s\n' "$rest" | grep -qE "$PE_CAPS" || continue
+            # names only, matched as patterns (c[p], t[e]e, d[d]: the copy tools, which write any file as root)
+            case "${f##*/}" in
+                python*|perl*|ruby*|node*|php*|lua*|gdb|vim*|vi|nvim|bash|sh|dash|zsh|busybox|env|find|awk|gawk|mawk|tar|c[p]|t[e]e|d[d])
+                    fs_stat capx "$f" ;;
+                *) echo "host:file-capabilities" ;;
+            esac
+        done
+    fi
+}
+pe_host() {  # host-wide words: escalation candidates any local user may try
+    n=0
+    for f in $(find /usr /opt -xdev -perm -4000 -type f -user 0 2>/dev/null | head -n 100); do
+        o=$(owner_of "$f"); [ -n "$o" ] || o=$(owner_of "${f#/usr}")
+        [ -n "$o" ] || n=$((n + 1))
+    done
+    [ "$n" -gt 0 ] && echo suid-unpackaged
+    grep -qsE '^[^#]*no_root_squash' /etc/exports /etc/exports.d/*.exports && echo nfs-no-root-squash
+    printf '%s\n' $PRIVESC | grep -q '^host:file-capabilities$' && echo file-capabilities
 }
 fh_name() { n=$(awk -F: -v u="$1" '$3 == u { print $1; exit }' /etc/passwd 2>/dev/null); printf '%s' "${n:-$1}"; }
 # fh_user USER: root, the groups that are root without a CVE (docker, lxd, disk), sudo without a password, a
@@ -335,6 +404,24 @@ fh_user() {
         { [ -e "$home/.pgpass" ] || [ -e "$home/.my.cnf" ]; } && w="$w database-credentials"
         grep -qs '"auth"' "$home/.docker/config.json" && w="$w registry-credentials"
     fi
+    # what root runs or trusts that it can change: a file it may write, or replace in a directory it may write (no
+    # sticky bit); an interpreter with a root-making capability it may run; a directory in root's PATH it may write
+    if [ "$uid" != 0 ] && [ -n "${PRIVESC:-}" ]; then
+        w="$w$(printf '%s\n' $PRIVESC | awk -F: -v u="$uid" -v g="$gi" '
+            function bit(m, o, gr, a, b, c) {
+                if (o == u) return substr(m, a, 1) != "-"
+                if (index(g, " " gr " ")) return substr(m, b, 1) != "-"
+                return substr(m, c, 1) != "-" }
+            function wr(m, o, gr) { return bit(m, o, gr, 3, 6, 9) }
+            function swap(m, o, gr) { return wr(m, o, gr) && bit(m, o, gr, 4, 7, 10) && substr(m, 10, 1) !~ /[tT]/ }
+            NF != 7 { next }
+            $1 == "cron" && (wr($2, $3, $4) || swap($5, $6, $7)) { k["writable-root-cron"] = 1 }
+            $1 == "unit" && (wr($2, $3, $4) || swap($5, $6, $7)) { k["writable-root-unit"] = 1 }
+            $1 == "auth" && (wr($2, $3, $4) || swap($5, $6, $7)) { k["writable-auth-files"] = 1 }
+            $1 == "capx" && bit($2, $3, $4, 4, 7, 10) { k["cap-escalation"] = 1 }
+            $1 == "path" && wr($2, $3, $4) { k["writable-root-path"] = 1 }
+            END { for (x in k) printf " %s", x }')"
+    fi
     # credentials of applications and services it can read (the file and its directory, by mode; ACLs are not read)
     if [ "$uid" != 0 ] && [ -n "${SECRETS:-}" ]; then
         w="$w$(printf '%s\n' $SECRETS | awk -F: -v u="$uid" -v g="$gi" '
@@ -350,6 +437,8 @@ fh_user() {
 if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     meta exposure 1
     SECRETS="$(fs_scan /var/www /var/www/* /var/www/*/* /srv/www/* /srv/http /srv/* /srv/*/* /opt/* /opt/*/*) $(fs_units)"
+    PRIVESC=$(pe_scan | awk '!s[$0]++' | head -n 1000)
+    meta fact.privesc "$(pe_host | tr '\n' ' ' | sed 's/ $//')"
     # a cloud VM whose metadata service hands any process on it the credentials of the VM's role
     dmi=$(cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/bios_vendor /sys/class/dmi/id/product_name \
               /sys/class/dmi/id/chassis_asset_tag 2>/dev/null | tr '\n' ' ')

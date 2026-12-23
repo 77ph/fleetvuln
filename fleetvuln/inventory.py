@@ -645,7 +645,7 @@ def resolve_host_id(db: Database, manifest: dict, host_id: Optional[str] = None)
 
 
 # what a push collector (inventory-only token) may assert about its host: observations, not decisions
-PUSH_FACTS_ALLOWED = {"container", "cloud"}
+PUSH_FACTS_ALLOWED = {"container", "cloud", "privesc"}
 PUSH_FACT_PREFIXES_ALLOWED = ("kmod.", "nginx.", "php.", "apps.", "firewall.")  # observations of the host's own state
 
 
@@ -756,7 +756,7 @@ def ingest(db: Database, manifest: dict, actor: Actor, host_id: Optional[str] = 
         exp = _clean_exposure(manifest.get("exposure"))
         if exp is not None:  # a collector that reports exposure reports all of it: drop what it no longer sees
             facts = {k: v for k, v in facts.items() if not k.startswith(("kmod.", "nginx.", "php.", "apps.", "firewall."))
-                     and k != "cloud"}
+                     and k not in ("cloud", "privesc")}
             facts["exposure"] = dict(exp, at=now())
         elif manifest.get("collector"):
             facts.pop("exposure", None)  # collected without it (FV_EXPOSURE=0, an older collector)
