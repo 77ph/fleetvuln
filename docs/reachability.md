@@ -332,6 +332,25 @@ Not judged:
 - native nftables tables (firewalld, hand-written nft configurations), which are not read yet. A base chain there can
   only drop more, so it never makes a port read as `filtered` open.
 
+### Outbound: what a foothold can reach
+
+The same table's OUTPUT chain says whether the host lets its users connect out. A reverse shell, a second-stage
+download and data theft all need that. For each user behind a public service (the `U` records), and for the host,
+`firewall.py` follows OUTPUT for a new TCP connection from that user to an internet address. A rule for private
+or special ranges only (an RFC 1918 network, say) cannot match such an address; `-o lo` cannot either. `-m owner --uid-owner`
+is judged by the user's uid (a user name is not resolved, so it may match). It sends three words, added to the user's
+`U` words at ingest (and the host's to fact `firewall.egress`):
+
+| Word | When | In the attack path |
+|---|---|---|
+| `egress-filtered` | port 443 and any other port are both dropped | story: "outbound connections from the host are dropped by its firewall"; `egress: filtered` |
+| `egress-web-only` | port 443 is allowed, other ports are dropped | story: "outbound only to port 443"; `egress: web-only` |
+| `metadata-blocked` | a connection to the cloud metadata service (its link-local address, port 80) is dropped | the cloud pivot is left out; `metadata_blocked: true` |
+
+A path's egress is `filtered` or `web-only` only when it holds for every entry user. Otherwise it is
+`open-or-unknown`, as when no table was read. It changes no priority. IPv4 only, since a reverse shell and the
+metadata service use it; the collector does not probe the metadata service.
+
 ## Behind a login or an allow list
 
 A site that nginx serves only after `auth_basic`, `auth_request` or an allow list is not open to anyone on the

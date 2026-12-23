@@ -143,6 +143,27 @@ PIVOTS = {
 CLOUD_PIVOT = "a cloud VM: its metadata service hands any process on it the credentials of the VM's role"
 
 
+EGRESS_WORDS = ("egress-filtered", "egress-web-only", "metadata-blocked")
+
+
+def outbound(db: Database, host, entries: list) -> dict:
+    """What the host firewall's OUTPUT chain leaves the entry users (inventory adds the words from it): 'egress'
+    filtered, web-only or '' (open or not known), and whether the metadata service is blocked for all of them."""
+    f = loads(host["facts"], {}) or {}
+    known = ((f.get("exposure") or {}).get("users") or {}) if isinstance(f.get("exposure"), dict) else {}
+    users = set()
+    for e in entries:
+        comp = db.one("SELECT * FROM components WHERE host_id=? AND key=?", (host["id"], e["component_key"]))
+        users |= _entry_users(host, comp)
+    words = [set((known.get(u) or {}).get("what") or []) for u in sorted(users) if u in known]
+    if not words:
+        return {"egress": "", "metadata_blocked": False, "users": []}
+    egress = ("filtered" if all("egress-filtered" in w for w in words) else
+              "web-only" if all(w & {"egress-filtered", "egress-web-only"} for w in words) else "")
+    return {"egress": egress, "metadata_blocked": all("metadata-blocked" in w for w in words),
+            "users": sorted(u for u in users if u in known)}
+
+
 def candidates(db: Database, host, entries: list) -> list:
     """Escalation candidates for a host's entries: the entry users' own (U records) and the host's (fact privesc)."""
     f = loads(host["facts"], {}) or {}
@@ -297,6 +318,9 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
         escal = _ordered(h["escalation"])
         mis, piv = foothold(db, host, entries) if host is not None else ([], [])
         cand = candidates(db, host, entries) if host is not None and not escal and not mis else []
+        egress = outbound(db, host, entries) if host is not None else {"egress": "", "metadata_blocked": False}
+        if egress["metadata_blocked"]:
+            piv = [p for p in piv if not p["what"].startswith("cloud-")]   # the firewall keeps them from it
         fresh = [e for e in entries if _age_days(e["published"], now) < FRESH_DAYS]
         to_root = bool(escal) or bool(mis)
         internet = exposure == "internet"
@@ -315,6 +339,9 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
                                                                      else "") if cand else "")
                  + (f"; beyond the host: {piv[0]['how']}" + (f" (and {len(piv) - 1} more)" if len(piv) > 1 else "")
                     if piv else "")
+                 + ("; outbound connections from the host are dropped by its firewall (no reverse shell, no "
+                    "download)" if egress["egress"] == "filtered" else
+                    "; outbound only to port 443 by the host firewall" if egress["egress"] == "web-only" else "")
                  + ("" if internet else f"; exposure '{exposure}'"))
         out.append({
             "host": hid, "kind": kind, "priority": priority, "exposure": exposure, "exposure_source": source,
@@ -324,6 +351,7 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
             "entries": entries[:LISTED], "entry_count": len(entries),
             "escalations": escal[:LISTED], "escalation_count": len(escal),
             "misconfig_escalations": mis[:LISTED], "escalation_candidates": cand[:LISTED], "pivots": piv[:LISTED],
+            "egress": egress["egress"] or "open-or-unknown", "metadata_blocked": egress["metadata_blocked"],
             "fix_units": {"entry": sorted(h["units"]["entry"]), "escalation": sorted(h["units"]["escalation"])},
             "confidence": "high" if e0["verdict"] == "affected" and (
                 not escal or mis or (escal[0]["verdict"] == "affected" and escal[0]["basis"] == "cvss")) else "low",
