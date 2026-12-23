@@ -116,6 +116,11 @@ PIVOTS = {
     "ssh-private-key": "an SSH private key in its home: logins to other hosts",
     "database-credentials": "database passwords in its home (~/.pgpass, ~/.my.cnf)",
     "registry-credentials": "container registry credentials in its home (~/.docker/config.json)",
+    "app-config-credentials": ("an application's configuration with credentials that its user can read (wp-config.php, "
+                               ".env, database.yml, appsettings.json and the like): the database and the services it "
+                               "names"),
+    "unit-environment-secrets": ("secrets in a systemd unit's Environment= or EnvironmentFile= that its user can read: "
+                                 "the services they unlock"),
 }
 CLOUD_PIVOT = "a cloud VM: its metadata service hands any process on it the credentials of the VM's role"
 
@@ -167,7 +172,7 @@ def foothold(db: Database, host, entries: list) -> tuple:
                 if w in MISCONFIG:
                     mis.append(dict(item, how=MISCONFIG[w].replace("its user", u)))
                 elif w in PIVOTS:
-                    piv.append(dict(item, how=PIVOTS[w].replace("its home", f"{u}'s home")))
+                    piv.append(dict(item, how=PIVOTS[w].replace("its home", f"{u}'s home").replace("its user", u)))
     if f.get("cloud") and entries:
         piv.append({"user": "", "what": f"cloud-{f['cloud']}", "entry": entries[0]["vuln"], "how": CLOUD_PIVOT})
     mis.sort(key=lambda i: (i["what"] != "root", i["what"]))
