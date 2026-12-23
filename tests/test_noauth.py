@@ -270,6 +270,9 @@ class NewServiceCheckTest(unittest.TestCase):
         # au_env reads a process's environment as it was started: a child started with the variable stands in
         body = ('env VLLM_API_KEY=syn-key WEBUI_AUTH=False sleep 5 & k=$!\n'
                 'env VLLM_API_KEY= sleep 5 & n=$!\n'
+                # env sets the variables when it runs sleep: wait for that before reading the environment
+                'for q in $k $n; do i=0; until tr "\\000" " " < /proc/$q/cmdline 2>/dev/null | grep -q "^sleep"; '
+                'do i=$((i + 1)); [ $i -lt 100000 ] || break; done; done\n'
                 'v() { r=$("$@"); echo "${r%% *}"; }\n'
                 'v au_vllm $n vllm serve syn-model --port 8000\n'
                 'v au_vllm $n vllm serve syn-model --api-key=syn\n'
