@@ -227,6 +227,14 @@
       "summary": "nginx answers its stub_status page to anyone: connection counts that show load and confirm the server.",
       "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
       "fix": "allow only the monitoring addresses (allow ...; deny all;) in the stub_status location, or serve it on loopback"
+    },
+    "webroot-writable-php": {
+      "where": "webroot",
+      "entry": false,
+      "id": "FV-EXPOSURE-WEBROOT-WRITABLE-PHP",
+      "summary": "A directory nginx serves is writable by the PHP pool's user, and nginx runs .php files there: any way to put a file in it (an upload form, a plugin flaw that writes) becomes code execution as that user.",
+      "vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "fix": "refuse PHP there (location ~* ^/uploads/.*\\.php$ { deny all; }), or make it writable only where uploads go and owned by another user than the pool's"
     }
   },
   "why": {
@@ -288,6 +296,8 @@
     "no-elasticsearch-credentials": "it connects to Elasticsearch without credentials",
     "keystore": "credentials may be in its keystore, which is not read",
     "autoindex-on": "autoindex is on",
-    "stub-status-open": "the stub_status location has no allow/deny and no authentication"
+    "stub-status-open": "the stub_status location has no allow/deny and no authentication",
+    "php-user-writable": "the PHP pool's user can write it",
+    "php-executed": "nginx hands .php files there to PHP (no location refuses them)"
   }
 }

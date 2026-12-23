@@ -84,6 +84,9 @@ def classify(row) -> Optional[tuple]:
     names = _names(row)
     client = any(fnmatchcase((row["comp_name"] or "").lower(), w) for w in DATA.get("not_services") or [])
     if is_entry_vector(m) and row["comp_class"] == "exposure":
+        from .noauth import services
+        if (services().get(row["comp_name"]) or {}).get("entry") is False:
+            return None   # a weakness that needs another flaw first (a writable PHP directory), not a way in
         return "entry", "open without authentication"   # noauth.py: the service itself is the way in
     if is_entry_vector(m) and not client and _matches(names, DATA["network_services"]):
         return "entry", "cvss"

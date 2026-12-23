@@ -666,6 +666,27 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                       if ((i in stat) && !(i in spr)) print r, "status" } }'
     }
 
+    # locations that refuse PHP scripts (deny all, return 403/404): their patterns, as extended regular expressions.
+    # A location nested in a prefix location is prefixed with it. Patterns awk cannot read ((?...) groups) are left out.
+    ng_phpdeny() {
+        printf '%s\n' "$1" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
+            { t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t) }
+            t == "" { next }
+            t == "{" { d++; if (pend != "") { lp[d] = pend; lr[d] = prx } pend = ""; st = ""; next }
+            t == "}" { delete lp[d]; delete lr[d]; d--; st = ""; next }
+            t == ";" { if ((d in lp) && (st ~ /^deny[[:space:]]+all$/ || st ~ /^return[[:space:]]+40[34]/) && tolower(lp[d]) ~ /php/)
+                           print lp[d]
+                       st = ""; pend = ""; next }
+            { st = (st == "" ? t : st " " t)
+              if (st ~ /^location[[:space:]]/) {
+                  c = split(st, q, /[[:space:]]+/); v = q[c]; gsub(/["\047]/, "", v)
+                  rx = (q[2] == "~" || q[2] == "~*")
+                  if (!rx) { gsub(/[.]/, "\\.", v); v = "^" v }
+                  if ((d in lp) && !lr[d] && rx) v = lp[d] ".*" v
+                  pend = (v ~ /\(\?/) ? "" : v; prx = rx }
+              else pend = "" }'
+    }
+
     # nginx: features enabled anywhere in its configuration (sites-available and backups excluded: not loaded)
     NGCONF=""
     for b in $(for d in $(probe_dirs); do [ -x "$d/nginx" ] && printf '%s\n' "$d/nginx"; done | awk '!s[$0]++'); do
@@ -683,6 +704,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGDOT=""
     NGGATE=""
     NGLEAK=""
+    NGPHPDENY=""
     for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
         [ -r "$c" ] || continue
         d=${c%/*}
@@ -737,6 +759,8 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         printf '%s\n' "$body" | grep -qE '(^|[[:space:];])fastcgi_pass[[:space:]]' && NGUP="$NGUP fastcgi"
         NGGATE="$NGGATE $(ng_gates "$body" | tr ' ' '=' | tr '\n' ' ')"
         NGLEAK="$NGLEAK $(ng_leaks "$body" | tr ' ' '=' | tr '\n' ' ')"
+        NGPHPDENY="$NGPHPDENY
+$(ng_phpdeny "$body")"
         # files whose name starts with a dot (.git, .env): does a server block refuse them all (a location for /. or
         # /\. alone, or followed by (?!...), * or .*, that denies all or returns 403/404; /\.ht refuses only .ht*)?
         # 'ROOT deny|open' for each root a server block declares
@@ -916,6 +940,33 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
     # what a foothold in a PHP pool gets: its user's (a pool runs as its own user, not the web server's)
     for pu in $(printf '%s\n' $FPM | awk -F '|' '$4 != "-" && $4 != "" && !s[$4]++ { print $4 }' | head -n 20); do fh_user "$pu"; done
     [ -n "$FPM" ] && meta fact.php.fpm_pools "$(printf '%s\n' $FPM | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
+    # directories nginx serves that a PHP pool's user can write and where nginx hands .php files to PHP: a file put
+    # there (an upload, a plugin flaw that writes) runs as code. The highest such directories, at most 5 a root.
+    #   A webroot-writable-php off <dir> php-user-writable php-executed
+    case " ${NGUP:-} " in *" fastcgi "*) wp=1 ;; *) wp=0 ;; esac
+    if [ "${FV_WEBROOT:-1}" = 1 ] && [ "$wp" = 1 ] && [ -n "$FPM" ]; then
+        for pu in $(printf '%s\n' $FPM | awk -F '|' '$3 == "up" && $4 != "-" && $4 != "" && $4 != "root" && !s[$4]++ { print $4 }' | head -n 10); do
+            pid=$(awk -F: -v n="$pu" '$1 == n { print $3; exit }' /etc/passwd 2>/dev/null)
+            [ -n "$pid" ] || continue
+            gx=""
+            for g in $(id -G "$pu" 2>/dev/null); do gx="$gx -o ( -group $g -perm -0020 )"; done
+            for r in $(printf '%s\n' ${NGSERVED:-} | awk 'NF && !s[$0]++' | head -n 100); do
+                case "$r" in variable|/|/usr|/usr/*|/etc|/etc/*|/bin|/sbin|/lib*|/proc*|/sys*|/dev*|/var|/var/lib*|/home|/root|/opt|/srv|/tmp|/run*) continue ;; esac
+                [ -d "$r" ] && ! [ -L "$r" ] || continue
+                # shellcheck disable=SC2086
+                find "$r" -maxdepth 4 -type d \( -name .git -o -name node_modules \) -prune -o -type d \
+                     \( -perm -0002 -o \( -user "$pid" -perm -0200 \) $gx \) -print 2>/dev/null | head -n 2000 |
+                    PATS=$NGPHPDENY awk -v r="$r" '
+                        BEGIN { n = split(ENVIRON["PATS"], p, "\n") }   # (from the environment: -v would eat backslashes)
+                        { u = substr($0, length(r) + 1) "/x.php"; for (i = 1; i <= n; i++) if (p[i] != "" && tolower(u) ~ tolower(p[i])) next
+                          print gsub(/\//, "/", u) "\t" $0 }' | sort -n | cut -f2 |
+                    awk '{ for (i in top) if (index($0 "/", top[i] "/") == 1) next; top[++k] = $0; print }' | head -n 5 |
+                    while read -r dir; do
+                        printf 'A\twebroot-writable-php\toff\t%s\tphp-user-writable php-executed\n' "$dir"
+                    done
+            done
+        done | awk '!s[$0]++' | head -n 50
+    fi
 fi
 
 # ------------------------------------------------------------------ applications (profiles)
