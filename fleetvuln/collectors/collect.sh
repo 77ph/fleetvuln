@@ -257,6 +257,44 @@ fh_ppids() {   # "parent pid name" for every process (a function: bash before 4.
         printf '%s %s %s\n' "$2" "${q%/stat}" "$(printf '%s' "$c" | tr ' ' '_')"
     done
 }
+# fs_scan DIR...: credential files an application keeps in or next to these directories, and systemd units that carry
+# secrets, each as 'kind:mode:uid:gid:dirmode:diruid:dirgid' so fh_user can tell whose foothold reads them. Contents
+# are matched here (a key named like a secret with a value); no name or value leaves the host.
+FS_KEY='^[[:space:]]*(export[[:space:]]+)?[A-Za-z0-9_]*(PASS|PASSWD|PASSWORD|SECRET|TOKEN|API_?KEY|ACCESS_KEY|PRIVATE_KEY|DATABASE_URL|DSN)[A-Za-z0-9_]*[[:space:]]*=[[:space:]]*[^[:space:]#]'
+fs_stat() {  # KIND FILE
+    fa=$(ls -lnd -- "$2" 2>/dev/null | awk '{ print $1 ":" $3 ":" $4 }')
+    fb=$(ls -lnd -- "$(dirname -- "$2")" 2>/dev/null | awk '{ print $1 ":" $3 ":" $4 }')
+    [ -n "$fa" ] && [ -n "$fb" ] && printf '%s:%s:%s\n' "$1" "$fa" "$fb"
+}
+fs_scan() {
+    for d in "$@"; do
+        [ -n "$d" ] && [ "$d" != / ] && [ -d "$d" ] && printf '%s\n' "$d"
+    done | awk '!s[$0]++' | head -n 300 | while read -r d; do
+        for n in wp-config.php configuration.php sites/default/settings.php app/etc/env.php config/database.yml \
+                 config/master.key config/secrets.yml config/parameters.yml local_settings.py; do
+            [ -f "$d/$n" ] && fs_stat app "$d/$n"
+        done
+        for n in .env .env.local .env.production; do
+            [ -f "$d/$n" ] && grep -qsE "$FS_KEY" "$d/$n" && fs_stat app "$d/$n"
+        done
+        for n in appsettings.json appsettings.Production.json; do
+            [ -f "$d/$n" ] && grep -qsiE '"(ConnectionStrings|[A-Za-z]*Password|[A-Za-z]*Secret|ApiKey)"' "$d/$n" && fs_stat app "$d/$n"
+        done
+        for n in "$d"/*/settings.py; do
+            [ -f "$n" ] && grep -qsE '^[[:space:]]*(SECRET_KEY|[A-Z_]*PASSWORD)[[:space:]]*=' "$n" && fs_stat app "$n"
+        done
+    done
+}
+fs_units() {  # systemd units an administrator wrote, with secrets in Environment= or in an EnvironmentFile=
+    for f in /etc/systemd/system/*.service /etc/systemd/system/*.service.d/*.conf; do
+        [ -f "$f" ] || continue
+        sed -n 's/^[[:space:]]*Environment=//p' "$f" 2>/dev/null | tr ' ' '\n' | sed 's/^"//' |
+            grep -qsE "$FS_KEY" && fs_stat unit "$f"
+        sed -n 's/^[[:space:]]*EnvironmentFile=-\{0,1\}//p' "$f" 2>/dev/null | while read -r e; do
+            [ -f "$e" ] && grep -qsE "$FS_KEY" "$e" && fs_stat unit "$e"
+        done
+    done
+}
 fh_name() { n=$(awk -F: -v u="$1" '$3 == u { print $1; exit }' /etc/passwd 2>/dev/null); printf '%s' "${n:-$1}"; }
 # fh_user USER: root, the groups that are root without a CVE (docker, lxd, disk), sudo without a password, a
 # container runtime socket it may write, and credentials kept in its home that reach other systems
@@ -297,10 +335,21 @@ fh_user() {
         { [ -e "$home/.pgpass" ] || [ -e "$home/.my.cnf" ]; } && w="$w database-credentials"
         grep -qs '"auth"' "$home/.docker/config.json" && w="$w registry-credentials"
     fi
+    # credentials of applications and services it can read (the file and its directory, by mode; ACLs are not read)
+    if [ "$uid" != 0 ] && [ -n "${SECRETS:-}" ]; then
+        w="$w$(printf '%s\n' $SECRETS | awk -F: -v u="$uid" -v g="$gi" '
+            function ok(m, o, gr, a, b, c) {
+                if (o == u) return substr(m, a, 1) != "-"
+                if (index(g, " " gr " ")) return substr(m, b, 1) != "-"
+                return substr(m, c, 1) != "-" }
+            NF == 7 && ok($2, $3, $4, 2, 5, 8) && ok($5, $6, $7, 4, 7, 10) { k[$1] = 1 }
+            END { if ("app" in k) printf " app-config-credentials"; if ("unit" in k) printf " unit-environment-secrets" }')"
+    fi
     printf 'U\t%s\t%s\t%s\n' "$nm" "$uid" "${w# }"
 }
 if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     meta exposure 1
+    SECRETS="$(fs_scan /var/www /var/www/* /var/www/*/* /srv/www/* /srv/http /srv/* /srv/*/* /opt/* /opt/*/*) $(fs_units)"
     # a cloud VM whose metadata service hands any process on it the credentials of the VM's role
     dmi=$(cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/bios_vendor /sys/class/dmi/id/product_name \
               /sys/class/dmi/id/chassis_asset_tag 2>/dev/null | tr '\n' ' ')
@@ -601,6 +650,8 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
         meta fact.nginx.fastcgi "$(printf '%s\n' $NGFCGI | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
         # where it forwards requests (proxy, grpc, uwsgi, scgi): which local services and containers it exposes
         meta fact.nginx.roots "$(printf '%s\n' $NGSERVED | awk 'NF && !s[$0]++' | head -n 300 | tr '\n' ' ' | sed 's/ $//')"
+        # the sites' own directories and the two above them (a framework keeps .env next to public/)
+        SECRETS="${SECRETS:-} $(fs_scan $(printf '%s\n' $NGSERVED $NGROOTS | awk 'NF && !s[$0]++ { d = $0; for (i = 0; i < 3 && d != ""; i++) { print d; sub(/\/[^\/]*$/, "", d) } }' | head -n 300))"
         # who may request each root: ROOT=open, or =basic, =request, =allow joined with '+' (one entry per server block)
         meta fact.nginx.gates "$(printf '%s\n' $NGGATE | awk 'NF' | head -n 300 | tr '\n' ' ' | sed 's/ $//')"
         meta fact.nginx.proxy "$(printf '%s\n' $NGPROXY | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"

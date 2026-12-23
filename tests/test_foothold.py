@@ -77,6 +77,12 @@ class PathTest(unittest.TestCase):
         self.assertEqual(p["pivots"][0]["what"], "cloud-amazon")
         self.assertIn("metadata service", p["story"])
 
+    def test_readable_secrets_are_pivots(self):
+        p = self.paths(["U\twww-data\t33\tapp-config-credentials unit-environment-secrets"])["syn-fh"]
+        self.assertEqual(p["kind"], "remote-entry")          # credentials lead beyond the host, not to root
+        self.assertEqual([x["what"] for x in p["pivots"]], ["app-config-credentials", "unit-environment-secrets"])
+        self.assertIn("www-data can read (wp-config.php", p["pivots"][0]["how"])
+
     def test_exposure_is_an_entry(self):
         p = self.paths(["A\tredis\toff\t/usr/bin/redis-server\tno-password protected-mode-off",
                         "S\ttcp\t0.0.0.0\t6379\t/usr/bin/redis-server\tredis-server\tredis-server\tredis",
@@ -84,6 +90,35 @@ class PathTest(unittest.TestCase):
         vulns = {e["vuln"]: e for e in p["entries"]}
         self.assertEqual(vulns["FV-EXPOSURE-REDIS"]["basis"], "open without authentication")
         self.assertEqual([m["user"] for m in p["misconfig_escalations"]], ["redis"])
+
+
+class CollectorSecretsTest(unittest.TestCase):
+    """fs_scan finds credential files by name or by a key named like a secret; fh_user counts those its user can read
+    by the file's and its directory's modes. In every shell."""
+
+    def test_readable_by_mode(self):
+        from test_noauth import shell_run
+        setup = ('mkdir -p "$1/a" "$1/b" "$1/c" "$1/d" "$1/e"; chmod 755 "$1/a" "$1/b" "$1/c" "$1/e"; chmod 700 "$1/d"\n'
+                 'printf "<?php define(1);\\n" > "$1/a/wp-config.php"; chmod 644 "$1/a/wp-config.php"\n'
+                 'printf "DB_PASSWORD=syn\\n" > "$1/b/.env"; chmod 600 "$1/b/.env"\n'
+                 'printf "APP_NAME=syn\\n" > "$1/c/.env"; chmod 644 "$1/c/.env"\n'
+                 'printf "x\\n" > "$1/d/wp-config.php"; chmod 644 "$1/d/wp-config.php"\n'
+                 'mkdir -p "$1/e/proj"; printf "SECRET_KEY = 1\\n" > "$1/e/proj/settings.py"; chmod 640 "$1/e/proj/settings.py"\n')
+        # the owner reads its own files; under root (CI containers) they get an owner of their own
+        setup += 'O=$(id -u); if [ "$O" = 0 ]; then O=99998; chown 99998 "$1/b/.env" "$1/e/proj/settings.py"; fi\n'
+        body = (setup +
+                'SECRETS=$(fs_scan "$1/a" "$1/b" "$1/c" "$1/d" "$1/e"); fh_user 99999\n'
+                'SECRETS=$(fs_scan "$1/b" "$1/c" "$1/d" "$1/e"); fh_user 99999\n'
+                'fh_user "$O"\n')
+        start = "FS_KEY="
+        end = 'if [ "${FV_EXPOSURE:-1}" != 0 ]; then\n    meta exposure 1'
+        for sh, (out, err) in shell_run(start, end, body, {}).items():
+            with self.subTest(sh=sh):
+                self.assertEqual(err, "")
+                lines = [l.split("\t") for l in out.splitlines()]
+                self.assertEqual(lines[0][3].split(), ["app-config-credentials"])   # a/wp-config.php
+                self.assertEqual(lines[1][3].split(), [])     # b: not its file; c: no secret; d: closed directory
+                self.assertIn("app-config-credentials", lines[2][3].split())          # the owner reads b and e
 
 
 if __name__ == "__main__":
