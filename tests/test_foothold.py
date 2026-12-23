@@ -97,7 +97,6 @@ class CollectorSecretsTest(unittest.TestCase):
     by the file's and its directory's modes. In every shell."""
 
     def test_readable_by_mode(self):
-        import os
         from test_noauth import shell_run
         setup = ('mkdir -p "$1/a" "$1/b" "$1/c" "$1/d" "$1/e"; chmod 755 "$1/a" "$1/b" "$1/c" "$1/e"; chmod 700 "$1/d"\n'
                  'printf "<?php define(1);\\n" > "$1/a/wp-config.php"; chmod 644 "$1/a/wp-config.php"\n'
@@ -105,10 +104,12 @@ class CollectorSecretsTest(unittest.TestCase):
                  'printf "APP_NAME=syn\\n" > "$1/c/.env"; chmod 644 "$1/c/.env"\n'
                  'printf "x\\n" > "$1/d/wp-config.php"; chmod 644 "$1/d/wp-config.php"\n'
                  'mkdir -p "$1/e/proj"; printf "SECRET_KEY = 1\\n" > "$1/e/proj/settings.py"; chmod 640 "$1/e/proj/settings.py"\n')
+        # the owner reads its own files; under root (CI containers) they get an owner of their own
+        setup += 'O=$(id -u); if [ "$O" = 0 ]; then O=99998; chown 99998 "$1/b/.env" "$1/e/proj/settings.py"; fi\n'
         body = (setup +
                 'SECRETS=$(fs_scan "$1/a" "$1/b" "$1/c" "$1/d" "$1/e"); fh_user 99999\n'
                 'SECRETS=$(fs_scan "$1/b" "$1/c" "$1/d" "$1/e"); fh_user 99999\n'
-                'fh_user ' + str(os.getuid()) + '\n')
+                'fh_user "$O"\n')
         start = "FS_KEY="
         end = 'if [ "${FV_EXPOSURE:-1}" != 0 ]; then\n    meta exposure 1'
         for sh, (out, err) in shell_run(start, end, body, {}).items():
