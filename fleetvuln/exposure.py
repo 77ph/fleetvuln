@@ -722,6 +722,26 @@ def kernel_modules_named(summary: str) -> tuple:
 _PHP_BRANCH = re.compile(r"^php(\d)\.?(\d)(?:[-.]|$)")
 
 
+def version_shown(host, comp) -> Optional[str]:
+    """A note when the component names its version to anyone who asks (nginx server_tokens, PHP expose_php), so a
+    scanner matches a version-based CVE from the banner without probing; None otherwise or when not collected."""
+    f = loads(host["facts"], {}) or {}
+    if comp is None or comp["class"] not in ("package", "source-build"):
+        return None
+    names = component_names(comp)
+    if any(n == "nginx" or n.startswith("nginx-") for n in names) and f.get("nginx.server_tokens") in ("on", "some"):
+        where = "" if f["nginx.server_tokens"] == "on" else " (in some server blocks)"
+        return ("nginx names its version in the Server header and error pages (server_tokens on)" + where +
+                ": scanners match this CVE from the banner, without probing")
+    branch = php_branch(comp)
+    if branch is not None:
+        shown = dict(p.split("=", 1) for p in str(f.get("php.expose_php") or "").split() if "=" in p)
+        if shown.get(branch) == "on":
+            return ("PHP names its version in the X-Powered-By header (expose_php = On): scanners match this CVE "
+                    "from the banner, without probing")
+    return None
+
+
 def php_branch(comp) -> Optional[str]:
     """'8.3' for php8.3-fpm / php83-php-fpm / source php8.3; 'default' for an unversioned php package; None if not
     PHP."""
