@@ -265,6 +265,12 @@ add both to a host's path:
 | `group-docker`, `docker-socket`, `podman-socket`, `containerd-socket`, `group-lxd` | starts a privileged container that mounts the host | way to root |
 | `group-disk` | raw read and write of the filesystems | way to root |
 | `sudo-nopasswd` | a `NOPASSWD` sudoers rule for the user, its group or ALL | way to root |
+| `writable-root-cron` | the user can change a file root's cron runs: `/etc/crontab`, `/etc/cron.d/*`, root's crontab, `/etc/cron.{hourly,daily,weekly,monthly}/*`, or a program or script their root lines name | way to root |
+| `writable-root-unit` | the user can change an enabled unit that runs as root, or a program its `Exec*=` lines name | way to root |
+| `writable-auth-files` | the user can change `/etc/passwd`, `/etc/shadow` or sudoers | way to root |
+| `cap-escalation` | the user can run an interpreter or shell escape (python, perl, vim, find, tar and the like) that carries `cap_setuid`, `cap_dac_override` or a similar capability | way to root |
+| `writable-root-path` | the user can write a directory in root's `PATH` (cron's, or the default) | candidate |
+| fact `privesc`: `suid-unpackaged`, `file-capabilities`, `nfs-no-root-squash` | host-wide: setuid-root programs no package installed; other programs with such capabilities; an NFS export with `no_root_squash` | candidate |
 | `aws-credentials`, `gcloud-credentials`, `azure-credentials` | cloud credentials in its home | beyond the host |
 | `kubeconfig`, `ssh-private-key`, `database-credentials`, `registry-credentials` | credentials for a cluster, other hosts, databases, a registry | beyond the host |
 | `app-config-credentials` | an application's credential file the user can read: `wp-config.php`, Joomla's `configuration.php`, Drupal's `settings.php`, Magento's `env.php`, Rails' `database.yml`, `master.key` or `secrets.yml`, Symfony's `parameters.yml`, Django's `settings.py` or `local_settings.py`, `appsettings.json`, or a `.env` with a key named like a secret | beyond the host |
@@ -276,6 +282,12 @@ Credential files are looked for in the sites nginx serves and the two directorie
 worked out from the file's and its directory's modes, owners and groups. ACLs and the directories further up are not
 read. A secret's name or value never leaves the host: the collector only matches a key named like a secret
 (`PASSWORD`, `SECRET`, `TOKEN`, `API_KEY`, `DATABASE_URL` and the like) with a value, and sends the word.
+
+"Can change" means the user may write the file, or replace it in a directory it may write that has no sticky bit.
+It is worked out from modes, owners and groups, after following links; ACLs are not read. A candidate is what a local
+user commonly turns into root but that is not proven from here. Candidates are listed with the path
+(`escalation_candidates`, "to root, not proven" in its story) only when nothing proves a way to root, and they do not
+change its kind or priority.
 
 A remote entry plus one of the ways to root is `remote-to-root`, the same as an entry plus a local privilege
 escalation CVE. "Beyond the host" is added to the path's story; it does not change its priority. An entry is also a

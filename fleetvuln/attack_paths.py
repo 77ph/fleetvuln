@@ -107,6 +107,21 @@ MISCONFIG = {
     "group-lxd": "its user is in group lxd: a privileged container that mounts the host is root",
     "group-disk": "its user is in group disk: it reads and writes the filesystems' raw devices, which is root",
     "sudo-nopasswd": "its user may run sudo without a password (sudoers NOPASSWD): root, or the commands it allows",
+    "writable-root-cron": "its user can change a program or script root's cron runs (or the cron file itself): root at "
+                          "the next run",
+    "writable-root-unit": "its user can change a program an enabled systemd unit starts as root (or the unit file): "
+                          "root at the next start",
+    "writable-auth-files": "its user can change /etc/passwd, /etc/shadow or sudoers: root",
+    "cap-escalation": "its user can run an interpreter or shell escape that carries a capability such as cap_setuid: "
+                      "root",
+}
+# Escalation candidates: what a local user commonly turns into root, but not proven from here. Listed with the path,
+# they do not make it remote-to-root.
+CANDIDATES = {
+    "writable-root-path": "its user can write a directory in root's PATH: a command root runs by name may be replaced",
+    "suid-unpackaged": "setuid-root programs that no package installed (not reviewed by a distribution)",
+    "file-capabilities": "programs with capabilities that can make root (cap_setuid, cap_dac_override and the like)",
+    "nfs-no-root-squash": "an NFS export with no_root_squash: root on a client is root on its files",
 }
 PIVOTS = {
     "aws-credentials": "AWS credentials in its home (~/.aws/credentials)",
@@ -123,6 +138,26 @@ PIVOTS = {
                                  "the services they unlock"),
 }
 CLOUD_PIVOT = "a cloud VM: its metadata service hands any process on it the credentials of the VM's role"
+
+
+def candidates(db: Database, host, entries: list) -> list:
+    """Escalation candidates for a host's entries: the entry users' own (U records) and the host's (fact privesc)."""
+    f = loads(host["facts"], {}) or {}
+    known = ((f.get("exposure") or {}).get("users") or {}) if isinstance(f.get("exposure"), dict) else {}
+    out, seen = [], set()
+    for e in entries:
+        comp = db.one("SELECT * FROM components WHERE host_id=? AND key=?", (host["id"], e["component_key"]))
+        for u in sorted(_entry_users(host, comp)):
+            for w in (known.get(u) or {}).get("what") or []:
+                if w in CANDIDATES and (u, w) not in seen:
+                    seen.add((u, w))
+                    out.append({"user": u, "what": w, "entry": e["vuln"], "how": CANDIDATES[w].replace("its user", u)})
+    if entries:
+        for w in str(f.get("privesc") or "").split():
+            if w in CANDIDATES and ("", w) not in seen:
+                seen.add(("", w))
+                out.append({"user": "", "what": w, "entry": entries[0]["vuln"], "how": CANDIDATES[w]})
+    return out
 
 
 def _entry_users(host, comp) -> set:
@@ -258,6 +293,7 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
         entries = _ordered(h["entry"])
         escal = _ordered(h["escalation"])
         mis, piv = foothold(db, host, entries) if host is not None else ([], [])
+        cand = candidates(db, host, entries) if host is not None and not escal and not mis else []
         fresh = [e for e in entries if _age_days(e["published"], now) < FRESH_DAYS]
         to_root = bool(escal) or bool(mis)
         internet = exposure == "internet"
@@ -272,6 +308,8 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
                 f" then {mis[0]['how']}" if mis else "")
         story = (f"{e0['component']} {e0['vuln']} (network, no authentication)" + then
                  + (": remote code execution to root" if to_root else ": remote compromise of the service")
+                 + (f"; to root, not proven: {cand[0]['how']}" + (f" (and {len(cand) - 1} more)" if len(cand) > 1
+                                                                     else "") if cand else "")
                  + (f"; beyond the host: {piv[0]['how']}" + (f" (and {len(piv) - 1} more)" if len(piv) > 1 else "")
                     if piv else "")
                  + ("" if internet else f"; exposure '{exposure}'"))
@@ -282,7 +320,7 @@ def find(db: Database, now: Optional[datetime] = None) -> list[dict]:
             "kev": any(i["kev"] for i in entries + escal),
             "entries": entries[:LISTED], "entry_count": len(entries),
             "escalations": escal[:LISTED], "escalation_count": len(escal),
-            "misconfig_escalations": mis[:LISTED], "pivots": piv[:LISTED],
+            "misconfig_escalations": mis[:LISTED], "escalation_candidates": cand[:LISTED], "pivots": piv[:LISTED],
             "fix_units": {"entry": sorted(h["units"]["entry"]), "escalation": sorted(h["units"]["escalation"])},
             "confidence": "high" if e0["verdict"] == "affected" and (
                 not escal or mis or (escal[0]["verdict"] == "affected" and escal[0]["basis"] == "cvss")) else "low",
