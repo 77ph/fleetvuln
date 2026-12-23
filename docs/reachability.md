@@ -240,6 +240,19 @@ Two more come from nginx's configuration, per server block, rather than from fil
 Their path is the block's root (`-` when it declares none), so a block guarded as a whole (R5) makes them
 `conditional` like the files under it.
 
+### Writable where PHP runs
+
+`FV-EXPOSURE-WEBROOT-WRITABLE-PHP` is a directory nginx serves that a running PHP pool's user can write, where nginx
+hands `.php` files to PHP: a file put there runs as code. The collector looks four levels deep into each root nginx
+serves (`.git` and `node_modules` skipped) and reports the highest such directories, at most five a root. A
+directory counts when it is writable by the pool's user, one of its groups, or everyone. It is left out when a location
+that denies all or returns 403/404 for a pattern naming `php` matches it (`location ~* /uploads/.*\.php$ { deny all; }`;
+a location nested in a prefix location is read with that prefix). nginx must pass something to FastCGI at all. Which
+locations do is not read, so a site that runs only `= /index.php` is still reported.
+
+It is `conditional`: it needs a way to write the file first, an upload form or a flaw that writes. It is not an entry
+in attack paths.
+
 ### Published through the web server
 
 A service without authentication that listens on loopback only is `unreachable` on its own. If a public nginx,

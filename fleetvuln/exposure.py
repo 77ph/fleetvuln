@@ -349,6 +349,9 @@ def _webroot_reach(host, comp, src: str) -> tuple:
     gate = _gated(host, path, web)
     if gate:
         return "conditional", f"{path}, but nginx serves its directory only to a client with {gate}"
+    if comp["name"] == "webroot-writable-php":
+        return "conditional", (f"{path}: nginx serves it and runs PHP there, and the PHP user can write it; reached "
+                               f"only with a way to put a file there (an upload, a flaw that writes) ({describe(web[0])})")
     if comp["name"] in ("webroot-autoindex", "webroot-status"):
         what = "a directory listing" if comp["name"] == "webroot-autoindex" else "the stub_status page"
         site = f"the server block for {path}" if path else "a server block"
