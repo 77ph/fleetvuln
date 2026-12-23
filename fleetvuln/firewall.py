@@ -1,4 +1,5 @@
-"""The host firewall: which listening ports its filter table drops for a new connection from the internet.
+"""The host firewall: which listening ports its filter table drops for a new connection from the internet, and
+(OUTPUT chain) whether the host's users may connect out: to the internet, and to the cloud metadata service.
 
 The collector sends the filter table as iptables-save prints it (legacy and nft back ends, so ufw and Docker rules
 too). Each rule is matched against one packet: a new TCP or UDP connection to a port, from an address on the
@@ -13,6 +14,7 @@ Native nftables tables (firewalld on RHEL 8+, hand-written nft configurations) a
 only drop more, so it never turns a port this reader calls filtered into an open one."""
 from __future__ import annotations
 
+import ipaddress
 import shlex
 from typing import Optional
 
@@ -68,8 +70,36 @@ def _ports(spec: str) -> Optional[list]:
     return out
 
 
-def _match(rule: list, proto: str, port: int) -> tuple:
-    """(NO|MAY|YES, target, is_goto) for a new connection to proto/port from the internet."""
+def _dest(spec: str, dst) -> int:
+    """NO, MAY or YES: does a -d list (a,b/n) hold the destination? dst None stands for any internet address."""
+    nets = []
+    for part in spec.split(","):
+        try:
+            nets.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            return MAY   # a host name or something else this reader does not resolve
+    if dst is not None:
+        return YES if any(dst.version == n.version and dst in n for n in nets) else NO
+    if any(n.prefixlen == 0 for n in nets):
+        return YES
+    if all(not n.is_global or n.is_multicast for n in nets):
+        return NO   # private, shared, link-local, loopback or multicast ranges only: no internet address in them
+    return MAY
+
+
+def _owner(spec: str, uid: Optional[int]) -> int:
+    """NO, MAY or YES: does --uid-owner (a uid, a range a-b, or a name) take this user?"""
+    if uid is None:
+        return MAY
+    a, sep, b = spec.partition("-")
+    if not a.isdigit() or (sep and not b.isdigit()):
+        return MAY   # a user name: not resolved here
+    return YES if int(a) <= uid <= int(b if sep else a) else NO
+
+
+def _match(rule: list, proto: str, port: int, out: bool = False, dst=None, uid: Optional[int] = None) -> tuple:
+    """(NO|MAY|YES, target, is_goto) for a new connection to proto/port from the internet (out False), or from the
+    host to dst (an address; None for any internet address) as user uid (out True)."""
     m, target, goto, i, neg = YES, None, False, 0, False
     while i < len(rule):
         t = rule[i]
@@ -117,6 +147,29 @@ def _match(rule: list, proto: str, port: int) -> tuple:
             elif not new:
                 return NO, target, goto
             i += 2
+        elif out and t in ("-d", "--destination"):
+            hit = _dest(nxt, dst)
+            if hit == MAY:
+                m = min(m, MAY)
+            elif (hit == YES) == neg:
+                return NO, target, goto
+            i += 2
+        elif out and t in ("-o", "--out-interface"):
+            lo = nxt == "lo"
+            if neg:
+                m = min(m, YES if lo else MAY)
+            elif lo:
+                return NO, target, goto
+            else:
+                m = min(m, MAY)
+            i += 2
+        elif out and t == "--uid-owner":
+            hit = _owner(nxt, uid)
+            if hit == MAY:
+                m = min(m, MAY)
+            elif (hit == YES) == neg:
+                return NO, target, goto
+            i += 2
         elif t in ("-s", "--source", "-d", "--destination"):
             if nxt not in ("0.0.0.0/0", "::/0"):
                 m = min(m, MAY)
@@ -144,7 +197,7 @@ def _match(rule: list, proto: str, port: int) -> tuple:
     return m, target, goto
 
 
-def _walk(fw: dict, chain: str, proto: str, port: int, depth: int, memo: dict) -> set:
+def _walk(fw: dict, chain: str, proto: str, port: int, depth: int, memo: dict, **pkt) -> set:
     """The outcomes a packet can reach in a chain: OPEN, FILTERED, UNKNOWN, RETURN (back to the caller) or END (the
     chain ran out: a base chain's policy, a user chain's return)."""
     if chain in memo:
@@ -157,7 +210,7 @@ def _walk(fw: dict, chain: str, proto: str, port: int, depth: int, memo: dict) -
         if "--unparsed" in rule:
             out.add(UNKNOWN)
             continue
-        m, target, goto = _match(rule, proto, port)
+        m, target, goto = _match(rule, proto, port, **pkt)
         if m == NO:
             continue
         if target in (None, ""):
@@ -171,7 +224,7 @@ def _walk(fw: dict, chain: str, proto: str, port: int, depth: int, memo: dict) -
         elif target in NONTERMINAL:
             eff = {CONT}
         elif target in fw["chains"]:
-            sub = _walk(fw, target, proto, port, depth + 1, memo)
+            sub = _walk(fw, target, proto, port, depth + 1, memo, **pkt)
             eff = set(sub)
             if goto:
                 # a goto does not come back here: running out of the target ends this chain too
@@ -202,6 +255,42 @@ def port_state(fw: Optional[dict], proto: str, port: int) -> str:
     if OPEN in out:
         return OPEN
     return UNKNOWN
+
+
+def _outbound(fw: Optional[dict], port: int, dst=None, uid: Optional[int] = None) -> str:
+    """filtered, open or unknown for a new TCP connection from the host to dst:port (any internet address for dst
+    None) as user uid, by the OUTPUT chain."""
+    if fw is None:
+        return UNKNOWN
+    out = _walk(fw, "OUTPUT", "tcp", port, 0, {}, out=True, dst=dst, uid=uid)
+    pol = fw["policy"].get("OUTPUT", "ACCEPT")
+    out = {(FILTERED if pol == "DROP" else OPEN) if x in (END, RETURN) else x for x in out}
+    if out == {FILTERED}:
+        return FILTERED
+    if OPEN in out:
+        return OPEN
+    return UNKNOWN
+
+
+METADATA = ipaddress.ip_address("169.254.169.254")   # the cloud metadata service (AWS, GCP, Azure, Oracle, Alibaba)
+EGRESS_PORTS = (443, 4444)   # the web, and any other port (a reverse shell's)
+
+
+def egress(fw: Optional[dict], absent: bool, uid: Optional[int] = None) -> list:
+    """Words for what the IPv4 OUTPUT chain lets user uid do: 'egress-filtered' (no new connection to the internet,
+    web or other), 'egress-web-only' (port 443 but not others), 'metadata-blocked' (not to the metadata service).
+    Nothing when it is open or not understood. absent: no IPv4 netfilter table is loaded (nothing filters)."""
+    if absent or fw is None:
+        return []
+    web, other = (_outbound(fw, p, uid=uid) for p in EGRESS_PORTS)
+    words = []
+    if web == FILTERED and other == FILTERED:
+        words.append("egress-filtered")
+    elif web == OPEN and other == FILTERED:
+        words.append("egress-web-only")
+    if _outbound(fw, 80, dst=METADATA, uid=uid) == FILTERED:
+        words.append("metadata-blocked")
+    return words
 
 
 def families(address: str) -> set:

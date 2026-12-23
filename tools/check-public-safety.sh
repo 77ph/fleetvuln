@@ -55,9 +55,10 @@ grep -E '\.(db|db-wal|db-shm|sqlite3?|pem|key|p12)$|(^|/)(inventory|inventories|
 # (Public CVE/advisory ids are fine on their own; what is sensitive is linking them to a real host,
 #  which the host/address/deny-list checks below are for.)
 
-# 3. IPv4 addresses outside loopback / unspecified / RFC 5737 documentation ranges
+# 3. IPv4 addresses outside loopback / unspecified / RFC 5737 documentation ranges; and the cloud metadata service's
+#    address, a public constant of every cloud, not a deployment's (owner, 2026-12-23)
 grep -o -E '(^|[^0-9.])([0-9]{1,3}\.){3}[0-9]{1,3}([^0-9.]|$)' "$tmp/text" | grep -o -E '([0-9]{1,3}\.){3}[0-9]{1,3}' \
-  | grep -v -E '^(127\.|0\.0\.0\.0$|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.)' | sort -u > "$tmp/bad" && [ -s "$tmp/bad" ] && \
+  | grep -v -E '^(127\.|0\.0\.0\.0$|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|169\.254\.169\.254$)' | sort -u > "$tmp/bad" && [ -s "$tmp/bad" ] && \
   report "IPv4 outside RFC 5737 (use 192.0.2.0/24 etc.): $(tr '\n' ' ' < "$tmp/bad")"
 
 # 4. e-mail addresses other than noreply / example domains

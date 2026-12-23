@@ -332,6 +332,14 @@ def parse_collector_output(text: str) -> dict:
             st = firewall.listener_state(x, parsed, absent)
             if st:
                 x["firewall"] = st
+        # the OUTPUT chain: may the host (and each user behind a service) connect out, and to the metadata service
+        if 4 in parsed or 4 in absent:
+            for u in users.values():
+                u["what"] = u["what"] + [w for w in firewall.egress(parsed.get(4), 4 in absent, u["uid"])
+                                         if w not in u["what"]]
+            host_words = firewall.egress(parsed.get(4), 4 in absent)
+            if host_words:
+                meta["fact.firewall.egress"] = " ".join(host_words)
     for lk in locks:
         found, warns = lockfiles.components(lk)
         comps.extend(found)
