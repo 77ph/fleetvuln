@@ -349,7 +349,8 @@ def _webroot_reach(host, comp, src: str) -> tuple:
     gate = _gated(host, path, web)
     if gate:
         return "conditional", f"{path}, but nginx serves its directory only to a client with {gate}"
-    return "reachable", f"anyone can request {path.rsplit('/', 1)[-1]}: nginx serves its directory ({describe(web[0])})"
+    return "reachable", (f"anyone can request {path.rsplit('/', 1)[-1]}: nginx serves its directory "
+                         f"({describe(web[0])}){_spoofed(host, path)}")
 
 
 _RUNTIMES = {"java", "python", "node", "nodejs", "ruby", "perl", "php"}
@@ -817,6 +818,21 @@ def _gated(host, path: str, web: list) -> Optional[str]:
     return " or ".join(_GATE_WORDS[k] for k in sorted(need))
 
 
+def _spoofed(host, path: str) -> str:
+    """A note when an nginx allow list in front of path would have counted, but nginx takes the client's address
+    from a header any client can set (nginx.gates 'allow-spoofable'); '' otherwise."""
+    f = loads(host["facts"], {}) or {}
+    p = path.rstrip("/") or "/"
+    hit = False
+    for g in str(f.get("nginx.gates") or "").split():
+        r, _, kinds = g.rpartition("=")
+        if "allow-spoofable" in kinds.split("+") and (r == "/" or p == r or p.startswith(r + "/")
+                                                      or r.startswith(p + "/")):
+            hit = True
+    return (" (its nginx allow list does not count: nginx takes the client's address from a header any client can "
+            "set, set_real_ip_from trusting almost every address)") if hit else ""
+
+
 def _app_reach(host, comp, prof: dict, src: str, data: dict) -> tuple:
     """A web application found by its profile (data/apps), or one of its extensions. Every file under the site's
     root can be requested directly, so an installed extension counts whether or not it is enabled."""
@@ -846,7 +862,8 @@ def _app_reach(host, comp, prof: dict, src: str, data: dict) -> tuple:
         return "unverified", (f"{what} under a public web listener ({describe(web[0])}); whether PHP runs behind it "
                               "is not known")
     if php[0]:
-        return "reachable", f"{what}, on a host whose public web listener ({describe(web[0])}) hands PHP on: {php[1]}"
+        return "reachable", (f"{what}, on a host whose public web listener ({describe(web[0])}) hands PHP on: "
+                             f"{php[1]}{_spoofed(host, prof.get('root') or comp['path'] or '')}")
     return "unreachable", f"{what}, but {php[1]}"
 
 

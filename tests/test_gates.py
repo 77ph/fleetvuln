@@ -27,6 +27,12 @@ http {
   server { listen 443; root /srv/both; auth_basic off; allow 192.0.2.0/24; deny all; auth_request /auth;
            location = /auth { internal; } }
   server { listen 443; root /srv/allowall; auth_basic off; allow all; deny all; }
+  server { listen 443; root /srv/spoof; auth_basic off; set_real_ip_from 0.0.0.0/0; real_ip_header X-Forwarded-For;
+           allow 192.0.2.0/24; deny all; }
+  server { listen 443; root /srv/spoofloc; auth_basic off; allow 192.0.2.0/24; deny all;
+           location /a/ { set_real_ip_from ::/0; } }
+  server { listen 443; root /srv/proxied; auth_basic off; set_real_ip_from 198.51.100.0/24; allow 192.0.2.0/24; deny all; }
+  server { listen 443; root /srv/spoofbasic; set_real_ip_from 0.0.0.0/1; allow 192.0.2.0/24; deny all; }
 }
 """
 
@@ -37,7 +43,9 @@ class CollectorTest(unittest.TestCase):
                         'ng_gates "$(sed "s/#.*//" "$1/nginx.conf")"', {"nginx.conf": CONF})
         want = {"/srv/inherit": "basic", "/srv/off": "open", "/srv/basic": "basic", "/srv/hole": "open",
                 "/srv/locauth": "open", "/srv/allow": "allow", "/srv/allowhole": "open", "/srv/both": "request+allow",
-                "/srv/allowall": "open"}
+                "/srv/allowall": "open", "/srv/spoof": "allow-spoofable", "/srv/spoofloc": "allow-spoofable",
+                "/srv/proxied": "allow",                     # trusts only its own proxies: the header cannot be forged
+                "/srv/spoofbasic": "basic+allow-spoofable"}
         for sh, (stdout, stderr) in out.items():
             self.assertEqual(stderr, "", sh)
             self.assertEqual(dict(line.split(" ", 1) for line in stdout.splitlines()), want, sh)
@@ -71,6 +79,14 @@ class ReachTest(unittest.TestCase):
         self.assertIn("a password (auth_basic)", r["why"])
         self.assertNotEqual(prio, "P1")
         self.assertIn("an address on its allow list", self.reach(f"{SITE}=request+allow")[0]["why"])
+
+    def test_spoofable_allow_list(self):
+        r = self.reach(f"{SITE}=allow-spoofable")[0]
+        self.assertEqual(r["state"], "reachable")
+        self.assertIn("a header any client can set", r["why"])
+        r = self.reach(f"{SITE}=basic+allow-spoofable")[0]
+        self.assertEqual(r["state"], "conditional")          # the password still guards it
+        self.assertNotIn("allow list", r["why"])
 
     def test_not_gated(self):
         self.assertEqual(self.reach(None)[0]["state"], "reachable")                        # an older collector
