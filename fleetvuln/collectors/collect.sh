@@ -343,20 +343,25 @@ pe_scan() {
         case "$d" in /*) [ -d "$d" ] && fs_stat path "$d" ;; esac
     done
     if have getcap; then
-        $TMO getcap -r /usr/bin /usr/sbin /usr/local /opt 2>/dev/null | head -n 200 | while read -r f rest; do
-            printf '%s\n' "$rest" | grep -qE "$PE_CAPS" || continue
-            # names only, matched as patterns (c[p], t[e]e, d[d]: the copy tools, which write any file as root)
-            case "${f##*/}" in
-                python*|perl*|ruby*|node*|php*|lua*|gdb|vim*|vi|nvim|bash|sh|dash|zsh|busybox|env|find|awk|gawk|mawk|tar|c[p]|t[e]e|d[d])
-                    fs_stat capx "$f" ;;
-                *) echo "host:file-capabilities" ;;
-            esac
-        done
+        # program directories only: a recursive walk of /usr/local or /opt can take minutes on a build host
+        $TMO getcap -r /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin /bin /sbin 2>/dev/null | head -n 200 |
+            while read -r f rest; do
+                printf '%s\n' "$rest" | grep -qE "$PE_CAPS" || continue
+                # names only, matched as patterns (c[p], t[e]e, d[d]: the copy tools, which write any file as root)
+                case "${f##*/}" in
+                    python*|perl*|ruby*|node*|php*|lua*|gdb|vim*|vi|nvim|bash|sh|dash|zsh|busybox|env|find|awk|gawk|mawk|tar|c[p]|t[e]e|d[d])
+                        fs_stat capx "$f" ;;
+                    *) echo "host:file-capabilities" ;;
+                esac
+            done
     fi
 }
 pe_host() {  # host-wide words: escalation candidates any local user may try
     n=0
-    for f in $(find /usr /opt -xdev -perm -4000 -type f -user 0 2>/dev/null | head -n 100); do
+    # where setuid programs live, to a bounded depth (all of /usr and /opt can be millions of files), under a timeout
+    for f in $( { $TMO find /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin /usr/libexec /usr/lib /usr/lib64 -xdev \
+                      -maxdepth 3 -perm -4000 -type f -user 0 2>/dev/null
+                  $TMO find /opt -xdev -maxdepth 4 -perm -4000 -type f -user 0 2>/dev/null; } | awk '!s[$0]++' | head -n 100); do
         o=$(owner_of "$f"); [ -n "$o" ] || o=$(owner_of "${f#/usr}")
         [ -n "$o" ] || n=$((n + 1))
     done
