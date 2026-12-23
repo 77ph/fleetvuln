@@ -257,3 +257,84 @@ server { root /srv/c; location ~ /\\.ht { deny all; } }
                 # /srv/c denies .ht only, which leaves .git and .env open
                 self.assertEqual(sorted(r.stdout.split("\n")[:-1]),
                                  ["/srv/a deny", "/srv/a open", "/srv/b deny", "/srv/c open"])
+
+
+class NewServiceCheckTest(unittest.TestCase):
+    """S3: Ollama, vLLM, Open WebUI, MCP bridges, Jolokia, etcd and Kibana, judged in every shell."""
+    START, END = "au_ini() {", 'if [ "${FV_AUTH:-1}" = 1 ]'
+
+    def verdicts(self, body: str, files: dict) -> dict:
+        return shell_run(self.START, self.END, 'D=$1\n' + body, files)
+
+    def test_environment_and_flags(self):
+        # au_env reads a process's environment as it was started: a child started with the variable stands in
+        body = ('env VLLM_API_KEY=syn-key WEBUI_AUTH=False sleep 5 & k=$!\n'
+                'env VLLM_API_KEY= sleep 5 & n=$!\n'
+                'v() { r=$("$@"); echo "${r%% *}"; }\n'
+                'v au_vllm $n vllm serve syn-model --port 8000\n'
+                'v au_vllm $n vllm serve syn-model --api-key=syn\n'
+                'v au_vllm $k vllm serve syn-model\n'
+                'v au_vllm 999999999 vllm serve syn-model\n'
+                'v au_webui $k\nv au_webui $n\nv au_webui 999999999\n'
+                'kill $k $n 2>/dev/null\n')
+        for sh, (out, err) in self.verdicts(body, {}).items():
+            with self.subTest(sh=sh):
+                self.assertEqual(err, "")
+                self.assertEqual(out.split(), ["off", "on", "on", "unknown", "off", "on", "unknown"])
+
+    def test_config_files(self):
+        cases = {
+            "au_etcd 999999999 etcd --client-cert-auth": "on",
+            "au_etcd 999999999 etcd --client-cert-auth=true": "on",
+            "au_etcd 999999999 etcd --config-file $D/etcd.yaml": "on",
+            "au_etcd 999999999 etcd --listen-client-urls http://0.0.0.0:2379": "unknown",
+            "au_kibana node src/cli/dist -c $D/open.yml": "off",
+            "au_kibana node src/cli/dist --config=$D/creds.yml": "on",
+            "au_kibana node src/cli/dist -c $D/off.yml": "off",
+            "au_kibana node src/cli/dist -c $D/none.yml": "unknown",
+            "au_jolokia java -javaagent:/opt/syn/jolokia-agent.jar=port=8778,host=0.0.0.0 -jar syn.jar": "off",
+            "au_jolokia java -javaagent:/opt/syn/jolokia-agent.jar -jar syn.jar": "off",
+            "au_jolokia java -javaagent:/opt/syn/jolokia-agent.jar=port=8778,user=syn,password=syn -jar s.jar": "on",
+            "au_jolokia java -javaagent:/opt/syn/jolokia-agent.jar=config=$D/jol.properties": "on",
+        }
+        body = 'v() { r=$("$@"); echo "${r%% *}"; }\n' + "".join(f"v {c}\n" for c in cases)
+        files = {"etcd.yaml": "name: syn\nclient-cert-auth: true\n",
+                 "open.yml": "server.host: 0.0.0.0\n",
+                 "creds.yml": "elasticsearch:\n  hosts: [https://es.example.internal:9200]\n"
+                              "  serviceAccountToken: syn-token\n",
+                 "off.yml": "xpack.security.enabled: false\nelasticsearch.username: kibana_system\n",
+                 "jol.properties": "port=8778\nuser=syn\n"}
+        for sh, (out, err) in self.verdicts(body, files).items():
+            with self.subTest(sh=sh):
+                self.assertEqual(err, "")
+                self.assertEqual(out.split(), list(cases.values()))
+
+    def test_catalog_has_the_new_services(self):
+        for name in ("ollama", "vllm", "open-webui", "mcp-bridge", "jolokia", "etcd", "kibana"):
+            self.assertIn(name, noauth.services())
+
+
+class NewServiceFindingTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TempDir()
+        self.db = make_db(self.tmp.__enter__())
+        config.apply(self.db, {"hosts": [{"id": "syn-na"}]}, HUMAN)
+
+    def tearDown(self):
+        self.tmp.__exit__(None, None, None)
+
+    def test_reach(self):
+        py, node = "/usr/bin/python3.11", "/usr/share/kibana/node/bin/node"
+        f = run(self.db, ["A\tollama\toff\t/usr/local/bin/ollama\tno-authentication-built-in",
+                          f"A\tvllm\toff\t{py}\tno-api-key",
+                          f"A\tkibana\toff\t{node}\tno-elasticsearch-credentials",
+                          "A\tetcd\tunknown\t/usr/local/bin/etcd\tno-client-cert-auth"],
+                ["S\ttcp\t0.0.0.0\t11434\t/usr/local/bin/ollama\tollama\t-",
+                 f"S\ttcp\t0.0.0.0\t8000\t{py}\tpython3.11\t-",
+                 f"S\ttcp\t127.0.0.1\t5601\t{node}\tnode\t-",
+                 "S\ttcp\t0.0.0.0\t2379\t/usr/local/bin/etcd\tetcd\t-"])
+        reach = {v: loads(f[v]["explanation"])["reachability"]["state"] for v in
+                 ("FV-EXPOSURE-OLLAMA", "FV-EXPOSURE-VLLM", "FV-EXPOSURE-KIBANA", "FV-EXPOSURE-ETCD")}
+        self.assertEqual(reach, {"FV-EXPOSURE-OLLAMA": "reachable", "FV-EXPOSURE-VLLM": "reachable",
+                                 "FV-EXPOSURE-KIBANA": "unreachable", "FV-EXPOSURE-ETCD": "reachable"})
+        self.assertEqual(f["FV-EXPOSURE-ETCD"]["verdict"], "possibly-affected")   # role-based users are not seen

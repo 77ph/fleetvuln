@@ -129,6 +129,62 @@
       "summary": "Adminer inside a directory the web server serves: a database login page open to anyone, a target for password guessing and, on old versions, for reading files from the server.",
       "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N",
       "fix": "remove Adminer, or protect its location with authentication and an address allow-list"
+    },
+    "ollama": {
+      "id": "FV-EXPOSURE-OLLAMA",
+      "summary": "An Ollama server has no authentication of its own: anyone who reaches it runs, pulls, copies and deletes models and spends the host's GPU and memory.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:H",
+      "names": ["ollama"],
+      "ports": [11434],
+      "fix": "bind it to loopback (OLLAMA_HOST=127.0.0.1) and put a proxy that authenticates in front of it if others need it"
+    },
+    "vllm": {
+      "id": "FV-EXPOSURE-VLLM",
+      "summary": "A vLLM OpenAI-compatible server runs without an API key: anyone who reaches it uses the model and the host's GPU.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:H",
+      "names": ["vllm"],
+      "ports": [8000],
+      "fix": "start it with --api-key (or VLLM_API_KEY), and bind it (--host) to the addresses that need it"
+    },
+    "open-webui": {
+      "id": "FV-EXPOSURE-OPEN-WEBUI",
+      "summary": "Open WebUI runs with WEBUI_AUTH=False: every visitor is an administrator, who can add tools and functions that run Python on the host.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "names": ["open-webui"],
+      "ports": [8080],
+      "fix": "remove WEBUI_AUTH=False (the login is on by default) and create an administrator account; bind it to the addresses that need it"
+    },
+    "mcp-bridge": {
+      "id": "FV-EXPOSURE-MCP-BRIDGE",
+      "summary": "An MCP bridge (mcp-proxy, supergateway) puts a local MCP server's tools on HTTP with no login of its own: whoever reaches it calls those tools as the bridge's user.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "names": ["mcp-proxy", "supergateway"],
+      "ports": [8000, 8080],
+      "fix": "bind it to loopback and reach it through a proxy that authenticates, or use the MCP server's own HTTP transport with authorization"
+    },
+    "jolokia": {
+      "id": "FV-EXPOSURE-JOLOKIA",
+      "summary": "A Jolokia JVM agent answers without authentication: anyone who reaches it reads and invokes the JVM's MBeans, which commonly leads to code execution.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "names": [],
+      "ports": [8778],
+      "fix": "give the agent user= and password= (or a config file with them), bind it to loopback (host=127.0.0.1), and restrict MBeans with a jolokia-access.xml policy"
+    },
+    "etcd": {
+      "id": "FV-EXPOSURE-ETCD",
+      "summary": "An etcd server does not require client certificates: unless role-based authentication is enabled in its data, anyone who reaches it reads and writes every key, which for Kubernetes includes every secret.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+      "names": ["etcd"],
+      "ports": [2379],
+      "fix": "set client-cert-auth with a trusted CA (or enable role-based authentication with etcdctl auth enable), and bind the client URLs to the addresses that need them"
+    },
+    "kibana": {
+      "id": "FV-EXPOSURE-KIBANA",
+      "summary": "Kibana asks for no login: it connects to Elasticsearch without credentials, so Elasticsearch security is off and every visitor reads the indices through it.",
+      "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+      "names": ["kibana"],
+      "ports": [5601],
+      "fix": "turn Elasticsearch security on and give Kibana a service account token (elasticsearch.serviceAccountToken); bind server.host to the addresses that need it"
     }
   },
   "why": {
@@ -175,6 +231,19 @@
     "served": "the web server serves this directory",
     "dotfiles-served": "no server block that serves this directory refuses names starting with a dot",
     "dotfiles-denied": "every server block that serves this directory refuses names starting with a dot",
-    "dotfiles-denied-in-some": "some server blocks that serve this directory refuse names starting with a dot, others do not"
+    "dotfiles-denied-in-some": "some server blocks that serve this directory refuse names starting with a dot, others do not",
+    "no-authentication-built-in": "it has no authentication of its own",
+    "environment-unreadable": "its environment is not readable (collector without root?)",
+    "api-key": "an API key is required (--api-key or VLLM_API_KEY)",
+    "no-api-key": "no --api-key and no VLLM_API_KEY",
+    "auth-disabled": "WEBUI_AUTH is False",
+    "mcp-bridge": "an MCP bridge serving on HTTP; it has no login option of its own, and what guards it in front is not seen",
+    "agent-user": "the agent requires a user and password",
+    "no-agent-user": "the agent options set no user",
+    "client-cert-auth": "client certificates are required (client-cert-auth)",
+    "no-client-cert-auth": "client certificates are not required; role-based authentication, if enabled, is kept in its data and not seen",
+    "elasticsearch-credentials": "it connects to Elasticsearch with credentials, so a login is required",
+    "no-elasticsearch-credentials": "it connects to Elasticsearch without credentials",
+    "keystore": "credentials may be in its keystore, which is not read"
   }
 }
