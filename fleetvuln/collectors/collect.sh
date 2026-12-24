@@ -965,6 +965,20 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
             FPM="$FPM $v|$l|$st|${pu:--}"
         done
     done
+    # the php-fpm masters running now, as 'exe|config' ('-' when not readable: exe needs root, the command line
+    # does not): which build's PHP answers FastCGI (a source build left on disk next to a newer one answers nothing)
+    FPMM=""
+    for d in /proc/[0-9]*; do
+        read -r c 2>/dev/null < "$d/comm" || continue
+        case "$c" in php-fpm*) ;; *) continue ;; esac
+        cl=$(tr '\000' ' ' < "$d/cmdline" 2>/dev/null)
+        case "$cl" in *"master process"*) ;; *) continue ;; esac
+        cf=$(printf '%s\n' "$cl" | sed -n 's/.*master process (\([^ ()]*\)).*/\1/p')
+        ex=$(readlink "$d/exe" 2>/dev/null | sed 's/ (deleted)$//')
+        case "$ex" in *" "*|*"|"*) ex="" ;; esac
+        FPMM="$FPMM ${ex:--}|${cf:--}"
+    done
+    [ -n "$FPMM" ] && meta fact.php.fpm_masters "$(printf '%s\n' $FPMM | awk 'NF && !s[$0]++' | head -n 10 | tr '\n' ' ' | sed 's/ $//')"
     # what a foothold in a PHP pool gets: its user's (a pool runs as its own user, not the web server's)
     for pu in $(printf '%s\n' $FPM | awk -F '|' '$4 != "-" && $4 != "" && !s[$4]++ { print $4 }' | head -n 20); do fh_user "$pu"; done
     [ -n "$FPM" ] && meta fact.php.fpm_pools "$(printf '%s\n' $FPM | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
