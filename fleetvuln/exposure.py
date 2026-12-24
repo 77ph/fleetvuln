@@ -967,6 +967,44 @@ def _app_reach(host, comp, prof: dict, src: str, data: dict) -> tuple:
     return "unreachable", f"{what}, but {php[1]}"
 
 
+def _build_prefix(path: str) -> Optional[str]:
+    """The install prefix of a program or of php-fpm's configuration: /opt/php-b for /opt/php-b/bin/php,
+    /opt/php-b/sbin/php-fpm or /opt/php-b/etc/php-fpm.conf; None when the path does not say (/etc/php-fpm.conf)."""
+    if not path or not path.startswith("/") or path.startswith("/etc/"):
+        return None
+    parts = path.rstrip("/").split("/")
+    for marker in ("bin", "sbin", "etc"):
+        if marker in parts[2:]:
+            i = len(parts) - 1 - parts[::-1].index(marker)
+            if i >= 2:
+                return "/".join(parts[:i])
+    return None
+
+
+def _fpm_build(host, comp) -> Optional[tuple]:
+    """For PHP built from source: (False, why) when php-fpm masters are known to run and none is from this build's
+    prefix, so no FastCGI request reaches it (an older build left on disk next to the one that runs, #117). None
+    when the facts cannot say: not a source build, no masters reported, a master whose prefix is not visible."""
+    if comp["class"] != "source-build":
+        return None
+    mine = _build_prefix((comp["path"] or "") if "path" in comp.keys() else "")
+    f = loads(host["facts"], {}) or {}
+    masters = str(f.get("php.fpm_masters") or "").split()
+    if mine is None or not masters:
+        return None
+    seen = []
+    for m in masters:
+        exe, _, conf = m.partition("|")
+        pre = _build_prefix(exe if exe != "-" else "") or _build_prefix(conf if conf != "-" else "")
+        if pre is None:
+            return None   # a master from the distribution or a hidden path: it might still be this build
+        if pre == mine:
+            return None
+        seen.append(pre)
+    return False, (f"no running php-fpm is from this build ({mine}): the php-fpm running is from "
+                   f"{', '.join(sorted(set(seen)))}, and FastCGI requests reach that one")
+
+
 def _php_wiring(host, comp, names: set, web: list, branch: Optional[str] = None) -> Optional[tuple]:
     """For a PHP component behind nginx: is its branch the one nginx hands requests to (fastcgi_pass -> php-fpm
     pool)? None when the facts cannot say (older collector, another web server in front, an unresolved target).
@@ -983,6 +1021,9 @@ def _php_wiring(host, comp, names: set, web: list, branch: Optional[str] = None)
     if "fastcgi" not in kinds:
         how = ", ".join(sorted(kinds)) or "static files only"
         return False, f"nginx passes no request to FastCGI ({how}): no PHP runs behind it"
+    stale = _fpm_build(host, comp)
+    if stale is not None:
+        return stale
     targets = str(f.get("nginx.fastcgi") or "").split()
     pools: dict = {}
     for p in str(f.get("php.fpm_pools") or "").split():

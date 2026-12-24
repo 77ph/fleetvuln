@@ -31,7 +31,7 @@ collector reads:
 | `reachable` | the collected facts show a path from the internet | yes |
 | `unverified` | it would be reachable, but a fact needed to show or refute it is missing (a collector without root cannot attribute a listener; an older collector does not report nginx wiring) | yes |
 | `conditional` | a path exists only under a condition stated in the note: a foothold on the host (`AV:L`, `AV:P`), an adjacent network (`AV:A`), an application handing attacker input to a parser, a kernel flaw with no vector yet, or one in a kernel subsystem that takes no network input (below) | no, but chained after a foothold |
-| `unreachable` | the facts show no path from the internet: nothing listens publicly, a client or tool package, no public web listener, a PHP branch no `fastcgi_pass` reaches or whose pool was not running | no |
+| `unreachable` | the facts show no path from the internet: nothing listens publicly, a client or tool package, no public web listener, a PHP branch no `fastcgi_pass` reaches or whose pool was not running, a PHP built from source while the running php-fpm is from another build | no |
 | `not-exposed` | the host does not face the internet | no |
 
 Each finding on an internet-facing host carries the state and its reason in `explanation.reachability` and in a
@@ -80,6 +80,12 @@ in attack paths, because after a foothold it is exactly what an attacker uses.
 - **KEV follows the evidence too.** A known-exploited flaw that the facts show no internet path to is P2 by default,
   not P1: a client or tool package, a PHP branch no `fastcgi_pass` reaches, nothing listening publicly. It raises no
   `known-exploited` escalation and keeps a note saying why. `unverified` and `conditional` KEV findings stay P1.
+- **PHP built from source answers only if its php-fpm runs.** A host upgraded by building a new prefix often keeps
+  the old one on disk, and both may name the same pool socket. The collector reports the php-fpm masters running
+  (`php.fpm_masters`: the program, readable under root, and the configuration file from the command line, readable
+  without root). A source build is `unreachable` behind nginx when masters are known and none is from its prefix
+  (`/opt/php-a` for `/opt/php-a/bin/php`, `/opt/php-b/sbin/php-fpm` or `/opt/php-b/etc/php-fpm.conf`). A master
+  whose prefix is not visible (`/etc/php-fpm.conf` without root) changes nothing.
 - **A client's flaw is not the server's.** A version range matches every binary package of a source, so a flaw in
   the OpenSSH client also lands on `openssh-server`. When the description names only the client (`ssh(1)`, `scp`,
   `sftp`, `ssh-agent`, "OpenSSH client") and nothing on the server side (`sshd`, "server", pre-authentication), the
