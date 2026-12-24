@@ -258,6 +258,11 @@ def reach_state(host, comp, vuln) -> tuple:
         return _global_reach(host, comp, install, src)
     if any(fnmatchcase((comp["name"] or "").lower(), w) for w in data.get("not_services") or []):
         return "unreachable", "a client or tool package: it does not listen"
+    summary = (vuln["summary"] if vuln is not None and "summary" in vuln.keys() else None) or ""
+    cs = client_side(names, summary)
+    if cs:
+        return "unreachable", (f"the flaw is in {cs}: it is attacked when the host connects out to a malicious "
+                               "server, not through the listening service, which does not run that code")
     e = host_exposure(host["facts"])
     services, served = data["network_services"], data.get("served_through_listeners") or []
     parsers = data.get("input_parsers") or []
@@ -668,6 +673,30 @@ def _data() -> dict:
     """data/attack_paths.json, read once per process (it was read for every finding)."""
     from .inventory import _load
     return _load("attack_paths.json")
+
+
+@lru_cache(maxsize=1)
+def _client_side_table() -> tuple:
+    """(service names, what, compiled client patterns, compiled server patterns) from data/attack_paths.json."""
+    out = []
+    for key, e in (_data().get("client_side") or {}).items():
+        if key.startswith("_") or not isinstance(e, dict):
+            continue
+        out.append(([key], e.get("what") or key, [re.compile(p, re.I) for p in e.get("client") or []],
+                    [re.compile(p, re.I) for p in e.get("server") or []]))
+    return tuple(out)
+
+
+def client_side(names: set, summary: Optional[str]) -> Optional[str]:
+    """What client a flaw is in, when its description names only the client of a service whose package also ships
+    the server (an OpenSSH client flaw matched by version on openssh-server): None otherwise."""
+    if not summary:
+        return None
+    for keys, what, client, server in _client_side_table():
+        if _matches(names, keys) and any(p.search(summary) for p in client) and \
+                not any(p.search(summary) for p in server):
+            return what
+    return None
 
 
 @lru_cache(maxsize=1)

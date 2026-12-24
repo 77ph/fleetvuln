@@ -80,6 +80,12 @@ in attack paths, because after a foothold it is exactly what an attacker uses.
 - **KEV follows the evidence too.** A known-exploited flaw that the facts show no internet path to is P2 by default,
   not P1: a client or tool package, a PHP branch no `fastcgi_pass` reaches, nothing listening publicly. It raises no
   `known-exploited` escalation and keeps a note saying why. `unverified` and `conditional` KEV findings stay P1.
+- **A client's flaw is not the server's.** A version range matches every binary package of a source, so a flaw in
+  the OpenSSH client also lands on `openssh-server`. When the description names only the client (`ssh(1)`, `scp`,
+  `sftp`, `ssh-agent`, "OpenSSH client") and nothing on the server side (`sshd`, "server", pre-authentication), the
+  finding on the server package is `unreachable` with that reason and is never an attack-path entry: it is attacked
+  when the host connects out to a malicious server. A description that does not say which side keeps the server
+  reachable. The patterns are in `client_side` in `data/attack_paths.json`.
 - **`unreachable` is about the internet path only.** After a foothold, local flaws and loopback services are
   reachable. That is why attack paths pair an entry with local escalations, and why `conditional` findings are
   kept visible instead of dropped.

@@ -89,6 +89,9 @@ def classify(row) -> Optional[tuple]:
             return None   # a weakness that needs another flaw first (a writable PHP directory), not a way in
         return "entry", "open without authentication"   # noauth.py: the service itself is the way in
     if is_entry_vector(m) and not client and _matches(names, DATA["network_services"]):
+        from .exposure import client_side
+        if client_side(names, row["summary"]):
+            return None   # a client flaw matched on the server's package: the listening service does not run it
         return "entry", "cvss"
     kernel = row["comp_class"] == "kernel"
     if kernel or _matches(names, DATA["privilege_boundaries"]):
