@@ -338,6 +338,17 @@ cannot. The port is:
 
 A dual-stack listener is `filtered` only if both families drop it.
 
+**What is stored.** The table itself is not kept. At ingest it is evaluated once per collection, and the results are
+stored:
+- each listener's `firewall` state (`filtered`, `open` or `unknown`) in `exposure.listeners`;
+- the outbound words in the users' `U` words and in `firewall.egress`.
+
+`firewall.v4` and `firewall.v6` appear only as `none`. So a host whose firewall accepts every listening port has
+`firewall: open` on its listeners and no `firewall.*` fact, and a host with only `firewall.v6: none` sent its IPv4
+table and has no IPv6 one loaded. A table longer than 20,000 lines is cut short. Then the ingest warns "the IPv4 filter
+table could not be read (cut short?)", and that family is not judged. Its listeners are `unknown`, or carry no
+`firewall` state when no table was read at all, and they keep their reach.
+
 Not judged:
 - ports that Docker (`docker-proxy`) or kube-proxy publish, because that traffic is DNATed through FORWARD and never
   reaches INPUT;
