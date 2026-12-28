@@ -38,6 +38,7 @@ triage and the briefing on top.
 | 0.1.5 | Distribution decisions (Debian tracker, Red Hat VEX, Ubuntu VEX), CycloneDX SBOM import, feed data integrity checks, package origin, live patches, briefing and escalation fixes from external testing |
 | 0.2.0 | Reachability from the attacker's side (five states, kernel modules, PHP pools, containers, the host firewall, an imported external scan, logins and allow lists), exposure findings without a CVE, attack paths with what a foothold gets, public exploit signals, inventory of containers, web applications, lock files and global tools |
 | 0.2.1 | Fixes from the 0.2.0 pilot: a client's flaw on the server's package, a stale PHP source build next to the running one |
+| 0.2.2 | Fixes from the 0.2.1 pilot: nginx served paths and gates per location, PHP judged by the pool the web server reaches, collector limits and failed reads said out loud |
 
 ## Next
 
