@@ -241,6 +241,12 @@ reported `off` only if that location serves files from the root or alias that le
   the next location decide;
 - a `try_files ... /index.html` fallback does not change it: nginx tries the file itself first.
 
+A file handed out also carries the gate of the location that serves it (`gate-open`, `gate-basic`, `gate-request`,
+`gate-allow`, `gate-allow-spoofable`; the weakest when several URLs serve it). That gate decides `conditional`, rather
+than the directories in `nginx.gates`: `location /custom { auth_basic ...; }` guards `/custom/*` even though an
+open `location /` serves the same directory. A record from an older collector, without these words, is judged from
+`nginx.gates` as before.
+
 For `.git`, `.env`, `.svn`, `.hg` and `.DS_Store` the collector also reads whether the server blocks that declare the root refuse names starting
 with a dot:
 - the rule counts when a location for `/.` or `/\.` alone, or followed by `(?!...)`, `*` or `.*`, denies all or
