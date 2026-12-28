@@ -1,6 +1,6 @@
-"""Who may request what nginx serves (R5): a site behind auth_basic, auth_request or an allow list for its whole server
-block is 'conditional', not 'reachable'. A gate that one location switches off, or that guards only some locations,
-counts for nothing."""
+"""Who may request what nginx serves (R5): a site behind auth_basic, auth_request or an allow list is 'conditional',
+not 'reachable'. The gate is read per location, as nginx resolves it; a location that switches it off opens only
+what that location serves. A root set in a prefix location serves only that prefix."""
 import unittest
 
 from helpers import HUMAN, TempDir, aff, make_db, osv
@@ -37,18 +37,75 @@ http {
 """
 
 
+SCOPED = """
+http {
+  server {
+    root /srv/site/app/root;
+    location = /merchant.txt { root /srv/site/app/root/; }
+    location ^~ /.well-known/ { root /srv/site/; }
+    location ~* \\.(sql|bak)$ { return 404; }
+    location ~* \\.php$ { return 444; }
+    location /static { root /srv/site/app/root/; }
+    location /app { root /srv/site/app/root/static/; }
+    location @named { }
+    location / { fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name; fastcgi_pass 127.0.0.1:9000; }
+  }
+  server {
+    root /srv/test/app/root;
+    location ^~ /.well-known/acme-challenge/ { }
+    location ~* \\.(css|js)$ { auth_basic "R"; }
+    location /static { auth_basic "R"; }
+    location / { auth_basic "R"; fastcgi_pass 127.0.0.1:9001; }
+  }
+  server { root html; location /api { proxy_pass http://127.0.0.1:8080; } }
+  server { return 301 https://example.internal; root /srv/redirect; }
+  server { root /srv/v; location /u/ { alias /srv/uploads/; } location /d { root $docroot; }
+           location /private/ { deny all; } location /api/ { proxy_pass http://127.0.0.1:8081; } }
+}
+"""
+
+
+def served(conf: str, prefix: str = "/usr/share/nginx") -> dict:
+    out = shell_run("    ng_served() {", "    # what a server block shows anyone:",
+                    f'ng_served "$(sed "s/#.*//" "$1/nginx.conf")" {prefix}', {"nginx.conf": conf})
+    res = {}
+    for sh, (stdout, stderr) in out.items():
+        assert stderr == "", (sh, stderr)
+        res[sh] = set(stdout.splitlines())
+    return res
+
+
 class CollectorTest(unittest.TestCase):
     def test_gates(self):
-        out = shell_run("    ng_gates() {", "    # nginx: features enabled anywhere",
-                        'ng_gates "$(sed "s/#.*//" "$1/nginx.conf")"', {"nginx.conf": CONF})
-        want = {"/srv/inherit": "basic", "/srv/off": "open", "/srv/basic": "basic", "/srv/hole": "open",
-                "/srv/locauth": "open", "/srv/allow": "allow", "/srv/allowhole": "open", "/srv/both": "request+allow",
-                "/srv/allowall": "open", "/srv/spoof": "allow-spoofable", "/srv/spoofloc": "allow-spoofable",
-                "/srv/proxied": "allow",                     # trusts only its own proxies: the header cannot be forged
-                "/srv/spoofbasic": "basic+allow-spoofable"}
-        for sh, (stdout, stderr) in out.items():
-            self.assertEqual(stderr, "", sh)
-            self.assertEqual(dict(line.split(" ", 1) for line in stdout.splitlines()), want, sh)
+        want = {"/srv/inherit basic", "/srv/off open", "/srv/basic basic",
+                # the gate is switched off for one location: only what that location serves is open
+                "/srv/hole basic", "/srv/hole/.well-known open",
+                # 'location /' asks for a password, the regex location for scripts does not
+                "/srv/locauth basic", "/srv/locauth open",
+                "/srv/allow allow", "/srv/allowhole allow", "/srv/allowhole/api open", "/srv/both request+allow",
+                "/srv/allowall open", "/srv/spoof allow-spoofable",
+                "/srv/spoofloc allow", "/srv/spoofloc/a allow-spoofable",   # the header is trusted in /a/ only
+                "/srv/proxied allow",                     # trusts only its own proxies: the header cannot be forged
+                "/srv/spoofbasic basic+allow-spoofable"}
+        for sh, lines in served(CONF).items():
+            self.assertEqual(lines, want, sh)
+
+    def test_location_scope(self):
+        want = {"/srv/site/app/root open", "/srv/site/app/root/static open", "/srv/site/app/root/static/app open",
+                # the root of a prefix location serves only that prefix: not the site directory above the docroot
+                "/srv/site/.well-known open",
+                # every location that serves files asks for a password, except the ACME challenge
+                "/srv/test/app/root basic", "/srv/test/app/root/static basic",
+                "/srv/test/app/root/.well-known/acme-challenge open",
+                "/usr/share/nginx/html open",             # a relative root, from nginx's prefix
+                "/srv/v open", "/srv/uploads open", "variable open"}
+        for sh, lines in served(SCOPED).items():
+            self.assertEqual(lines, want, sh)
+        # a snippet for include: where it is included is not known, so its password guards nothing
+        snippet = 'auth_basic "R";\nauth_basic_user_file /etc/nginx/.pw;\nserver { root /srv/snip; }\n'
+        self.assertEqual(served(snippet)["dash"], {"/srv/snip open"})
+        self.assertIn("variable open", served(SCOPED, '""')["dash"])     # prefix not known
+        self.assertNotIn("/usr/share/nginx/html open", served(SCOPED, '""')["dash"])
 
 
 class ReachTest(unittest.TestCase):
@@ -98,6 +155,12 @@ class ReachTest(unittest.TestCase):
                          "reachable")
         # served through a path nginx.gates does not cover (an alias, a script path)
         self.assertEqual(self.reach("/srv/other=basic", roots=f"{SITE} /srv/other")[0]["state"], "reachable")
+
+    def test_gate_per_location(self):
+        # a password on every location that serves the file's directory, but not on the ACME challenge below it
+        gates = f"{SITE}=basic {SITE}/static=basic {SITE}/.well-known/acme-challenge=open"
+        roots = f"{SITE} {SITE}/static {SITE}/.well-known/acme-challenge"
+        self.assertEqual(self.reach(gates, roots=roots)[0]["state"], "conditional")
 
     def test_php_behind_auth_everywhere(self):
         # PHP runs only for requests nginx let through: gated when every site nginx serves is

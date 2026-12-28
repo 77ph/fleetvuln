@@ -209,8 +209,8 @@ admin/admin) need the collector to compare a secret with a constant on the host,
 ## Files nobody meant to publish
 
 The second way in that needs no CVE is a file left where the web server serves it: a git checkout, a `.env`, a
-database dump, an editor's copy of `wp-config.php`. The collector looks two levels deep into every document root nginx
-serves (`nginx.roots`). It sends the path and fixed words only, and reads no file, except a phpinfo candidate for the
+database dump, an editor's copy of `wp-config.php`. The collector looks two levels deep into every directory nginx
+serves files from (`nginx.roots`, see below). It sends the path and fixed words only, and reads no file, except a phpinfo candidate for the
 call:
 
 | Finding | Found |
@@ -394,26 +394,37 @@ A site that nginx serves only after `auth_basic`, `auth_request` or an allow lis
 internet. The attacker needs credentials, an allowed address, or a flaw in the check itself. Such a finding is
 `conditional`, not `reachable`.
 
-The collector reads each server block and sends `nginx.gates`, one `ROOT=GATE` entry per root a server block
-declares. GATE is `basic`, `request` and/or `allow`, joined with `+`, or `open`. A gate counts only when it guards the
-whole server block:
-- it is set in the server block, or inherited from `http` and not switched off there;
-- no location switches it off (`auth_basic off`, `auth_request off`);
-- for `allow`, no location has an allow or deny of its own (nginx then replaces the server's list for that location),
-  and the server's list ends in `deny all` with no `allow all`.
+The collector reads every location as nginx resolves it and sends `nginx.roots` and `nginx.gates`, one `DIR=GATE`
+entry per location that can serve files, plus a server block's own root when no `location /` takes every request:
+- DIR is the location's `alias`, or its `root` (its own, or the nearest from an enclosing location, the server block
+  or `http`) joined with the URL prefix of the location, or of the prefix location it sits in. A root set in
+  `location ^~ /.well-known/ { root /srv/site; }` serves `/srv/site/.well-known`, not `/srv/site`, so files in
+  `/srv/site` above the document root are not reported. A relative root is resolved against nginx's `--prefix`;
+  a root set from a variable is `variable`, and then no site can be ruled out;
+- locations that answer by themselves are left out: exact (`=`) and named (`@`) locations, those that `return`, proxy
+  (`proxy_pass`, `uwsgi_pass`, `scgi_pass`, `grpc_pass`, `memcached_pass`) or `deny all`, and a server block that
+  returns. A FastCGI location stays in, because the application behind it may read files under its root;
+- GATE is `basic`, `request` and/or `allow`, joined with `+`, or `open`. Each is taken from the location itself, else
+  from the nearest enclosing level that sets it: `auth_basic off` and `auth_request off` end it, and an `allow` or
+  `deny` of the location's own replaces the outer list. `allow` counts when that list ends in `deny all` with no
+  `allow all`.
+
+Not read: a gate or root brought in by `include` from a snippet file. Where the snippet is included is not known, so
+it does not count, and the site is judged without it (a wider trust in `set_real_ip_from` from a snippet does count).
 
 An allow list does not count when nginx takes the client's address from a header that any client can set. That is
 the case when `set_real_ip_from` trusts almost every address (`0.0.0.0/0`, `::/0`, or a prefix shorter than /8 for
-IPv4 or /16 for IPv6), in the server block, any of its locations or `http`. Automated attack tools forge
+IPv4 or /16 for IPv6), in the location, an enclosing one, the server block or `http`. Automated attack tools forge
 `X-Forwarded-For` and `X-Real-IP` as soon as they get a 403 (`docs/red-team-tooling-2026.md`). Such a gate is sent
 as `allow-spoofable`, and a finding behind it stays `reachable` with a note saying why. Trusting only your own
 proxies (`set_real_ip_from 198.51.100.0/24`) keeps the list.
 
-A gate set only in `location /` counts for nothing, because a `location ~ \.php$` beside it is not inside it.
+A gate set only in `location /` guards what that location serves. A `location ~ \.php$` beside it without a gate
+of its own is not inside it, so the same root also appears as `open`, and an open entry wins.
 
 On the server:
-- **an application or a file in the web root** is `conditional` when every server block whose root covers it is
-  gated. A root in two server blocks, one of them open, is open. A path served through an alias or a fixed script
+- **an application or a file in the web root** is `conditional` when every location whose directory covers it is
+  gated. A directory in two locations or server blocks, one of them open, is open. A path served through an alias or a fixed script
   path that `nginx.gates` does not cover is not judged;
 - **PHP itself** is `conditional` when it is wired to nginx and every site nginx serves is gated, because PHP runs
   only for requests nginx let through;
@@ -452,7 +463,7 @@ A loopback listener is never judged.
 | Fact | Used for |
 |---|---|
 | `exposure.listeners` (address, port, executable, process, package, user) | entry: who listens where, as whom |
-| `nginx.gates` | does nginx ask for a login or an allowed address before it serves a root |
+| `nginx.gates` | does nginx ask for a login or an allowed address before it serves a directory, per location |
 | `exposure.listeners[].firewall`, `firewall.v4`, `firewall.v6` | the host firewall: is a listening port dropped |
 | `exposure.users` (`U` records), `cloud` | after the entry: what a foothold as that user gets |
 | `nginx.upstreams`, `nginx.fastcgi`, `php.fpm_pools` | hand-off: which PHP branch nginx reaches |

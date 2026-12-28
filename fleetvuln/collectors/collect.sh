@@ -600,47 +600,83 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         done
     }
 
-    # who may request what a server block serves: 'ROOT GATE' for each root a server block declares. GATE is
-    # basic, request and/or allow (auth_basic, auth_request, allow + deny all) joined with '+', each counted only
-    # when it guards the whole server block: set in it or inherited from http, and switched off (auth_basic off,
-    # auth_request off) or replaced (allow/deny of its own) in none of its locations. Otherwise 'open'.
-    # An allow list is 'allow-spoofable' when the realip module trusts a client-supplied header from (nearly) any
-    # address (set_real_ip_from 0.0.0.0/0, ::/0 or another prefix shorter than /8, /16 for IPv6) in the server
-    # block, any of its locations or http: then anyone can name an allowed address.
-    ng_gates() {
-        printf '%s\n' "$1" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
+    # what nginx serves as files, and who may request it: 'DIR GATE' for each location that can serve files (and a
+    # server block's own root when no 'location /' takes every request). DIR is the location's alias, or its root
+    # (from the location, an enclosing one, the server block or http) joined with the URL prefix of the location or
+    # of the prefix location it is nested in: 'location ^~ /.well-known/ { root /srv/site; }' serves
+    # /srv/site/.well-known, not /srv/site. A relative root is taken from nginx's prefix ($2); 'variable' when it
+    # is set at run time or the prefix is not known. Left out: exact (=) and named (@) locations, and those that
+    # return, proxy (proxy_pass, uwsgi, scgi, grpc, memcached) or deny all; a server block that returns.
+    # GATE is basic, request and/or allow (auth_basic, auth_request, allow + deny all) joined with '+', as nginx
+    # resolves them for that location: its own setting, else the nearest enclosing one (auth_basic off and
+    # auth_request off end it; allow/deny of its own replace the outer list). Otherwise 'open'. An allow list is
+    # 'allow-spoofable' when the realip module trusts a client-supplied header from (nearly) any address
+    # (set_real_ip_from 0.0.0.0/0, ::/0 or another prefix shorter than /8, /16 for IPv6) in the location, an
+    # enclosing one, the server block or http: then anyone can name an allowed address.
+    # Directives in http count for the server blocks of conf.d files too (read after nginx.conf, not inside it).
+    # Directives outside every block come from a snippet for 'include': where it is included is not known, so they
+    # are not counted (a realip trust is: it can only remove an allow list).
+    ng_served() {
+        printf '%s\n' "$1" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk -v pre="$2" '
+            BEGIN { cur = 0 }
+            function path(v) { gsub(/["\047]/, "", v)
+                if (v ~ /[$]/) return "variable"
+                if (v !~ /^\//) { if (pre == "") return "variable"; v = pre "/" v }
+                sub(/\/+$/, "", v); return (v == "" ? "/" : v) }
+            function gate(x,   j, b, r, a, s, g) {
+                b = ""; r = ""; a = ""; s = 0
+                for (j = x + 0; ; j = par[j] + 0) {
+                    if (b == "" && (j in ab)) b = ab[j]
+                    if (r == "" && (j in ar)) r = ar[j]
+                    if (a == "" && (j in acc)) a = ((j in dn) && !(j in aa)) ? ((j in al_) ? "allow" : "none") : "open"
+                    if (j in rb) s = 1
+                    if (j == 0) break }
+                if (a == "none") return "-"
+                g = ""
+                if (b == "on") g = g "+basic"
+                if (r == "on") g = g "+request"
+                if (a == "allow") g = g (s ? "+allow-spoofable" : "+allow")
+                return (g == "" ? "open" : substr(g, 2)) }
+            function eroot(x,   j) { for (j = x + 0; ; j = par[j] + 0) { if (j in rt) return rt[j]; if (j == 0) return "" } }
+            function pfx(x,   j) { for (j = x; j; j = par[j]) if (ty[j] == "location" && lk[j] == "prefix") return ur[j]; return "" }
+            function srv(x,   j) { for (j = x; j; j = par[j]) if (ty[j] == "server") return j; return 0 }
             { t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t) }
             t == "" { next }
-            t == "{" { d++; if (pend == "server") { n++; sd[d] = n }
-                       if (pend == "location") lc[d] = 1
-                       pend = ""; st = ""; next }
-            t == "}" { delete sd[d]; delete lc[d]; d--; st = ""; next }
-            t == ";" { cur = 0; inl = 0
-                       for (i = d; 0 < i; i--) { if (i in lc) inl = 1; if (i in sd) { cur = sd[i]; break } }
-                       c = split(st, w, /[[:space:]]+/); k = w[1]; v = w[2]; gsub(/["\047]/, "", v)
-                       if (k == "auth_basic" || k == "auth_request") {
-                           g = (k == "auth_basic" ? "b" : "r")
-                           if (!cur) { if (v == "off") gl[g] = 0; else gl[g] = 1 }
-                           else if (inl) { if (v == "off") lo[cur, g] = 1 }
-                           else if (v == "off") so[cur, g] = 1; else sv[cur, g] = 1 }
-                       if (k == "allow" || k == "deny") {
-                           if (!cur) { ga = 1; if (k == "deny" && v == "all") gd = 1; if (k == "allow" && v == "all") gall = 1 }
-                           else if (inl) la[cur] = 1
-                           else { sa[cur] = 1; if (k == "deny" && v == "all") sdn[cur] = 1; if (k == "allow" && v == "all") sal[cur] = 1 } }
+            t == "{" { n++; par[n] = cur; ty[n] = pend; ur[n] = puri; lk[n] = pkind
+                       if (pend == "location" && pkind == "prefix" && puri == "/" && ty[cur] == "server") all[cur] = 1
+                       cur = n; st = ""; pend = ""; next }
+            t == "}" { cur = par[cur]; st = ""; pend = ""; next }
+            t == ";" { c = split(st, w, /[[:space:]]+/); k = w[1]; v = w[2]; gsub(/["\047]/, "", v)
+                       x = (ty[cur] == "http" || ty[cur] == "") ? 0 : cur
+                       if (ty[cur] == "" && k != "set_real_ip_from") { st = ""; pend = ""; next }  # a snippet for include
+                       if (k == "root" && c == 2) rt[x] = path(w[2])
+                       if (k == "alias" && c == 2) ali[x] = path(w[2])
+                       if (k == "auth_basic") ab[x] = (v == "off" ? "off" : "on")
+                       if (k == "auth_request") ar[x] = (v == "off" ? "off" : "on")
+                       if (k == "allow" || k == "deny") { acc[x] = 1
+                           if (k == "deny" && v == "all") dn[x] = 1
+                           if (k == "allow") { al_[x] = 1; if (v == "all") aa[x] = 1 } }
                        if (k == "set_real_ip_from" && v ~ /\/[0-9]+$/) { pl = v; sub(/.*\//, "", pl)
-                           if ((v ~ /:/) ? (pl + 0 < 16) : (pl + 0 < 8)) { if (cur) rb[cur] = 1; else grb = 1 } }
-                       if (cur && k == "root" && c == 2 && v !~ /[$]/) { sub(/\/+$/, "", v); rt[cur] = rt[cur] " " (v == "" ? "/" : v) }
+                           if ((v ~ /:/) ? (pl + 0 < 16) : (pl + 0 < 8)) rb[x] = 1 }
+                       if (k == "return" || k ~ /^(proxy|uwsgi|scgi|grpc|memcached)_pass$/) gone[x] = 1
                        st = ""; pend = ""; next }
             { st = (st == "" ? t : st " " t)
-              if (st == "server") pend = "server"; else if (st ~ /^location[[:space:]]/) pend = "location"; else pend = "" }
+              if (st == "server" || st == "http") pend = st
+              else if (st ~ /^location[[:space:]]/) { c = split(st, q, /[[:space:]]+/); pend = "location"
+                  if (c == 2) { pkind = "prefix"; puri = q[2] } else { pkind = q[2]; puri = q[c] }
+                  gsub(/["\047]/, "", puri)
+                  if (pkind == "^~") pkind = "prefix"
+                  if (puri ~ /^@/) pkind = "named" }
+              else pend = "other" }
             END { for (i = 1; i <= n; i++) {
-                      g = ""
-                      if (((i SUBSEP "b") in sv || (gl["b"] && !((i SUBSEP "b") in so))) && !((i SUBSEP "b") in lo)) g = g "+basic"
-                      if (((i SUBSEP "r") in sv || (gl["r"] && !((i SUBSEP "r") in so))) && !((i SUBSEP "r") in lo)) g = g "+request"
-                      if (!(i in la) && ((i in sa) ? ((i in sdn) && !(i in sal)) : (gd && !gall)))
-                          g = g ((grb || (i in rb)) ? "+allow-spoofable" : "+allow")
-                      g = (g == "" ? "open" : substr(g, 2))
-                      c = split(rt[i], w, " "); for (j = 1; j <= c; j++) print w[j], g } }'
+                      if (ty[i] == "server" && !(i in gone) && !(i in all)) { r = eroot(i)
+                          if (r != "") { g = gate(i); if (g != "-") print r, g } }
+                      if (ty[i] != "location" || lk[i] == "=" || lk[i] == "named" || (i in gone) || (srv(i) in gone)) continue
+                      if (i in ali) d = ali[i]
+                      else { r = eroot(i); if (r == "") continue
+                             u = pfx(i); sub(/\/+$/, "", u)
+                             d = (r == "variable" || u == "") ? r : (r == "/" ? u : r u) }
+                      g = gate(i); if (g != "-") print d, g } }' | sort -u
     }
 
     # what a server block shows anyone: 'ROOT autoindex' when it lists directories (autoindex on in it, any of its
@@ -694,9 +730,14 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
 
     # nginx: features enabled anywhere in its configuration (sites-available and backups excluded: not loaded)
     NGCONF=""
+    NGPRE=""
     for b in $(for d in $(probe_dirs); do [ -x "$d/nginx" ] && printf '%s\n' "$d/nginx"; done | awk '!s[$0]++'); do
-        c=$($TMO "$b" -V </dev/null 2>&1 | sed -n 's/.*--conf-path=\([^ ]*\).*/\1/p' | head -n 1)
-        [ -n "$c" ] && NGCONF="$NGCONF $c"
+        v=$($TMO "$b" -V </dev/null 2>&1)
+        c=$(printf '%s\n' "$v" | sed -n 's/.*--conf-path=\([^ ]*\).*/\1/p' | head -n 1)
+        p=$(printf '%s\n' "$v" | sed -n 's/.*--prefix=\([^ ]*\).*/\1/p' | head -n 1)
+        [ -n "$c" ] || continue
+        NGCONF="$NGCONF $c"
+        NGPRE="$NGPRE $c=${p:-/usr/local/nginx}"   # relative paths in the configuration are taken from here
     done
     NGF=""
     NGDIRS=""
@@ -706,6 +747,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGPROXY=""
     NGROOTS=""
     NGSERVED=""
+    NGSTATIC=""
     NGDOT=""
     NGGATE=""
     NGLEAK=""
@@ -747,12 +789,14 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         NGROOTS="$NGROOTS $(printf '%s\n' "$body" | tr ';{}' '\n\n\n' |
                              sed -n 's/^[[:space:]]*root[[:space:]]\{1,\}\([^$[:space:]]*\)[[:space:]]*$/\1/p' |
                              sort -u | head -n 200 | tr '\n' ' ')"
-        # what nginx serves: every root and alias, and a script path fixed in fastcgi_param SCRIPT_FILENAME;
-        # 'variable' when one is set at run time or relative (then no site can be ruled out)
-        NGSERVED="$NGSERVED $(printf '%s\n' "$body" | tr ';{}' '\n\n\n' | awk '
-            { k = $1; v = $2; gsub(/["\047]/, "", v) }
-            k == "root" || k == "alias" { if (v ~ /[$]/ || v !~ /^\//) print "variable"; else { sub(/\/+$/, "", v); print (v == "" ? "/" : v) } }
-            k == "fastcgi_param" && toupper($2) == "SCRIPT_FILENAME" { v = $3; gsub(/["\047]/, "", v)
+        # what nginx serves: the directories its locations serve files from (ng_served), and a script path fixed in
+        # fastcgi_param SCRIPT_FILENAME; 'variable' when one is set at run time (then no site can be ruled out)
+        pre=$(printf '%s\n' $NGPRE | awk -v c="$c" 'index($0, c "=") == 1 { print substr($0, length(c) + 2); exit }')
+        served=$(ng_served "$body" "$pre")
+        NGSTATIC="$NGSTATIC $(printf '%s\n' "$served" | awk 'NF { print $1 }' | tr '\n' ' ')"
+        NGGATE="$NGGATE $(printf '%s\n' "$served" | awk '$1 != "variable" && NF' | tr ' ' '=' | tr '\n' ' ')"
+        NGSERVED="$NGSERVED $(printf '%s\n' "$served" | awk 'NF { print $1 }' | tr '\n' ' ') $(printf '%s\n' "$body" | tr ';{}' '\n\n\n' | awk '
+            $1 == "fastcgi_param" && toupper($2) == "SCRIPT_FILENAME" { v = $3; gsub(/["\047]/, "", v)
                 if (v ~ /^[$](document_root|realpath_root)/) next
                 if (v ~ /[$]/ || v !~ /^\//) print "variable"; else { sub(/\/[^\/]*$/, "", v); print (v == "" ? "/" : v) } }' |
             sort -u | head -n 300 | tr '\n' ' ')"
@@ -778,7 +822,6 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
             NGPROXY="$NGPROXY $(ng_pass "${k}_pass" "$body" | tr '\n' ' ')"
         done
         printf '%s\n' "$body" | grep -qE '(^|[[:space:];])fastcgi_pass[[:space:]]' && NGUP="$NGUP fastcgi"
-        NGGATE="$NGGATE $(ng_gates "$body" | tr ' ' '=' | tr '\n' ' ')"
         NGLEAK="$NGLEAK $(ng_leaks "$body" | tr ' ' '=' | tr '\n' ' ')"
         NGPHPDENY="$NGPHPDENY
 $(ng_phpdeny "$body")"
@@ -840,11 +883,11 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
                 status) printf 'A\twebroot-status\toff\t%s\tstub-status-open\n' "${l%=*}" ;;
             esac
         done
-        for r in $(printf '%s\n' $NGSERVED | awk 'NF && !s[$0]++' | head -n 100); do
+        for r in $(printf '%s\n' $NGSTATIC | awk 'NF && !s[$0]++' | head -n 100); do
             case "$r" in variable|/|/usr|/usr/*|/etc|/etc/*|/bin|/sbin|/lib*|/proc*|/sys*|/dev*|/var|/var/lib*|/home|/root|/opt|/srv|/tmp|/run*) continue ;; esac
             [ -d "$r" ] && ! [ -L "$r" ] || continue
             # the server blocks that declare this root: do they all refuse dot files?
-            case "$(printf '%s\n' "$NGDOT" | awk -v r="$r" '$1 == r { s[$2] = 1 }
+            case "$(printf '%s\n' "$NGDOT" | awk -v r="$r" '$1 == r || index(r, $1 "/") == 1 { s[$2] = 1 }
                     END { if (("deny" in s) && ("open" in s)) print "mixed"; else if ("deny" in s) print "deny"; else print "open" }')" in
                 deny) dot="on dotfiles-denied" ;; mixed) dot="unknown dotfiles-denied-in-some" ;; *) dot="off dotfiles-served" ;;
             esac
