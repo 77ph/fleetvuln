@@ -1051,6 +1051,8 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
     # RewriteRule [P]); the *-available directories and backups are not loaded
     APDIRS=""
     APPROXY=""
+    APFCGI=""
+    APPHP=""
     for d in /etc/apache2 /etc/httpd /usr/local/apache2/conf /usr/local/etc/apache24; do
         [ -d "$d" ] || continue
         cfg=$(find -L "$d" \( -name logs -o -name modules -o -name run -o -name state \) -prune -o -type f \
@@ -1067,10 +1069,31 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
             k == "balancermember" { print $2 }
             k == "sethandler" || k == "addhandler" { for (i = 2; i <= NF; i++) if ($i ~ /^"?proxy:/) print $i }
             k == "rewriterule" && tolower($NF) ~ /^\[(.*,)?p(,.*)?\]$/ { print $3 }' | head -n 200 | px_url | tr '\n' ' ')"
+        # where it hands PHP requests: FastCGI targets (a proxy: handler or ProxyPassMatch to fcgi://, mod_fastcgi's
+        # FastCgiExternalServer) as unix:PATH or HOST:PORT, and PHP loaded into Apache itself (mod_php: its branch
+        # from libphpX.Y.so, its major version from libphpX.so, else 'default')
+        # shellcheck disable=SC2086
+        APFCGI="$APFCGI $(sed 's/^[[:space:]]*#.*//' $cfg 2>/dev/null | awk '
+            { k = tolower($1) }
+            k == "sethandler" || k == "addhandler" || k == "proxypassmatch" || k == "proxypass" {
+                for (i = 2; i <= NF; i++) { t = $i; gsub(/"/, "", t); sub(/^proxy:/, "", t)
+                    if (tolower(t) !~ /fcgi:\/\//) continue
+                    if (t ~ /^unix:/) { sub(/[|].*/, "", t); print t; break }
+                    sub(/^[^:]*:\/\//, "", t); sub(/\/.*/, "", t)
+                    if (t ~ /[$%]/ || t == "") print "variable"; else print (t ~ /:[0-9]+$/ ? t : t ":8000"); break } }
+            k == "fastcgiexternalserver" { for (i = 3; i < NF; i++) if ($i == "-socket") print "unix:" $(i + 1); else if ($i == "-host") print $(i + 1) }' |
+            head -n 50 | tr '\n' ' ')"
+        # shellcheck disable=SC2086
+        APPHP="$APPHP $(sed 's/^[[:space:]]*#.*//' $cfg 2>/dev/null | awk 'tolower($1) == "loadmodule" && tolower($2) ~ /php/ {
+                v = $3; gsub(/"/, "", v); sub(/.*\//, "", v)
+                if (v ~ /^libphp[0-9]+(\.[0-9]+)?\.so$/) { sub(/^libphp/, "", v); sub(/\.so$/, "", v); print v } else print "default" }' |
+            head -n 10 | tr '\n' ' ')"
     done
     if [ -n "$APDIRS" ]; then
         meta fact.apache.conf_dirs "${APDIRS# }"
         meta fact.apache.proxy "$(printf '%s\n' $APPROXY | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"
+        meta fact.apache.fastcgi "$(printf '%s\n' $APFCGI | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
+        meta fact.apache.php_modules "$(printf '%s\n' $APPHP | awk 'NF && !s[$0]++' | head -n 10 | tr '\n' ' ' | sed 's/ $//')"
     fi
     # HAProxy: the servers of its backends; a server-template (names from DNS) or a destination set per request
     # cannot be resolved here
@@ -1099,16 +1122,8 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
     fi
 
     # php-fpm pools: which PHP branch listens where (version|listen|up when the socket or port is bound now)
-    FPM=""
-    for f in /etc/php/*/fpm/pool.d/*.conf /etc/php-fpm.d/*.conf /etc/opt/remi/php*/php-fpm.d/*.conf \
-             /opt/remi/php*/root/etc/php-fpm.d/*.conf /etc/php[0-9]*/php-fpm.d/*.conf; do
-        [ -r "$f" ] || continue
-        case "$f" in
-            /etc/php/*/fpm/*) v=${f#/etc/php/}; v=${v%%/*} ;;
-            */remi/php*) v=${f#*/remi/php}; v=${v%%/*}; v=$(printf '%s' "$v" | sed 's/^\([0-9]\)\([0-9]\)$/\1.\2/') ;;
-            /etc/php[0-9]*/php-fpm.d/*) v=${f#/etc/php}; v=${v%%/*}; v=$(printf '%s' "$v" | sed 's/^\([0-9]\)\([0-9]\)$/\1.\2/') ;;
-            *) v=default ;;
-        esac
+    fpm_pool() {   # VERSION FILE: the pools a php-fpm configuration file declares
+        v=$1; f=$2
         pu=$(sed -n 's/^[[:space:]]*user[[:space:]]*=[[:space:]]*\([^[:space:];]*\).*/\1/p' "$f" 2>/dev/null | tail -n 1)
         for l in $(sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*\([^[:space:];]*\).*/\1/p' "$f" 2>/dev/null); do
             st=down
@@ -1120,6 +1135,19 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
             esac
             FPM="$FPM $v|$l|$st|${pu:--}"
         done
+    }
+    FPM=""
+    for f in /etc/php/*/fpm/pool.d/*.conf /etc/php5/fpm/pool.d/*.conf /etc/php-fpm.d/*.conf /etc/opt/remi/php*/php-fpm.d/*.conf \
+             /opt/remi/php*/root/etc/php-fpm.d/*.conf /etc/php[0-9]*/php-fpm.d/*.conf; do
+        [ -r "$f" ] || continue
+        case "$f" in
+            /etc/php/*/fpm/*) v=${f#/etc/php/}; v=${v%%/*} ;;
+            /etc/php5/fpm/*) v=5 ;;
+            */remi/php*) v=${f#*/remi/php}; v=${v%%/*}; v=$(printf '%s' "$v" | sed 's/^\([0-9]\)\([0-9]\)$/\1.\2/') ;;
+            /etc/php[0-9]*/php-fpm.d/*) v=${f#/etc/php}; v=${v%%/*}; v=$(printf '%s' "$v" | sed 's/^\([0-9]\)\([0-9]\)$/\1.\2/') ;;
+            *) v=default ;;
+        esac
+        fpm_pool "$v" "$f"
     done
     # the php-fpm masters running now, as 'exe|config' ('-' when not readable: exe needs root, the command line
     # does not): which build's PHP answers FastCGI (a source build left on disk next to a newer one answers nothing)
@@ -1134,6 +1162,24 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
         case "$ex" in *" "*|*"|"*) ex="" ;; esac
         FPMM="$FPMM ${ex:--}|${cf:--}"
     done
+    # the pools of a php-fpm built from source (configuration outside /etc): from the configuration its master was
+    # started with and the files it includes (a relative include is taken from the build's prefix), as
+    # '@PREFIX|listen|state|user' (PREFIX: the build's install prefix, /opt/php-b for /opt/php-b/sbin/php-fpm)
+    for m in $(printf '%s\n' $FPMM | awk 'NF && !s[$0]++' | head -n 10); do
+        ex=${m%%|*}; cf=${m#*|}
+        case "$cf" in /etc/*|-|'') continue ;; esac
+        [ -r "$cf" ] || continue
+        case "$cf" in */etc/*) pre=${cf%%/etc/*} ;; *) pre=${ex%/*}; pre=${pre%/sbin}; pre=${pre%/bin} ;; esac
+        [ -n "$pre" ] && [ "$pre" != - ] || continue
+        fpm_pool "@$pre" "$cf"
+        for i in $(sed -n 's/^[[:space:]]*include[[:space:]]*=[[:space:]]*\([^[:space:];]*\).*/\1/p' "$cf" 2>/dev/null | head -n 5); do
+            case "$i" in /*) ;; *) i="$pre/$i" ;; esac
+            # shellcheck disable=SC2086
+            for f in $i; do
+                [ -r "$f" ] && [ "$f" != "$cf" ] && fpm_pool "@$pre" "$f"
+            done
+        done
+    done
     [ -n "$FPMM" ] && meta fact.php.fpm_masters "$(printf '%s\n' $FPMM | awk 'NF && !s[$0]++' | head -n 10 | tr '\n' ' ' | sed 's/ $//')"
     # what a foothold in a PHP pool gets: its user's (a pool runs as its own user, not the web server's)
     for pu in $(printf '%s\n' $FPM | awk -F '|' '$4 != "-" && $4 != "" && !s[$4]++ { print $4 }' | head -n 20); do fh_user "$pu"; done
@@ -1142,7 +1188,7 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
     # branch, php.ini then its conf.d in order, the last setting wins; 'VERSION=on|off'
     if [ -n "$FPM" ]; then
         XP=""
-        for v in $(printf '%s\n' $FPM | awk -F '|' '!s[$1]++ { print $1 }' | head -n 10); do
+        for v in $(printf '%s\n' $FPM | awk -F '|' '$1 !~ /^@/ && !s[$1]++ { print $1 }' | head -n 10); do
             r=$(printf '%s' "$v" | tr -d .)
             case "$v" in
                 default) xf="/etc/php.ini $(ls /etc/php.d/*.ini 2>/dev/null)" ;;
