@@ -80,7 +80,9 @@ def shell_run(fn_from: str, fn_to: str, body: str, files: dict) -> dict:
     col = os.path.join(os.path.dirname(__file__), "..", "fleetvuln", "collectors", "collect.sh")
     with open(col) as f:
         src = f.read()
-    fn = src[src.index(fn_from):src.index(fn_to)]
+    # the collector's helpers (meta, warn, cap, ...) and fd 3 open, as the collector runs its body
+    helpers_src = src[src.index("say() {"):src.index("# everything below writes to stdout")]
+    fn = helpers_src + "{\n" + src[src.index(fn_from):src.index(fn_to)]
     shells = [s.split() for s in ("dash", "bash", "busybox sh") if shutil.which(s.split()[0])] or [["sh"]]
     out = {}
     with TempDir() as tmp:
@@ -88,7 +90,7 @@ def shell_run(fn_from: str, fn_to: str, body: str, files: dict) -> dict:
             with open(os.path.join(tmp, name), "w") as f:
                 f.write(content)
         for sh in shells:
-            r = subprocess.run(sh + ["-c", fn + body, "sh", tmp], capture_output=True, text=True, timeout=30)
+            r = subprocess.run(sh + ["-c", fn + body + "\n} 3>&1", "sh", tmp], capture_output=True, text=True, timeout=30)
             out[sh[0]] = (r.stdout, r.stderr)
     return out
 

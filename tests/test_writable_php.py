@@ -19,7 +19,9 @@ def block() -> str:
         src = f.read()
     a = src.index('    case " ${NGUP:-} " in *" fastcgi "*) wp=1')
     b = src.index("    fi\nfi", a) + len("    fi\n")
-    return src[a:b]
+    # with the collector's helpers (meta, warn, cap) and fd 3 open, as the collector runs it
+    helpers_src = src[src.index("say() {"):src.index("# everything below writes to stdout")]
+    return helpers_src + "{\n" + src[a:b] + "} 3>&1\n"
 
 
 class CollectorTest(unittest.TestCase):

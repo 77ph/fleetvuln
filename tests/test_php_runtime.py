@@ -20,6 +20,30 @@ def _w(path: str, text: str) -> None:
         fh.write(text)
 
 
+def collector_part(start: str, end: str, d: str) -> str:
+    """A part of the collector with its helpers (meta, warn, trunc, cap), Apache's directories replaced by d, run
+    with fd 3 open as the collector runs it."""
+    import os
+    col = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fleetvuln", "collectors", "collect.sh")
+    with open(col) as fh:
+        src = fh.read()
+    helpers_src = src[src.index("say() {"):src.index("# everything below writes to stdout")]
+    part = src[src.index(start):src.index(end)].replace(
+        "for d in /etc/apache2 /etc/httpd /usr/local/apache2/conf /usr/local/etc/apache24; do", f"for d in {d}; do")
+    return helpers_src + "{\n" + part + "\n} 3>&1\n"
+
+
+def run_shells(script: str) -> dict:
+    import shutil
+    import subprocess
+    out = {}
+    for sh in [s for s in ("dash", "bash", "busybox") if shutil.which(s)] or ["sh"]:
+        cmd = [sh, "sh", "-c", script] if sh == "busybox" else [sh, "-c", script]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        out[sh] = (r.stdout, r.stderr)
+    return out
+
+
 def host(listeners, **facts):
     f = {"exposure": {"listeners": listeners, "addresses": ["203.0.113.44"]}}
     f.update({k.replace("_", ".", 1): v for k, v in facts.items()})
@@ -121,13 +145,7 @@ class CollectorApacheTest(unittest.TestCase):
         configuration directory (a site backup, thousands of files on the pilot) is not: Apache's own files sit at
         most two levels down, and the copy pushed them past the 500-file limit."""
         import os
-        import shutil
-        import subprocess
         import tempfile
-        col = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fleetvuln", "collectors", "collect.sh")
-        with open(col) as fh:
-            src = fh.read()
-        part = src[src.index("    px_url() {"):src.index("    # HAProxy: the servers of its backends")]
         with tempfile.TemporaryDirectory() as tmp:
             d = os.path.join(tmp, "apache2")
             loc = os.path.join(d, "aa-backup", "app.old", "program", "localization")
@@ -143,12 +161,9 @@ class CollectorApacheTest(unittest.TestCase):
                 '<FilesMatch \\.php$>\n  SetHandler "proxy:unix:/run/php/php8.3.9-fpm.sock|fcgi://localhost"\n'
                 "</FilesMatch>\nLoadModule php7_module /usr/lib/apache2/modules/libphp7.4.so\n")
             os.symlink("../conf-available/zz-app.conf", os.path.join(d, "conf-enabled", "zz-app.conf"))
-            body = part.replace("for d in /etc/apache2 /etc/httpd /usr/local/apache2/conf /usr/local/etc/apache24; do",
-                                f"for d in {d}; do")
-            script = "meta() { printf 'M\\t%s\\t%s\\n' \"$1\" \"$2\"; }\n" + body
-            for sh in [s for s in ("dash", "bash", "busybox") if shutil.which(s)] or ["sh"]:
-                cmd = [sh, "sh", "-c", script] if sh == "busybox" else [sh, "-c", script]
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            script = collector_part("    px_url() {", "    # HAProxy: the servers of its backends", d)
+            for sh, (stdout, stderr) in run_shells(script).items():
+                r = type("R", (), {"stdout": stdout, "stderr": stderr})
                 self.assertEqual(r.stderr, "", sh)
                 self.assertIn("M\tfact.apache.fastcgi\tunix:/run/php/php8.3.9-fpm.sock\n", r.stdout, sh)
                 self.assertIn("M\tfact.apache.php_modules\t7.4\n", r.stdout, sh)
@@ -158,30 +173,18 @@ class CollectorApacheTest(unittest.TestCase):
         """More configuration files than the limit: a warning, collector.truncated, and 'unresolved' in the facts
         drawn from them, so an empty answer is never read as 'nothing there'."""
         import os
-        import shutil
-        import subprocess
         import tempfile
-        col = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fleetvuln", "collectors", "collect.sh")
-        with open(col) as fh:
-            src = fh.read()
-        part = src[src.index("    px_url() {"):src.index("    # HAProxy: the servers of its backends")]
-        head = src[src.index("warn() {"):src.index("TRUNC=\"\"")]
-        trunc = src[src.index("trunc() {"):src.index("}", src.index("trunc() {")) + 1]
         with tempfile.TemporaryDirectory() as tmp:
             d = os.path.join(tmp, "apache2")
             os.makedirs(os.path.join(d, "conf-enabled"))
             for i in range(520):
                 _w(os.path.join(d, "conf-enabled", f"c{i}.conf"), "# nothing\n")
-            body = part.replace("for d in /etc/apache2 /etc/httpd /usr/local/apache2/conf /usr/local/etc/apache24; do",
-                                f"for d in {d}; do")
-            script = ("meta() { printf 'M\\t%s\\t%s\\n' \"$1\" \"$2\"; }\n" + head + 'TRUNC=""\n' + trunc + "\n"
-                      + body + '\n[ -n "$TRUNC" ] && meta fact.collector.truncated "${TRUNC# }"\n')
-            for sh in [s for s in ("dash", "bash", "busybox") if shutil.which(s)] or ["sh"]:
-                cmd = [sh, "sh", "-c", script] if sh == "busybox" else [sh, "-c", script]
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            script = collector_part("    px_url() {", "    # HAProxy: the servers of its backends", d)
+            for sh, (stdout, stderr) in run_shells(script).items():
+                r = type("R", (), {"stdout": stdout, "stderr": stderr})
                 self.assertEqual(r.stderr, "", sh)
                 self.assertIn("W\tapache.conf at " + d + ": 520 found, only the first 500 read", r.stdout, sh)
-                self.assertIn("M\tfact.collector.truncated\tapache.conf:500/520\n", r.stdout, sh)
+                self.assertIn("M\tfact.collector.truncated.apache.conf\t500/520\n", r.stdout, sh)
                 self.assertIn("M\tfact.apache.fastcgi\tunresolved\n", r.stdout, sh)
 
 

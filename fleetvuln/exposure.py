@@ -186,6 +186,20 @@ def reachable(host, comp, vuln) -> tuple:
     return state in COUNTS_AS_REACHABLE, why
 
 
+def cut(f: dict, *scopes: str) -> Optional[str]:
+    """The first of these collector lists cut at its limit (fact collector.truncated.SCOPE) or not read at all
+    (collector.failed.SCOPE), as words for a reason."""
+    for sc in scopes:
+        why = f.get(f"collector.failed.{sc}")
+        if why:
+            return f"the collector could not read {sc}: {why}"
+        v = f.get(f"collector.truncated.{sc}")
+        if v:
+            lim = str(v).split("/")[0]
+            return f"the collector kept only the first {lim} entries of {sc}"
+    return None
+
+
 def reach_state(host, comp, vuln) -> tuple:
     """(state, why) for one finding: see STATES. A missing fact never makes anything unreachable."""
     data = _data()
@@ -218,7 +232,9 @@ def reach_state(host, comp, vuln) -> tuple:
             if mods:
                 f = loads(host["facts"], {}) or {}
                 states = {m: f.get(f"kmod.{m}") for m in mods}
-                if all(states.values()) and not any(st in ("loaded", "builtin") for st in states.values()):
+                if "unknown" in states.values():   # no module tree for the running kernel (collector.failed.kmod)
+                    states = {}
+                if states and all(states.values()) and not any(st in ("loaded", "builtin") for st in states.values()):
                     desc = ", ".join(f"{m} {st}" for m, st in states.items())
                     if all(st in ("blocked", "absent") for st in states.values()):
                         return "unreachable", f"a kernel flaw in a module this host cannot load ({desc})"
@@ -275,7 +291,10 @@ def reach_state(host, comp, vuln) -> tuple:
         return "conditional", "not a network service (listeners not collected: judged by name)"
     # a label saying internet covers NAT and port forwarding the host cannot see: private listeners count too
     cands = [x for x in e["listeners"] if x["reach"] == "public" or (src == "label" and x["reach"] == "private")]
+    short = cut(f, "listeners")   # a listener past the limit may be this component's: absence proves nothing
     if not cands:
+        if short:
+            return "unverified", f"no public listener among those collected ({short})"
         dropped = [x for x in e["listeners"] if x["reach"] == "filtered"]
         return "unreachable", "nothing listens on a public address" + (
             f" ({len(dropped)} listening port(s) are not reached, e.g. {describe(dropped[0])}: "
@@ -300,6 +319,9 @@ def reach_state(host, comp, vuln) -> tuple:
             if gate:
                 return "conditional", (f"{php[1]}; but every site nginx serves asks for {gate} first: reachable "
                                        "without authentication only through a flaw in that check")
+        if php is not None and not php[0] and cut(f, "nginx.fastcgi", "apache.fastcgi", "php.fpm_pools",
+                                                  "php.fpm_masters", "apache.php_modules"):
+            php = None   # the route to this branch may be among the entries the collector did not keep
         if php is not None:
             return ("reachable" if php[0] else "unreachable"), php[1]
         if php_branch(comp) is not None:
@@ -323,6 +345,8 @@ def reach_state(host, comp, vuln) -> tuple:
     dropped = _firewalled(e, names, comp["name"], path)
     if dropped:
         return "unreachable", f"listens on {describe(dropped[0])}, but {closed_by(dropped[0])}"
+    if short and (_matches(names, services) or _matches(names, served)):
+        return "unverified", f"a network service not seen listening publicly ({short})"
     return "unreachable", "does not listen on a public address"
 
 
