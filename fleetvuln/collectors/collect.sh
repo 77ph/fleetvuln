@@ -669,15 +669,15 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                   if (puri ~ /^@/) pkind = "named" }
               else pend = "other" }
             END { if (route != "") {
-                      # the routing table for ng_route: D SERVER OUTCOME ROOT for the server block itself, then
-                      # L SERVER KIND OUTCOME root|alias PATH URI for each location in order (named ones left out)
+                      # the routing table for ng_route: D SERVER OUTCOME ROOT GATE for the server block itself, then
+                      # L SERVER KIND OUTCOME root|alias PATH GATE URI for each location in order (named ones left out)
                       for (i = 1; i <= n; i++) {
-                          if (ty[i] == "server") { r = eroot(i)
-                              print "D", i, ((i in gone) || gate(i) == "-") ? "refuse" : "serve", (r == "" ? "-" : r) }
+                          if (ty[i] == "server") { r = eroot(i); g = gate(i)
+                              print "D", i, ((i in gone) || g == "-") ? "refuse" : "serve", (r == "" ? "-" : r), g }
                           if (ty[i] != "location" || lk[i] == "named") continue
-                          o = ((i in gone) || (srv(i) in gone) || gate(i) == "-") ? "refuse" : "serve"
+                          g = gate(i); o = ((i in gone) || (srv(i) in gone) || g == "-") ? "refuse" : "serve"
                           if (i in ali) { t = "alias"; r = ali[i] } else { t = "root"; r = eroot(i); if (r == "") r = "-" }
-                          print "L", srv(i), (lk[i] == "prefix" ? ((i in sp) ? "^~" : "p") : lk[i]), o, t, r, ur[i] }
+                          print "L", srv(i), (lk[i] == "prefix" ? ((i in sp) ? "^~" : "p") : lk[i]), o, t, r, g, ur[i] }
                       exit }
                   for (i = 1; i <= n; i++) {
                       if (ty[i] == "server" && !(i in gone) && !(i in all)) { r = eroot(i)
@@ -692,7 +692,9 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
 
     # which files nginx hands out as themselves: on stdin the routing table (ng_served ... route, server ids made
     # unique per configuration) and then 'F KIND PATH DOT' for each file found (DOT: deny, mixed or open, from the
-    # server blocks' dot-file rules); out 'KIND STATE WHY' per file. For every URL a server block maps the file to,
+    # server blocks' dot-file rules); out 'KIND STATE PATH WHY...' per file. A file handed out also gets the gate
+    # of the location that serves it: gate-open, or gate-basic, gate-request, gate-allow, gate-allow-spoofable
+    # (the weakest when several URLs serve it; none for a file no server block maps). For every URL a server block maps the file to,
     # the location is chosen as nginx does: an exact match, else the longest prefix (^~ stops there), else the first
     # regex that matches, else that prefix, else the server block itself. The file is served when that location
     # serves files (no return, proxy, internal or deny all) from the root or alias that leads back to the same file.
@@ -710,7 +712,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                         if (nx == "d") o = o (inb ? "0-9" : "[0-9]")
                         else if (nx == "w") o = o (inb ? "A-Za-z0-9_" : "[A-Za-z0-9_]")
                         else if (nx == "s") o = o (inb ? "[:space:]" : "[[:space:]]")
-                        else if (nx == "" || nx ~ /[A-Za-z0-9\\^-]/ || nx == "]") return ""
+                        else if (nx == "" || nx ~ /[A-Za-z0-9\\^]/ || nx == "]" || (inb && nx == "-")) return ""
                         else o = o (inb ? nx : "[" nx "]")
                         first = 0; continue }
                     if (inb) { if (c == "]" && !first) inb = 0; first = 0; o = o c; continue }
@@ -730,6 +732,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                     o = o c }
                 return (inb || dep) ? "" : o }
             function serves(s, m, url, f,   u) {
+                sg = lg[s, m]
                 if (lo[s, m] != "serve" || lp[s, m] == "-") return "on"
                 if (lp[s, m] == "variable") return "unknown"
                 if (lt[s, m] == "alias") { if (lk[s, m] ~ /^~/) return "unknown"
@@ -750,9 +753,10 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                             r = serves(s, m, url, f); return unk ? "unknown" : r } }
                     if (unk) return "unknown" }
                 if (best) return serves(s, best, url, f)
+                sg = dg[s]
                 return (ds[s] == "serve" && dr[s] != "-" && dr[s] != "variable" && sq(dr[s] url) == f) ? "off" : "on" }
             function decide(f,   s, m, nu, c, r, res, any, u) {
-                res = ""; any = 0
+                res = ""; any = 0; fg = ""
                 for (s in dr) { nu = 0
                     if (under(f, dr[s])) cand[++nu] = rel(f, dr[s])
                     for (m = 1; m <= nl[s]; m++) {
@@ -760,13 +764,16 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                         if (lt[s, m] == "alias" && lk[s, m] !~ /^~/ && under(f, lp[s, m])) { u = lu[s, m]
                             cand[++nu] = sq(u "/" rel(f, lp[s, m])) } }
                     for (c = 1; c <= nu; c++) { any = 1; r = route(s, cand[c], f)
-                        if (r == "off") return "off"
-                        if (r == "unknown") res = "unknown" } }
-                if (!any) return "off"
+                        if (r == "off" && (fg == "" || sg == "open")) fg = sg
+                        if (r == "off") res = "off"
+                        if (r == "unknown" && res != "off") res = "unknown" } }
+                if (!any) { fg = "-"; return "off" }
+                if (res == "off") return "off"
                 return (res == "" ? "on" : res) }
-            $1 == "D" { ds[$2] = $3; dr[$2] = $4; next }
-            $1 == "L" { m = ++nl[$2]; lk[$2, m] = $3; lo[$2, m] = $4; lt[$2, m] = $5; lp[$2, m] = $6; lu[$2, m] = $7
-                        if ($3 == "~" || $3 == "~*") { e = ere($7); lre[$2, m] = ($3 == "~*") ? tolower(e) : e
+            $1 == "D" { ds[$2] = $3; dr[$2] = $4; dg[$2] = $5; next }
+            $1 == "L" { m = ++nl[$2]; lk[$2, m] = $3; lo[$2, m] = $4; lt[$2, m] = $5; lp[$2, m] = $6; lg[$2, m] = $7
+                        lu[$2, m] = $8
+                        if ($3 == "~" || $3 == "~*") { e = ere($8); lre[$2, m] = ($3 == "~*") ? tolower(e) : e
                             lbad[$2, m] = (e == "") ? 2 : loose }
                         next }
             $1 == "F" { r = decide($3); k = $2; dot = ($2 ~ /^(git|env|svn|hg|dsstore)$/)
@@ -775,7 +782,9 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                         else if (r == "unknown") v = "unknown location-unreadable"
                         else if (dot) v = ($4 == "mixed") ? "unknown dotfiles-denied-in-some" : "off dotfiles-served"
                         else v = "off served"
-                        print k, v, $3 }'
+                        if (v ~ /^off/ && fg != "-") { g = (fg == "") ? "open" : fg; gsub(/\+/, " gate-", g); v = v " gate-" g }
+                        sub(/ /, " " $3 " ", v)
+                        print k, v }'
     }
 
     # what a server block shows anyone: 'ROOT autoindex' when it lists directories (autoindex on in it, any of its
@@ -1018,7 +1027,7 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
                     printf 'F %s %s %s\n' "$k" "$f" "$dot"
                 done
             done | head -n 50
-        done | { printf '%s\n' "$NGROUTE"; cat; } | ng_route | while read -r k v w f; do
+        done | { printf '%s\n' "$NGROUTE"; cat; } | ng_route | while read -r k v f w; do
             printf 'A\twebroot-%s\t%s\t%s\t%s\n' "$k" "$v" "$f" "$w"
         done
     fi

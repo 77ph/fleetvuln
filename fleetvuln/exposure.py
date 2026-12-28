@@ -351,7 +351,7 @@ def _webroot_reach(host, comp, src: str) -> tuple:
     off = _not_served(host, path, web)
     if off:
         return "unreachable", f"{path}, but {off}"
-    gate = _gated(host, path, web)
+    gate, spoof = _file_gate(host, comp, path, web)
     if gate:
         return "conditional", f"{path}, but nginx serves its directory only to a client with {gate}"
     if comp["name"] == "webroot-writable-php":
@@ -360,9 +360,28 @@ def _webroot_reach(host, comp, src: str) -> tuple:
     if comp["name"] in ("webroot-autoindex", "webroot-status"):
         what = "a directory listing" if comp["name"] == "webroot-autoindex" else "the stub_status page"
         site = f"the server block for {path}" if path else "a server block"
-        return "reachable", f"anyone can request {what} from {site} ({describe(web[0])}){_spoofed(host, path)}"
+        return "reachable", f"anyone can request {what} from {site} ({describe(web[0])}){spoof}"
     return "reachable", (f"anyone can request {path.rsplit('/', 1)[-1]}: nginx serves its directory "
-                         f"({describe(web[0])}){_spoofed(host, path)}")
+                         f"({describe(web[0])}){spoof}")
+
+
+def _file_gate(host, comp, path: str, web: list) -> tuple:
+    """(what nginx asks before it hands out the file, or None; the note for a spoofable allow list). A newer
+    collector names the gate of the location that serves the file (why words gate-open, gate-basic, ...); else it
+    is judged from the directories nginx serves (nginx.gates)."""
+    keys = comp.keys()
+    extra = comp["extra"] if "extra" in keys else None
+    extra = extra if isinstance(extra, dict) else (loads(extra, {}) if extra else {})
+    words = (extra or {}).get("why") or []
+    kinds = {w[5:] for w in words if w.startswith("gate-")}
+    if not kinds:
+        return _gated(host, path, web), _spoofed(host, path)
+    if any("nginx" not in _listener_names(x) for x in web):
+        return None, ""   # another web server listens too: its own rules are not read
+    need = kinds & set(_GATE_WORDS)
+    spoof = (" (its nginx allow list does not count: nginx takes the client's address from a header any client can "
+             "set, set_real_ip_from trusting almost every address)") if "allow-spoofable" in kinds else ""
+    return (" or ".join(_GATE_WORDS[k] for k in sorted(need)) if need else None), spoof
 
 
 _RUNTIMES = {"java", "python", "node", "nodejs", "ruby", "perl", "php"}
