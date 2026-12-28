@@ -15,6 +15,11 @@ APACHE = {"proto": "tcp", "address": "0.0.0.0", "port": 443, "exe": "/usr/sbin/a
 APACHE_LO = dict(APACHE, address="127.0.0.1", port=8088)
 
 
+def _w(path: str, text: str) -> None:
+    with open(path, "w") as fh:
+        fh.write(text)
+
+
 def host(listeners, **facts):
     f = {"exposure": {"listeners": listeners, "addresses": ["203.0.113.44"]}}
     f.update({k.replace("_", ".", 1): v for k, v in facts.items()})
@@ -95,6 +100,21 @@ class ApacheTest(unittest.TestCase):
         self.assertIn(reach_state(h, build("/opt/php8.3.9"), NET)[0], COUNTS_AS_REACHABLE)
 
 
+class IncompleteTest(unittest.TestCase):
+    """A configuration read only in part (collector.truncated) is 'not known', never 'no PHP behind it'."""
+    def test_truncated_nginx(self):
+        f = dict(nginx_upstreams="proxy incomplete", nginx_conf_files="500", nginx_fastcgi="unresolved",
+                 collector_truncated="nginx.conf:500/812")
+        self.assertIn(reach_state(host([NGINX], **f), pkg("7.0"), NET)[0], COUNTS_AS_REACHABLE)
+        f["nginx_upstreams"] = "proxy"   # read whole: no FastCGI, so no PHP
+        self.assertEqual(reach_state(host([NGINX], **f), pkg("7.0"), NET)[0], "unreachable")
+
+    def test_truncated_apache(self):
+        f = dict(APACHE_BUILD, apache_fastcgi="unresolved", apache_php_modules="unresolved", php_fpm_pools="",
+                 php_fpm_masters="", collector_truncated="apache.conf:500/2510")
+        self.assertIn(reach_state(host([APACHE], **f), pkg("7.0"), NET)[0], COUNTS_AS_REACHABLE)
+
+
 class CollectorApacheTest(unittest.TestCase):
     def test_handler_found_past_a_copied_tree(self):
         """A handler in conf-available, enabled by a conf-enabled link, is read; a tree copied into the
@@ -105,20 +125,21 @@ class CollectorApacheTest(unittest.TestCase):
         import subprocess
         import tempfile
         col = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fleetvuln", "collectors", "collect.sh")
-        src = open(col).read()
+        with open(col) as fh:
+            src = fh.read()
         part = src[src.index("    px_url() {"):src.index("    # HAProxy: the servers of its backends")]
         with tempfile.TemporaryDirectory() as tmp:
             d = os.path.join(tmp, "apache2")
             loc = os.path.join(d, "aa-backup", "app.old", "program", "localization")
             os.makedirs(loc)
             for i in range(10):
-                open(os.path.join(loc, f"l{i}.inc"), "w").write("x\n")
+                _w(os.path.join(loc, f"l{i}.inc"), "x\n")
             # the copy's own configuration is not Apache's: it is not read
-            open(os.path.join(d, "aa-backup", "app.old", "old.conf"), "w").write(
+            _w(os.path.join(d, "aa-backup", "app.old", "old.conf"), 
                 'SetHandler "proxy:unix:/run/php/old-fpm.sock|fcgi://localhost"\n')
             os.makedirs(os.path.join(d, "conf-available"))
             os.makedirs(os.path.join(d, "conf-enabled"))
-            open(os.path.join(d, "conf-available", "zz-app.conf"), "w").write(
+            _w(os.path.join(d, "conf-available", "zz-app.conf"), 
                 '<FilesMatch \\.php$>\n  SetHandler "proxy:unix:/run/php/php8.3.9-fpm.sock|fcgi://localhost"\n'
                 "</FilesMatch>\nLoadModule php7_module /usr/lib/apache2/modules/libphp7.4.so\n")
             os.symlink("../conf-available/zz-app.conf", os.path.join(d, "conf-enabled", "zz-app.conf"))
@@ -132,6 +153,36 @@ class CollectorApacheTest(unittest.TestCase):
                 self.assertIn("M\tfact.apache.fastcgi\tunix:/run/php/php8.3.9-fpm.sock\n", r.stdout, sh)
                 self.assertIn("M\tfact.apache.php_modules\t7.4\n", r.stdout, sh)
                 self.assertNotIn("old-fpm.sock", r.stdout, sh)
+
+    def test_cut_at_the_limit_is_said(self):
+        """More configuration files than the limit: a warning, collector.truncated, and 'unresolved' in the facts
+        drawn from them, so an empty answer is never read as 'nothing there'."""
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+        col = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fleetvuln", "collectors", "collect.sh")
+        with open(col) as fh:
+            src = fh.read()
+        part = src[src.index("    px_url() {"):src.index("    # HAProxy: the servers of its backends")]
+        head = src[src.index("warn() {"):src.index("TRUNC=\"\"")]
+        trunc = src[src.index("trunc() {"):src.index("}", src.index("trunc() {")) + 1]
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "apache2")
+            os.makedirs(os.path.join(d, "conf-enabled"))
+            for i in range(520):
+                _w(os.path.join(d, "conf-enabled", f"c{i}.conf"), "# nothing\n")
+            body = part.replace("for d in /etc/apache2 /etc/httpd /usr/local/apache2/conf /usr/local/etc/apache24; do",
+                                f"for d in {d}; do")
+            script = ("meta() { printf 'M\\t%s\\t%s\\n' \"$1\" \"$2\"; }\n" + head + 'TRUNC=""\n' + trunc + "\n"
+                      + body + '\n[ -n "$TRUNC" ] && meta fact.collector.truncated "${TRUNC# }"\n')
+            for sh in [s for s in ("dash", "bash", "busybox") if shutil.which(s)] or ["sh"]:
+                cmd = [sh, "sh", "-c", script] if sh == "busybox" else [sh, "-c", script]
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.stderr, "", sh)
+                self.assertIn("W\tapache.conf at " + d + ": 520 found, only the first 500 read", r.stdout, sh)
+                self.assertIn("M\tfact.collector.truncated\tapache.conf:500/520\n", r.stdout, sh)
+                self.assertIn("M\tfact.apache.fastcgi\tunresolved\n", r.stdout, sh)
 
 
 if __name__ == "__main__":

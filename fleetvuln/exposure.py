@@ -1069,6 +1069,9 @@ def _php_wiring(host, comp, names: set, web: list, branch: Optional[str] = None)
     who = []
     if "nginx" in servers:
         kinds = set(str(f.get("nginx.upstreams") or "").split())
+        if "incomplete" in kinds and "fastcgi" not in kinds:
+            return None   # the collector read only part of nginx's configuration (collector.truncated)
+        kinds.discard("incomplete")
         if "fastcgi" in kinds:
             targets += str(f.get("nginx.fastcgi") or "").split()
         who.append("nginx")

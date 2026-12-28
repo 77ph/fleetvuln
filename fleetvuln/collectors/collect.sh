@@ -52,6 +52,13 @@ TAB=$(printf '\t')
 say() { printf '%s\n' "$*"; }
 meta() { printf 'M\t%s\t%s\n' "$1" "$2"; }
 warn() { printf 'W\t%s\n' "$*"; }
+# a list cut at a limit is said so, never left to read as complete (owner, 2026-12-28): SCOPE LIMIT SEEN WHERE warns,
+# and adds SCOPE:LIMIT/SEEN to fact.collector.truncated; the facts drawn from it carry a token read as 'not known'
+TRUNC=""
+trunc() {
+    warn "$1 at $4: $3 found, only the first $2 read; what is drawn from it is marked incomplete"
+    TRUNC="$TRUNC $1:$2/$3"
+}
 have() { command -v "$1" >/dev/null 2>&1; }
 clean() { tr '\t\r\n' '   '; }
 
@@ -870,7 +877,14 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         NGDIRS="$NGDIRS $d"
         # -L: Debian's sites-enabled/ holds symlinks into sites-available/ (read through the link, not directly)
         cfg=$(find -L "$d" -type f ! -path '*/sites-available/*' ! -name '*.dpkg-*' ! -name '*~' ! -name '*.bak' \
-                   ! -name '*.orig' ! -name '*.disabled' 2>/dev/null | head -n 500)
+                   ! -name '*.orig' ! -name '*.disabled' 2>/dev/null)
+        n=$(printf '%s\n' "$cfg" | awk 'NF' | wc -l)
+        if [ "$n" -gt 500 ]; then
+            trunc nginx.conf 500 "$n" "$d"
+            cfg=$(printf '%s\n' "$cfg" | head -n 500)
+            NGUP="$NGUP incomplete"; NGFCGI="$NGFCGI unresolved"; NGPROXY="$NGPROXY unresolved"
+            NGSERVED="$NGSERVED variable"; NGSTATIC="$NGSTATIC variable"
+        fi
         [ -n "$cfg" ] || continue
         NGFILES=$((NGFILES + $(printf '%s\n' "$cfg" | wc -l)))
         # shellcheck disable=SC2086
@@ -1059,7 +1073,13 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
         [ -d "$d" ] || continue
         cfg=$(find -L "$d" -maxdepth 2 \( -name logs -o -name modules -o -name run -o -name state \) -prune -o -type f \
                    ! -path '*/sites-available/*' ! -path '*/conf-available/*' ! -path '*/mods-available/*' ! -name '*.so' \
-                   ! -name '*.dpkg-*' ! -name '*~' ! -name '*.bak' ! -name '*.orig' ! -name '*.disabled' -print 2>/dev/null | head -n 500)
+                   ! -name '*.dpkg-*' ! -name '*~' ! -name '*.bak' ! -name '*.orig' ! -name '*.disabled' -print 2>/dev/null)
+        n=$(printf '%s\n' "$cfg" | awk 'NF' | wc -l)
+        if [ "$n" -gt 500 ]; then
+            trunc apache.conf 500 "$n" "$d"
+            cfg=$(printf '%s\n' "$cfg" | head -n 500)
+            APPROXY="$APPROXY unresolved"; APFCGI="$APFCGI unresolved"; APPHP="$APPHP unresolved"
+        fi
         [ -n "$cfg" ] || continue
         APDIRS="$APDIRS $d"
         # shellcheck disable=SC2086
@@ -1103,7 +1123,13 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
     HAPROXY_T=""
     for d in /etc/haproxy /usr/local/etc/haproxy; do
         [ -d "$d" ] || continue
-        cfg=$(find -L "$d" -type f -name '*.cfg' ! -name '*~' ! -name '*.bak' ! -name '*.orig' 2>/dev/null | head -n 100)
+        cfg=$(find -L "$d" -type f -name '*.cfg' ! -name '*~' ! -name '*.bak' ! -name '*.orig' 2>/dev/null)
+        n=$(printf '%s\n' "$cfg" | awk 'NF' | wc -l)
+        if [ "$n" -gt 100 ]; then
+            trunc haproxy.conf 100 "$n" "$d"
+            cfg=$(printf '%s\n' "$cfg" | head -n 100)
+            HAPROXY_T="$HAPROXY_T unresolved"
+        fi
         [ -n "$cfg" ] || continue
         HADIRS="$HADIRS $d"
         # shellcheck disable=SC2086
@@ -1122,6 +1148,7 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
         meta fact.haproxy.conf_dirs "${HADIRS# }"
         meta fact.haproxy.proxy "$(printf '%s\n' $HAPROXY_T | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"
     fi
+    [ -n "$TRUNC" ] && meta fact.collector.truncated "${TRUNC# }"
 
     # php-fpm pools: which PHP branch listens where (version|listen|up when the socket or port is bound now)
     fpm_pool() {   # VERSION FILE: the pools a php-fpm configuration file declares
