@@ -81,7 +81,8 @@ class CollectorMastersTest(unittest.TestCase):
             try:
                 script = os.path.join(tmp, "m.sh")
                 with open(script, "w") as fh:
-                    fh.write('meta() { printf "%s=%s\\n" "$1" "$2"; }\n' + src[start:end])
+                    fh.write(src[src.index("say() {"):src.index("# everything below writes to stdout")] +
+                             'meta() { printf "%s=%s\\n" "$1" "$2"; }\n{\n' + src[start:end] + "\n} 3>&1\n")
                 # the real master rewrites its command line; a stand-in cannot, so only comm is checked here
                 out = subprocess.run([sh, script], capture_output=True, text=True, timeout=60)
             finally:

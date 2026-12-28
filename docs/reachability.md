@@ -107,6 +107,12 @@ in attack paths, because after a foothold it is exactly what an attacker uses.
   Apache 500, HAProxy 100), it warns, records `collector.truncated`, and marks the facts drawn from them as not
   known: `unresolved` among the proxy and FastCGI targets, `variable` among nginx's roots, `incomplete` in
   `nginx.upstreams`. Nothing is then judged `unreachable` for lack of a route that may sit in the files not read.
+  Every other list the collector caps does the same (`collector.truncated.SCOPE`), and so does a read that fails
+  (`collector.failed.SCOPE`): configuration files the collector's user cannot read, a package query that lists
+  nothing, `ss` failing (listeners are then read from `/proc/net`), a firewall that returns no filter table (left
+  unknown, not "accepts everything"), no module tree for the running kernel (modules `unknown`, not `absent`). The
+  server reads a cut or failed listener list as "cannot say": a service seen nowhere is `unverified`, not
+  `unreachable`; likewise PHP when the lists that wire it were cut.
 - **A client's flaw is not the server's.** A version range matches every binary package of a source, so a flaw in
   the OpenSSH client also lands on `openssh-server`. When the description names only the client (`ssh(1)`, `scp`,
   `sftp`, `ssh-agent`, "OpenSSH client") and nothing on the server side (`sshd`, "server", pre-authentication), the
@@ -507,7 +513,8 @@ A loopback listener is never judged.
 | `exposure.users` (`U` records), `cloud` | after the entry: what a foothold as that user gets |
 | `nginx.upstreams`, `nginx.fastcgi`, `php.fpm_pools` | hand-off: which PHP branch or source build nginx reaches |
 | `apache.fastcgi`, `apache.php_modules` | the same for Apache: its FastCGI targets for PHP, and mod_php |
-| `collector.truncated` | lists the collector cut at a limit, as `SCOPE:LIMIT/FOUND` (`apache.conf:500/2510`), each with a warning |
+| `collector.truncated.SCOPE` | a list the collector cut at its limit: `LIMIT/FOUND` (`500/2510`), or `LIMIT/more` where it stopped reading at the limit; each with a warning |
+| `collector.failed.SCOPE` | something the collector could not read, and why (`packages`, `listeners`, `firewall.v4`, `kmod`, `nginx.conf`, `apache.conf`, `haproxy.conf`); each with a warning |
 | `nginx.proxy` | hand-off: the addresses nginx forwards to (upstream names resolved; `variable` when set at run time) |
 | `apache.proxy`, `haproxy.proxy` | the same for Apache (mod_proxy) and HAProxy (`server` lines); `unresolved` for a `server-template`, a server without a port, or an Apache `Include` from outside the directory read |
 | `nginx.features`, `nginx.conf_files` | optional nginx modules switched on |

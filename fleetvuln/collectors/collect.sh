@@ -52,15 +52,44 @@ TAB=$(printf '\t')
 say() { printf '%s\n' "$*"; }
 meta() { printf 'M\t%s\t%s\n' "$1" "$2"; }
 warn() { printf 'W\t%s\n' "$*"; }
-# a list cut at a limit is said so, never left to read as complete (owner, 2026-12-28): SCOPE LIMIT SEEN WHERE warns,
-# and adds SCOPE:LIMIT/SEEN to fact.collector.truncated; the facts drawn from it carry a token read as 'not known'
-TRUNC=""
+# A list cut at a limit is said so, never left to read as complete (owner, 2026-12-28): a W record and
+# fact collector.truncated.SCOPE = LIMIT/FOUND.
+# trunc SCOPE LIMIT FOUND WHERE: for a list the caller cuts itself (and marks the facts drawn from it as not known)
 trunc() {
     warn "$1 at $4: $3 found, only the first $2 read; what is drawn from it is marked incomplete"
-    TRUNC="$TRUNC $1:$2/$3"
+    meta "fact.collector.truncated.$1" "$2/$3"
+}
+# failed SCOPE WHY: something the collector could not read, said so (W, fact collector.failed.SCOPE) instead of
+# leaving an empty fact that reads as 'nothing there'
+failed() {
+    warn "$1: $2; what is drawn from it is marked incomplete"
+    meta "fact.collector.failed.$1" "$(printf '%s' "$2" | clean | cut -c1-200)"
+}
+# unreadable DIR FILES...: the configuration files and directories under DIR this user cannot read, counted
+unreadable() {
+    _ud=$1; shift
+    { for _uf in "$@"; do [ -r "$_uf" ] || printf '%s\n' "$_uf"; done
+      find -L "$_ud" -type d 2>/dev/null | while IFS= read -r _ux; do [ -r "$_ux" ] && [ -x "$_ux" ] || printf '%s\n' "$_ux"; done
+    } | awk 'NF' | wc -l | tr -d ' '
+}
+# cap N SCOPE: the first N lines of stdin, stopping its writer at line N+1 as head does. When there are more, it says
+# so after the list, on the collector's own output (fd 3: its stdout, also inside $(...); stderr where fd 3 is not open)
+cap() {
+    awk -v n="$1" 'NR > n { exit 3 } { print }'
+    [ $? -eq 3 ] || return 0
+    if ( true >&3 ) 2>/dev/null; then
+        printf 'W\t%s: more than %s found, only the first %s kept; what is drawn from it may be incomplete\nM\tfact.collector.truncated.%s\t%s/more\n' \
+            "$2" "$1" "$1" "$2" "$1" >&3
+    else
+        printf 'fleetvuln collector: %s: more than %s found, only the first %s kept\n' "$2" "$1" "$1" >&2
+    fi
+    return 0
 }
 have() { command -v "$1" >/dev/null 2>&1; }
 clean() { tr '\t\r\n' '   '; }
+
+# everything below writes to stdout; fd 3 is the same stdout, kept open for cap inside $(...)
+{
 
 say "#fleetvuln-inventory $FV_VERSION"
 meta collector.version "$FV_VERSION"
@@ -143,14 +172,16 @@ fi
 PKG=""
 if have dpkg-query; then
     PKG=dpkg
+    # the pipe's status is awk's: an empty list is what tells a failed query
     dpkg-query -W -f='${Status}\t${Package}\t${Version}\t${Source}\t${Architecture}\t${Maintainer}\n' 2>/dev/null |
-        awk -F'\t' '$1 ~ / installed$/ {printf "P\tdeb\t%s\t%s\t%s\t%s\t%s\n", $2, $3, $4, $5, $6}' ||
-        warn "dpkg-query failed"
+        awk -F'\t' '$1 ~ / installed$/ { n++; printf "P\tdeb\t%s\t%s\t%s\t%s\t%s\n", $2, $3, $4, $5, $6 }
+            END { if (!n) printf "W\tpackages: dpkg-query listed no installed package; what is drawn from it is marked incomplete\nM\tfact.collector.failed.packages\tdpkg-query listed nothing\n" }'
 fi
 if have rpm && [ -z "$PKG" -o -d /var/lib/rpm ] && rpm -q rpm >/dev/null 2>&1; then
     [ -z "$PKG" ] && PKG=rpm
     rpm -qa --qf 'P\trpm\t%{NAME}\t%{VERSION}-%{RELEASE}\t%{SOURCERPM}\t%{ARCH}\t%{EPOCH}\t%{VENDOR}\n' 2>/dev/null |
-        grep -v "^P${TAB}rpm${TAB}gpg-pubkey${TAB}" || warn "rpm query failed"
+        awk -F'\t' '$3 != "gpg-pubkey" { n++; print }
+            END { if (!n) printf "W\tpackages: rpm listed no installed package; what is drawn from it is marked incomplete\nM\tfact.collector.failed.packages\trpm listed nothing\n" }'
 fi
 if [ -r /lib/apk/db/installed ]; then
     [ -z "$PKG" ] && PKG=apk
@@ -277,7 +308,7 @@ fs_stat() {  # KIND FILE: the file a link points to, and its directory (a link's
 fs_scan() {
     for d in "$@"; do
         [ -n "$d" ] && [ "$d" != / ] && [ -d "$d" ] && printf '%s\n' "$d"
-    done | awk '!s[$0]++' | head -n 300 | while read -r d; do
+    done | awk '!s[$0]++' | cap 300 secrets.dirs | while read -r d; do
         for n in wp-config.php configuration.php sites/default/settings.php app/etc/env.php config/database.yml \
                  config/master.key config/secrets.yml config/parameters.yml local_settings.py; do
             [ -f "$d/$n" ] && fs_stat app "$d/$n"
@@ -340,7 +371,7 @@ pe_scan() {
         fs_stat unit "$u"
         sed -n 's/^[[:space:]]*Exec[A-Za-z]*=//p' "$u" 2>/dev/null | pe_words |
             while read -r w; do fs_stat unit "$w"; done
-    done | awk '!s[$0]++' | head -n 400
+    done | awk '!s[$0]++' | cap 400 secrets.units
     for f in /etc/passwd /etc/shadow /etc/sudoers /etc/sudoers.d/*; do
         [ -f "$f" ] && fs_stat auth "$f"
     done
@@ -351,7 +382,7 @@ pe_scan() {
     done
     if have getcap; then
         # program directories only: a recursive walk of /usr/local or /opt can take minutes on a build host
-        $TMO getcap -r /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin /bin /sbin 2>/dev/null | head -n 200 |
+        $TMO getcap -r /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin /bin /sbin 2>/dev/null | cap 200 privesc.capabilities |
             while read -r f rest; do
                 printf '%s\n' "$rest" | grep -qE "$PE_CAPS" || continue
                 # names only, matched as patterns (c[p], t[e]e, d[d]: the copy tools, which write any file as root)
@@ -368,7 +399,7 @@ pe_host() {  # host-wide words: escalation candidates any local user may try
     # where setuid programs live, to a bounded depth (all of /usr and /opt can be millions of files), under a timeout
     for f in $( { $TMO find /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin /usr/libexec /usr/lib /usr/lib64 -xdev \
                       -maxdepth 3 -perm -4000 -type f -user 0 2>/dev/null
-                  $TMO find /opt -xdev -maxdepth 4 -perm -4000 -type f -user 0 2>/dev/null; } | awk '!s[$0]++' | head -n 100); do
+                  $TMO find /opt -xdev -maxdepth 4 -perm -4000 -type f -user 0 2>/dev/null; } | awk '!s[$0]++' | cap 100 privesc.suid); do
         o=$(owner_of "$f"); [ -n "$o" ] || o=$(owner_of "${f#/usr}")
         [ -n "$o" ] || n=$((n + 1))
     done
@@ -449,7 +480,7 @@ fh_user() {
 if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     meta exposure 1
     SECRETS="$(fs_scan /var/www /var/www/* /var/www/*/* /srv/www/* /srv/http /srv/* /srv/*/* /opt/* /opt/*/*) $(fs_units)"
-    PRIVESC=$(pe_scan | awk '!s[$0]++' | head -n 1000)
+    PRIVESC=$(pe_scan | awk '!s[$0]++' | cap 1000 privesc)
     meta fact.privesc "$(pe_host | tr '\n' ' ' | sed 's/ $//')"
     # a cloud VM whose metadata service hands any process on it the credentials of the VM's role
     dmi=$(cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/bios_vendor /sys/class/dmi/id/product_name \
@@ -461,13 +492,20 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         *OracleCloud*) meta fact.cloud oracle ;;
         *"Alibaba Cloud"*) meta fact.cloud alibaba ;;
     esac  # this section ran: an empty listener list means none, not "not collected"
+    LSN=""
     if have ss; then
-        ss -lntup 2>/dev/null | awk 'NR>1'
-    elif have netstat; then
+        LSN=$(ss -lntup 2>/dev/null | awk 'NR > 1') || LSN=""
+        [ -n "$LSN" ] || ! ss -lnt >/dev/null 2>&1 || LSN=" "   # ss works and nothing listens
+        [ -n "$LSN" ] || warn "listeners: ss failed; read from /proc/net instead (no process names)" >&3
+    fi
+    if [ -n "$LSN" ]; then
+        printf '%s\n' "$LSN" | awk 'NF'
+    elif have netstat && ! have ss; then
         netstat -lntup 2>/dev/null | awk '$1 ~ /^(tcp|udp)/ {
             p = ($1 ~ /^tcp/) ? $7 : $6; if ($1 ~ /^tcp/ && $6 != "LISTEN") next
             printf "%s LISTEN 0 0 %s *:* %s\n", ($1 ~ /^tcp/ ? "tcp" : "udp"), $4, p }'
     else
+        [ -r /proc/net/tcp ] || failed listeners "neither ss nor /proc/net/tcp could be read" >&3
         for f in /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6; do
             [ -r "$f" ] || continue
             awk -v f="$f" 'function hex(s,  i, n) { n = 0; s = tolower(s)
@@ -496,7 +534,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         if (all == "") all = pid
         key = net " " addr " " port
         if (!(key in seen) && port ~ /^[0-9]+$/) { seen[key] = 1; print net, addr, port, pid, all, name }
-    }' | head -n 300 | { OWNED=""; FHUSERS=""; PPIDS=""; while read -r net addr port pid pids name; do
+    }' | cap 300 listeners | { OWNED=""; FHUSERS=""; PPIDS=""; while read -r net addr port pid pids name; do
         exe="-"
         if [ "$pid" != "-" ] && [ -r "/proc/$pid/exe" ] || [ -L "/proc/$pid/exe" ]; then
             exe=$(readlink "/proc/$pid/exe" 2>/dev/null | clean | sed 's/[[:space:]]*$//')
@@ -524,7 +562,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
             [ -n "$PPIDS" ] || PPIDS=$(fh_ppids)
             # (the name, not the executable: a worker that changed its user cannot be read through /proc/<pid>/exe)
             pc=$(printf '%s\n' "$PPIDS" | awk -v p="$pid" '$2 == p { print $3; exit }')
-            for q in $(printf '%s\n' "$PPIDS" | awk -v p="$pid" -v c="$pc" '$1 == p && $3 == c { print $2 }' | head -n 20); do
+            for q in $(printf '%s\n' "$PPIDS" | awk -v p="$pid" -v c="$pc" '$1 == p && $3 == c { print $2 }' | cap 20 listeners.children); do
                 id=$(awk '$1 == "Uid:" { print $3 }' "/proc/$q/status" 2>/dev/null)
                 [ -n "$id" ] && [ "$id" != 0 ] && { un=$id; break; }
             done
@@ -532,7 +570,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         [ "$un" = - ] || { un=$(fh_name "$un"); FHUSERS="$FHUSERS $un"; }
         printf 'S\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$net" "$addr" "$port" "$exe" "$name" "$own" "$un"
     done
-    for un in $(printf '%s\n' $FHUSERS | awk '!s[$0]++' | head -n 50); do fh_user "$un"; done; }
+    for un in $(printf '%s\n' $FHUSERS | awk '!s[$0]++' | cap 50 foothold.users); do fh_user "$un"; done; }
 
     # the host firewall's filter table as iptables-save prints it (legacy and nft back ends: ufw and Docker rules too);
     # the server works out which listening ports it drops. Only as root, and only when the kernel already has the
@@ -544,8 +582,13 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
             else sv=ip6tables-save; mre='^(ip6_tables|ip6table_filter|nf_tables) '; fi
             if ! grep -qsE "$mre" /proc/modules; then meta "fact.firewall.v$fam" none; continue; fi
             have "$sv" || continue
+            # read before the block opens: a cut table is said before it, not inside it
+            fw=$($TMO "$sv" 2>/dev/null | sed -n '/^\*filter/,/^COMMIT/p' | cap 20000 "firewall.v$fam" | tr '\t' ' ' | sed 's/^/X\t/')
+            # no filter table at all from a loaded firewall: the read failed (nf_tables without the iptables layer,
+            # a timeout); no block, so the firewall stays unknown instead of reading as 'accepts everything'
+            if [ -z "$fw" ]; then failed "firewall.v$fam" "$sv returned no filter table"; continue; fi
             printf 'R\tbegin\tiptables\t%s\n' "$fam"
-            $TMO "$sv" 2>/dev/null | sed -n '/^\*filter/,/^COMMIT/p' | head -n 20000 | tr '\t' ' ' | sed 's/^/X\t/'
+            [ -n "$fw" ] && printf '%s\n' "$fw"
             printf 'R\tend\n'
         done
     fi
@@ -560,6 +603,10 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         # every module file of the running kernel, once: names with '-' as '_' (as /proc/modules spells them)
         KOS=$(find "/lib/modules/$KREL" -name '*.ko*' 2>/dev/null | sed 's|.*/||; s|\.ko.*||' | tr - _)
         BUILTIN=$(sed 's|.*/||; s|\.ko.*||' "/lib/modules/$KREL/modules.builtin" 2>/dev/null | tr - _)
+        # no module tree for the running kernel (a custom or vendor kernel, a container's view): a module not
+        # loaded is then unknown, not absent
+        KUNK=0
+        if [ -z "$KOS" ] && [ -z "$BUILTIN" ]; then KUNK=1; failed kmod "no module files for kernel $KREL under /lib/modules"; fi
         # protocol modules a socket() autoloads, then network code loaded only when the host is set up to use it
         for m in sctp dccp tipc rds libceph ceph rbd x25 batman_adv drbd nvmet_tcp nvmet_rdma nvme_tcp nvme_rdma \
                  ib_core ib_isert ib_srpt rdma_rxe siw rtrs_core rtrs_server rtrs_client rnbd_server rnbd_client usbip_core ocfs2 dlm vxlan ip_vs geneve l2tp_core openvswitch \
@@ -570,6 +617,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
             elif printf '%s\n' "$BUILTIN" | grep -qx "$m"; then st=builtin
             elif [ "$NOLOAD" = 1 ]; then st=blocked
             elif [ -n "$MODCONF" ] && grep -qsE "^[[:space:]]*install[[:space:]]+$mre[[:space:]]+/(usr/)?s?bin/(false|true)" $MODCONF; then st=blocked
+            elif [ "$KUNK" = 1 ]; then st=unknown
             elif printf '%s\n' "$KOS" | grep -qx "$m"; then
                 st=loadable
                 [ -n "$MODCONF" ] && grep -qsE "^[[:space:]]*blacklist[[:space:]]+$mre([[:space:]]|\$)" $MODCONF && st=loadable-blacklisted
@@ -582,7 +630,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     # run time) or 'unresolved'; an upstream name is resolved to its servers, a scheme's default port is filled in
     ng_pass() {
         for t in $(printf '%s\n' "$2" | tr ';{}' '\n\n\n' |
-                   sed -n "s/^[[:space:]]*$1[[:space:]]\{1,\}\([^[:space:]]*\)[[:space:]]*\$/\1/p" | sort -u | head -n 200); do
+                   sed -n "s/^[[:space:]]*$1[[:space:]]\{1,\}\([^[:space:]]*\)[[:space:]]*\$/\1/p" | sort -u | cap 200 nginx.pass_targets); do
             dp=80
             case "$t" in https://* | grpcs://*) dp=443 ;; esac
             t=${t#*://}
@@ -886,6 +934,13 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
             NGSERVED="$NGSERVED variable"; NGSTATIC="$NGSTATIC variable"
         fi
         [ -n "$cfg" ] || continue
+        # shellcheck disable=SC2086
+        u=$(unreadable "$d" $cfg)
+        if [ "$u" -gt 0 ]; then
+            failed nginx.conf "$u configuration files or directories under $d not readable by $(id -un 2>/dev/null)"
+            NGUP="$NGUP incomplete"; NGFCGI="$NGFCGI unresolved"; NGPROXY="$NGPROXY unresolved"
+            NGSERVED="$NGSERVED variable"; NGSTATIC="$NGSTATIC variable"
+        fi
         NGFILES=$((NGFILES + $(printf '%s\n' "$cfg" | wc -l)))
         # shellcheck disable=SC2086
         body=$(sed 's/#.*//' $cfg 2>/dev/null)
@@ -912,7 +967,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         # document roots: where application profiles look for sites (a root set from a variable cannot be read)
         NGROOTS="$NGROOTS $(printf '%s\n' "$body" | tr ';{}' '\n\n\n' |
                              sed -n 's/^[[:space:]]*root[[:space:]]\{1,\}\([^$[:space:]]*\)[[:space:]]*$/\1/p' |
-                             sort -u | head -n 200 | tr '\n' ' ')"
+                             sort -u | cap 200 nginx.doc_roots | tr '\n' ' ')"
         # what nginx serves: the directories its locations serve files from (ng_served), and a script path fixed in
         # fastcgi_param SCRIPT_FILENAME; 'variable' when one is set at run time (then no site can be ruled out)
         pre=$(printf '%s\n' $NGPRE | awk -v c="$c" 'index($0, c "=") == 1 { print substr($0, length(c) + 2); exit }')
@@ -926,7 +981,7 @@ $(ng_served "$body" "$pre" route | awk -v ci="$NGCI" '{ $2 = ci "." $2; print }'
             $1 == "fastcgi_param" && toupper($2) == "SCRIPT_FILENAME" { v = $3; gsub(/["\047]/, "", v)
                 if (v ~ /^[$](document_root|realpath_root)/) next
                 if (v ~ /[$]/ || v !~ /^\//) print "variable"; else { sub(/\/[^\/]*$/, "", v); print (v == "" ? "/" : v) } }' |
-            sort -u | head -n 300 | tr '\n' ' ')"
+            sort -u | cap 300 nginx.script_dirs | tr '\n' ' ')"
         # where nginx hands requests on: FastCGI targets (an upstream name is resolved to its servers), and
         # whether it proxies at all (a pure reverse proxy runs no local application code)
         for t in $(printf '%s\n' "$body" | sed -n 's/.*fastcgi_pass[[:space:]]\{1,\}\([^;[:space:]]*\).*/\1/p' | sort -u); do
@@ -988,14 +1043,14 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
             *) meta fact.nginx.server_tokens on ;;
         esac
         meta fact.nginx.upstreams "$(printf '%s\n' $NGUP | awk 'NF && !s[$0]++' | tr '\n' ' ' | sed 's/ $//')"
-        meta fact.nginx.fastcgi "$(printf '%s\n' $NGFCGI | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
+        meta fact.nginx.fastcgi "$(printf '%s\n' $NGFCGI | awk 'NF && !s[$0]++' | cap 50 nginx.fastcgi | tr '\n' ' ' | sed 's/ $//')"
         # where it forwards requests (proxy, grpc, uwsgi, scgi): which local services and containers it exposes
-        meta fact.nginx.roots "$(printf '%s\n' $NGSERVED | awk 'NF && !s[$0]++' | head -n 300 | tr '\n' ' ' | sed 's/ $//')"
+        meta fact.nginx.roots "$(printf '%s\n' $NGSERVED | awk 'NF && !s[$0]++' | cap 300 nginx.roots | tr '\n' ' ' | sed 's/ $//')"
         # the sites' own directories and the two above them (a framework keeps .env next to public/)
-        SECRETS="${SECRETS:-} $(fs_scan $(printf '%s\n' $NGSERVED $NGROOTS | awk 'NF && !s[$0]++ { d = $0; for (i = 0; i < 3 && d != ""; i++) { print d; sub(/\/[^\/]*$/, "", d) } }' | head -n 300))"
+        SECRETS="${SECRETS:-} $(fs_scan $(printf '%s\n' $NGSERVED $NGROOTS | awk 'NF && !s[$0]++ { d = $0; for (i = 0; i < 3 && d != ""; i++) { print d; sub(/\/[^\/]*$/, "", d) } }' | cap 300 secrets.web_dirs))"
         # who may request each root: ROOT=open, or =basic, =request, =allow joined with '+' (one entry per server block)
-        meta fact.nginx.gates "$(printf '%s\n' $NGGATE | awk 'NF' | head -n 300 | tr '\n' ' ' | sed 's/ $//')"
-        meta fact.nginx.proxy "$(printf '%s\n' $NGPROXY | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"
+        meta fact.nginx.gates "$(printf '%s\n' $NGGATE | awk 'NF' | cap 300 nginx.gates | tr '\n' ' ' | sed 's/ $//')"
+        meta fact.nginx.proxy "$(printf '%s\n' $NGPROXY | awk 'NF && !s[$0]++' | cap 100 nginx.proxy | tr '\n' ' ' | sed 's/ $//')"
     fi
 
     # files nobody meant to publish, in what nginx serves: a repository, an environment file, a database dump, a
@@ -1005,13 +1060,13 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
     #   on also when every server block refuses names starting with a dot)
     if [ "${FV_WEBROOT:-1}" = 1 ]; then
         # what nginx itself shows: directory listings and its status page
-        for l in $(printf '%s\n' $NGLEAK | awk 'NF && !s[$0]++' | head -n 100); do
+        for l in $(printf '%s\n' $NGLEAK | awk 'NF && !s[$0]++' | cap 100 nginx.leaks); do
             case "${l##*=}" in
                 autoindex) printf 'A\twebroot-autoindex\toff\t%s\tautoindex-on\n' "${l%=*}" ;;
                 status) printf 'A\twebroot-status\toff\t%s\tstub-status-open\n' "${l%=*}" ;;
             esac
         done
-        for r in $(printf '%s\n' $NGSTATIC | awk 'NF && !s[$0]++' | head -n 100); do
+        for r in $(printf '%s\n' $NGSTATIC | awk 'NF && !s[$0]++' | cap 100 webroot.dirs); do
             case "$r" in variable|/|/usr|/usr/*|/etc|/etc/*|/bin|/sbin|/lib*|/proc*|/sys*|/dev*|/var|/var/lib*|/home|/root|/opt|/srv|/tmp|/run*) continue ;; esac
             [ -d "$r" ] && ! [ -L "$r" ] || continue
             # the server blocks that declare this root: do they all refuse dot files?
@@ -1040,7 +1095,7 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
                     [ -n "$k" ] || continue
                     printf 'F %s %s %s\n' "$k" "$f" "$dot"
                 done
-            done | head -n 50
+            done | cap 50 webroot.files
         done | { printf '%s\n' "$NGROUTE"; cat; } | ng_route | while read -r k v f w; do
             printf 'A\twebroot-%s\t%s\t%s\t%s\n' "$k" "$v" "$f" "$w"
         done
@@ -1083,6 +1138,12 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
         [ -n "$cfg" ] || continue
         APDIRS="$APDIRS $d"
         # shellcheck disable=SC2086
+        u=$(unreadable "$d" $cfg)
+        if [ "$u" -gt 0 ]; then
+            failed apache.conf "$u configuration files or directories under $d not readable by $(id -un 2>/dev/null)"
+            APPROXY="$APPROXY unresolved"; APFCGI="$APFCGI unresolved"; APPHP="$APPHP unresolved"
+        fi
+        # shellcheck disable=SC2086
         APPROXY="$APPROXY $(sed 's/^[[:space:]]*#.*//' $cfg 2>/dev/null | awk -v d="$d" '
             { k = tolower($1) }
             # a file included from outside the directory read here is not read: its targets are unknown
@@ -1090,7 +1151,7 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
             k == "proxypass" || k == "proxypassmatch" { for (i = 2; i <= NF; i++) if ($i ~ /:\/\// || $i ~ /^"?unix:/) { print $i; break } }
             k == "balancermember" { print $2 }
             k == "sethandler" || k == "addhandler" { for (i = 2; i <= NF; i++) if ($i ~ /^"?proxy:/) print $i }
-            k == "rewriterule" && tolower($NF) ~ /^\[(.*,)?p(,.*)?\]$/ { print $3 }' | head -n 200 | px_url | tr '\n' ' ')"
+            k == "rewriterule" && tolower($NF) ~ /^\[(.*,)?p(,.*)?\]$/ { print $3 }' | cap 200 apache.proxy_lines | px_url | tr '\n' ' ')"
         # where it hands PHP requests: FastCGI targets (a proxy: handler or ProxyPassMatch to fcgi://, mod_fastcgi's
         # FastCgiExternalServer) as unix:PATH or HOST:PORT, and PHP loaded into Apache itself (mod_php: its branch
         # from libphpX.Y.so, its major version from libphpX.so, else 'default')
@@ -1104,18 +1165,18 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
                     sub(/^[^:]*:\/\//, "", t); sub(/\/.*/, "", t)
                     if (t ~ /[$%]/ || t == "") print "variable"; else print (t ~ /:[0-9]+$/ ? t : t ":8000"); break } }
             k == "fastcgiexternalserver" { for (i = 3; i < NF; i++) if ($i == "-socket") print "unix:" $(i + 1); else if ($i == "-host") print $(i + 1) }' |
-            head -n 50 | tr '\n' ' ')"
+            cap 50 apache.fastcgi_lines | tr '\n' ' ')"
         # shellcheck disable=SC2086
         APPHP="$APPHP $(sed 's/^[[:space:]]*#.*//' $cfg 2>/dev/null | awk 'tolower($1) == "loadmodule" && tolower($2) ~ /php/ {
                 v = $3; gsub(/"/, "", v); sub(/.*\//, "", v)
                 if (v ~ /^libphp[0-9]+(\.[0-9]+)?\.so$/) { sub(/^libphp/, "", v); sub(/\.so$/, "", v); print v } else print "default" }' |
-            head -n 10 | tr '\n' ' ')"
+            cap 10 apache.php_module_lines | tr '\n' ' ')"
     done
     if [ -n "$APDIRS" ]; then
         meta fact.apache.conf_dirs "${APDIRS# }"
-        meta fact.apache.proxy "$(printf '%s\n' $APPROXY | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"
-        meta fact.apache.fastcgi "$(printf '%s\n' $APFCGI | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
-        meta fact.apache.php_modules "$(printf '%s\n' $APPHP | awk 'NF && !s[$0]++' | head -n 10 | tr '\n' ' ' | sed 's/ $//')"
+        meta fact.apache.proxy "$(printf '%s\n' $APPROXY | awk 'NF && !s[$0]++' | cap 100 apache.proxy | tr '\n' ' ' | sed 's/ $//')"
+        meta fact.apache.fastcgi "$(printf '%s\n' $APFCGI | awk 'NF && !s[$0]++' | cap 50 apache.fastcgi | tr '\n' ' ' | sed 's/ $//')"
+        meta fact.apache.php_modules "$(printf '%s\n' $APPHP | awk 'NF && !s[$0]++' | cap 10 apache.php_modules | tr '\n' ' ' | sed 's/ $//')"
     fi
     # HAProxy: the servers of its backends; a server-template (names from DNS) or a destination set per request
     # cannot be resolved here
@@ -1133,6 +1194,12 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
         [ -n "$cfg" ] || continue
         HADIRS="$HADIRS $d"
         # shellcheck disable=SC2086
+        u=$(unreadable "$d" $cfg)
+        if [ "$u" -gt 0 ]; then
+            failed haproxy.conf "$u configuration files or directories under $d not readable by $(id -un 2>/dev/null)"
+            HAPROXY_T="$HAPROXY_T unresolved"
+        fi
+        # shellcheck disable=SC2086
         HAPROXY_T="$HAPROXY_T $(sed 's/#.*//' $cfg 2>/dev/null | awk '
             { k = tolower($1) }
             k == "server" && 3 <= NF { a = $3; sub(/^ipv[46]@/, "", a)
@@ -1142,13 +1209,12 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
                 else if (a ~ /^[A-Za-z0-9_.-]+:[0-9]+$/ || a ~ /^\[?[0-9A-Fa-f:]+\]?:[0-9]+$/) print a
                 else print "unresolved" }
             k == "server-template" { print "unresolved" }
-            (k == "http-request" || k == "tcp-request") && $0 ~ /set-dst/ { print "variable" }' | head -n 200 | tr '\n' ' ')"
+            (k == "http-request" || k == "tcp-request") && $0 ~ /set-dst/ { print "variable" }' | cap 200 haproxy.server_lines | tr '\n' ' ')"
     done
     if [ -n "$HADIRS" ]; then
         meta fact.haproxy.conf_dirs "${HADIRS# }"
-        meta fact.haproxy.proxy "$(printf '%s\n' $HAPROXY_T | awk 'NF && !s[$0]++' | head -n 100 | tr '\n' ' ' | sed 's/ $//')"
+        meta fact.haproxy.proxy "$(printf '%s\n' $HAPROXY_T | awk 'NF && !s[$0]++' | cap 100 haproxy.proxy | tr '\n' ' ' | sed 's/ $//')"
     fi
-    [ -n "$TRUNC" ] && meta fact.collector.truncated "${TRUNC# }"
 
     # php-fpm pools: which PHP branch listens where (version|listen|up when the socket or port is bound now)
     fpm_pool() {   # VERSION FILE: the pools a php-fpm configuration file declares
@@ -1194,14 +1260,14 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
     # the pools of a php-fpm built from source (configuration outside /etc): from the configuration its master was
     # started with and the files it includes (a relative include is taken from the build's prefix), as
     # '@PREFIX|listen|state|user' (PREFIX: the build's install prefix, /opt/php-b for /opt/php-b/sbin/php-fpm)
-    for m in $(printf '%s\n' $FPMM | awk 'NF && !s[$0]++' | head -n 10); do
+    for m in $(printf '%s\n' $FPMM | awk 'NF && !s[$0]++' | cap 10 php.fpm_masters_read); do
         ex=${m%%|*}; cf=${m#*|}
         case "$cf" in /etc/*|-|'') continue ;; esac
         [ -r "$cf" ] || continue
         case "$cf" in */etc/*) pre=${cf%%/etc/*} ;; *) pre=${ex%/*}; pre=${pre%/sbin}; pre=${pre%/bin} ;; esac
         [ -n "$pre" ] && [ "$pre" != - ] || continue
         fpm_pool "@$pre" "$cf"
-        for i in $(sed -n 's/^[[:space:]]*include[[:space:]]*=[[:space:]]*\([^[:space:];]*\).*/\1/p' "$cf" 2>/dev/null | head -n 5); do
+        for i in $(sed -n 's/^[[:space:]]*include[[:space:]]*=[[:space:]]*\([^[:space:];]*\).*/\1/p' "$cf" 2>/dev/null | cap 5 php.fpm_includes); do
             case "$i" in /*) ;; *) i="$pre/$i" ;; esac
             # shellcheck disable=SC2086
             for f in $i; do
@@ -1209,15 +1275,15 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
             done
         done
     done
-    [ -n "$FPMM" ] && meta fact.php.fpm_masters "$(printf '%s\n' $FPMM | awk 'NF && !s[$0]++' | head -n 10 | tr '\n' ' ' | sed 's/ $//')"
+    [ -n "$FPMM" ] && meta fact.php.fpm_masters "$(printf '%s\n' $FPMM | awk 'NF && !s[$0]++' | cap 10 php.fpm_masters | tr '\n' ' ' | sed 's/ $//')"
     # what a foothold in a PHP pool gets: its user's (a pool runs as its own user, not the web server's)
-    for pu in $(printf '%s\n' $FPM | awk -F '|' '$4 != "-" && $4 != "" && !s[$4]++ { print $4 }' | head -n 20); do fh_user "$pu"; done
-    [ -n "$FPM" ] && meta fact.php.fpm_pools "$(printf '%s\n' $FPM | awk 'NF && !s[$0]++' | head -n 50 | tr '\n' ' ' | sed 's/ $//')"
+    for pu in $(printf '%s\n' $FPM | awk -F '|' '$4 != "-" && $4 != "" && !s[$4]++ { print $4 }' | cap 20 foothold.pool_users); do fh_user "$pu"; done
+    [ -n "$FPM" ] && meta fact.php.fpm_pools "$(printf '%s\n' $FPM | awk 'NF && !s[$0]++' | cap 50 php.fpm_pools | tr '\n' ' ' | sed 's/ $//')"
     # does PHP name its version in X-Powered-By (expose_php, On by default and in php.ini-production): per FPM
     # branch, php.ini then its conf.d in order, the last setting wins; 'VERSION=on|off'
     if [ -n "$FPM" ]; then
         XP=""
-        for v in $(printf '%s\n' $FPM | awk -F '|' '$1 !~ /^@/ && !s[$1]++ { print $1 }' | head -n 10); do
+        for v in $(printf '%s\n' $FPM | awk -F '|' '$1 !~ /^@/ && !s[$1]++ { print $1 }' | cap 10 php.expose_php); do
             r=$(printf '%s' "$v" | tr -d .)
             case "$v" in
                 default) xf="/etc/php.ini $(ls /etc/php.d/*.ini 2>/dev/null)" ;;
@@ -1238,27 +1304,27 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
     #   A webroot-writable-php off <dir> php-user-writable php-executed
     case " ${NGUP:-} " in *" fastcgi "*) wp=1 ;; *) wp=0 ;; esac
     if [ "${FV_WEBROOT:-1}" = 1 ] && [ "$wp" = 1 ] && [ -n "$FPM" ]; then
-        for pu in $(printf '%s\n' $FPM | awk -F '|' '$3 == "up" && $4 != "-" && $4 != "" && $4 != "root" && !s[$4]++ { print $4 }' | head -n 10); do
+        for pu in $(printf '%s\n' $FPM | awk -F '|' '$3 == "up" && $4 != "-" && $4 != "" && $4 != "root" && !s[$4]++ { print $4 }' | cap 10 webroot.writable_users); do
             pid=$(awk -F: -v n="$pu" '$1 == n { print $3; exit }' /etc/passwd 2>/dev/null)
             [ -n "$pid" ] || continue
             gx=""
             for g in $(id -G "$pu" 2>/dev/null); do gx="$gx -o ( -group $g -perm -0020 )"; done
-            for r in $(printf '%s\n' ${NGSERVED:-} | awk 'NF && !s[$0]++' | head -n 100); do
+            for r in $(printf '%s\n' ${NGSERVED:-} | awk 'NF && !s[$0]++' | cap 100 webroot.writable_roots); do
                 case "$r" in variable|/|/usr|/usr/*|/etc|/etc/*|/bin|/sbin|/lib*|/proc*|/sys*|/dev*|/var|/var/lib*|/home|/root|/opt|/srv|/tmp|/run*) continue ;; esac
                 [ -d "$r" ] && ! [ -L "$r" ] || continue
                 # shellcheck disable=SC2086
                 find "$r" -maxdepth 4 -type d \( -name .git -o -name node_modules \) -prune -o -type d \
-                     \( -perm -0002 -o \( -user "$pid" -perm -0200 \) $gx \) -print 2>/dev/null | head -n 2000 |
+                     \( -perm -0002 -o \( -user "$pid" -perm -0200 \) $gx \) -print 2>/dev/null | cap 2000 webroot.writable_scan |
                     PATS=$NGPHPDENY awk -v r="$r" '
                         BEGIN { n = split(ENVIRON["PATS"], p, "\n") }   # (from the environment: -v would eat backslashes)
                         { u = substr($0, length(r) + 1) "/x.php"; for (i = 1; i <= n; i++) if (p[i] != "" && tolower(u) ~ tolower(p[i])) next
                           print gsub(/\//, "/", u) "\t" $0 }' | sort -n | cut -f2 |
-                    awk '{ for (i in top) if (index($0 "/", top[i] "/") == 1) next; top[++k] = $0; print }' | head -n 5 |
+                    awk '{ for (i in top) if (index($0 "/", top[i] "/") == 1) next; top[++k] = $0; print }' | cap 5 webroot.writable_top |
                     while read -r dir; do
                         printf 'A\twebroot-writable-php\toff\t%s\tphp-user-writable php-executed\n' "$dir"
                     done
             done
-        done | awk '!s[$0]++' | head -n 50
+        done | awk '!s[$0]++' | cap 50 webroot.writable
     fi
 fi
 
@@ -1317,7 +1383,7 @@ for app in $(printf '%s\n' "$APPS" | awk -F'\t' '$1 == "app" && $2 ~ /^[a-z0-9_-
                 cpe) printf 'C\t%s\t%s\t%s\t%s\tapp profile %s\tapplication\n' "$app" "$v" "$w" "$cid" "$app" ;;
                 ecosystem) printf 'L\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cid" "${cname:-$app}" "$v" "$w" "$title" "$app" ;;
             esac
-            printf '%s\n' "$prof" | awk -F'\t' '$1 == "ext"' | head -n 10 | while IFS="$(printf '\t')" read -r _ eco eglob ekind efile efield etitle; do
+            printf '%s\n' "$prof" | awk -F'\t' '$1 == "ext"' | cap 10 apps.extensions | while IFS="$(printf '\t')" read -r _ eco eglob ekind efile efield etitle; do
                 app_safe "$eglob" && app_safe "$efile" && app_field "$efield" || continue
                 [ -z "$etitle" ] || app_field "$etitle" || continue
                 n=0
@@ -1433,12 +1499,12 @@ gl_dist() {   # Python distributions in a site-packages directory
     done
 }
 if [ "${FV_GLOBALS:-1}" = 1 ]; then
-    HOMES=$(for h in /root /home/*; do [ -d "$h" ] && ! [ -L "$h" ] && printf '%s\n' "$h"; done | head -n 200)
+    HOMES=$(for h in /root /home/*; do [ -d "$h" ] && ! [ -L "$h" ] && printf '%s\n' "$h"; done | cap 200 globals.homes)
     # npm: every package directory under a global node_modules (scoped and nested ones too); the name is the
     # directory's, the version the manifest's first "version"
     for nm in /usr/lib/node_modules /usr/local/lib/node_modules /opt/homebrew/lib/node_modules; do
         [ -d "$nm" ] || continue
-        find "$nm" -name package.json -type f 2>/dev/null | head -n 5000 | while IFS= read -r f; do
+        find "$nm" -name package.json -type f 2>/dev/null | cap 5000 globals.npm | while IFS= read -r f; do
             d=${f%/package.json}; p=${d%/*}
             case "${p##*/}" in
                 node_modules) n=${d##*/} ;;
@@ -1469,7 +1535,7 @@ if [ "${FV_GLOBALS:-1}" = 1 ]; then
         # cargo install: the crates it built, from its own records (registry crates only)
         for cr in "$h"/.cargo/.crates2.json "$h"/.cargo/.crates.toml; do
             [ -f "$cr" ] || continue
-            grep -o '"[A-Za-z0-9_-]\{1,64\} [0-9][^ "]\{0,40\} (registry+[^)"]*)"' "$cr" 2>/dev/null | head -n 500 |
+            grep -o '"[A-Za-z0-9_-]\{1,64\} [0-9][^ "]\{0,40\} (registry+[^)"]*)"' "$cr" 2>/dev/null | cap 500 globals.cargo |
                 awk -v r="$h/.cargo" '{ gsub(/"/, ""); printf "L\tcrates.io\t%s\t%s\t%s\t\t\tcargo-install\n", $1, $2, r }'
             break
         done
@@ -1541,7 +1607,7 @@ aud_procs() {
         x=$(readlink "$p/exe" 2>/dev/null) || continue
         case "$x" in /*" (deleted)") continue ;; /*) ;; *) continue ;; esac
         printf '%s\t%s\t%s\n' "$(readlink "$p/ns/mnt" 2>/dev/null)" "${p#/proc/}" "$x"
-    done | head -n 4000
+    done | cap 4000 auditable.processes
 }
 AUDPROCS=""
 if [ "${FV_AUDITABLE:-1}" = 1 ] && have od; then
@@ -1553,8 +1619,8 @@ if [ "${FV_AUDITABLE:-1}" = 1 ] && have od; then
                /root/.cargo/bin /home/*/.cargo/bin $FV_EXTRA_DIRS; do
           [ -d "$d" ] || continue
           for x in "$d"/*; do [ -f "$x" ] && [ -x "$x" ] && printf '%s\t%s\n' "$x" "$x"; done
-      done | head -n 4000
-    } | awk -F '\t' '!s[$1]++' | head -n 3000 | while IFS="$TAB" read -r x src; do
+      done | cap 4000 auditable.files
+    } | awk -F '\t' '!s[$1]++' | cap 3000 auditable.programs | while IFS="$TAB" read -r x src; do
         aud_hex "$src" "$x"
     done
 fi
@@ -1868,7 +1934,7 @@ if [ "${FV_AUTH:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
                 esac
                 printf 'A\t%s\t%s\t%s\t%s\n' "$sv" "${v%% *}" "$x" "${v#* }" ;;
         esac
-    done | awk '!s[$0]++' | head -n 200
+    done | awk '!s[$0]++' | cap 200 auth.checks
 fi
 
 # ------------------------------------------------------------------ language ecosystems (opt-in)
@@ -1960,7 +2026,7 @@ rl_ids() {   # conmon processes of users other than root
     for d in /proc/[0-9]*; do
         [ "$(awk '/^Uid:/ { print $2; exit }' "$d/status" 2>/dev/null)" = 0 ] && continue
         case "$(tr '\0' ' ' 2>/dev/null < "$d/cmdline")" in */conmon\ *--api-version*) printf '%s\n' "${d#/proc/}" ;; esac
-    done | head -n 200
+    done | cap 200 containers.rootless
 }
 rl_fwd() {   # N <netns> <addr|port|cport/proto ...>: what each forwarder publishes, by the namespace it serves
     # listening sockets (tcp LISTEN, udp unconnected): inode, address, port, decoded from hex
@@ -2124,7 +2190,7 @@ if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
             if [ -n "$AUDPROCS" ] && [ -n "$R" ]; then
                 cmnt=$(readlink "/proc/$cpid/ns/mnt" 2>/dev/null)
                 [ -n "$cmnt" ] && printf '%s\n' "$AUDPROCS" | awk -F '\t' -v m="$cmnt" '$1 == m && !s[$3]++ { print $2 "\t" $3 }' |
-                    head -n 50 | while IFS="$TAB" read -r ap ax; do aud_hex "/proc/$ap/exe" "$ax"; done
+                    cap 50 container.auditable | while IFS="$TAB" read -r ap ax; do aud_hex "/proc/$ap/exe" "$ax"; done
             fi
             # rpm: querying a database can create lock files beside it, so the container's database is copied to a
             # temporary directory on the host and the host's rpm reads the copy; nothing is written to the container
@@ -2160,4 +2226,5 @@ if [ "${FV_CONTAINERS:-1}" = 1 ] && [ "$IN_CONTAINER" = 0 ]; then
         done
     done
 fi
+} 3>&1
 exit 0
