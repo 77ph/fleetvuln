@@ -1048,14 +1048,16 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
                print h ":" dp }'
     }
     # Apache httpd: where mod_proxy forwards requests (ProxyPass, ProxyPassMatch, BalancerMember, a proxy: handler,
-    # RewriteRule [P]); the *-available directories and backups are not loaded
+    # RewriteRule [P]); the *-available directories and backups are not loaded. Apache's own files sit at most two
+    # levels down (conf-enabled/x.conf, conf.d/x.conf, conf/httpd.conf, conf/extra/x.conf): a deeper tree is a
+    # copy left there (a site backup), and reading it would push the real files past the 500-file limit
     APDIRS=""
     APPROXY=""
     APFCGI=""
     APPHP=""
     for d in /etc/apache2 /etc/httpd /usr/local/apache2/conf /usr/local/etc/apache24; do
         [ -d "$d" ] || continue
-        cfg=$(find -L "$d" \( -name logs -o -name modules -o -name run -o -name state \) -prune -o -type f \
+        cfg=$(find -L "$d" -maxdepth 2 \( -name logs -o -name modules -o -name run -o -name state \) -prune -o -type f \
                    ! -path '*/sites-available/*' ! -path '*/conf-available/*' ! -path '*/mods-available/*' ! -name '*.so' \
                    ! -name '*.dpkg-*' ! -name '*~' ! -name '*.bak' ! -name '*.orig' ! -name '*.disabled' -print 2>/dev/null | head -n 500)
         [ -n "$cfg" ] || continue

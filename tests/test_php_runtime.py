@@ -95,5 +95,44 @@ class ApacheTest(unittest.TestCase):
         self.assertIn(reach_state(h, build("/opt/php8.3.9"), NET)[0], COUNTS_AS_REACHABLE)
 
 
+class CollectorApacheTest(unittest.TestCase):
+    def test_handler_found_past_a_copied_tree(self):
+        """A handler in conf-available, enabled by a conf-enabled link, is read; a tree copied into the
+        configuration directory (a site backup, thousands of files on the pilot) is not: Apache's own files sit at
+        most two levels down, and the copy pushed them past the 500-file limit."""
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+        col = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fleetvuln", "collectors", "collect.sh")
+        src = open(col).read()
+        part = src[src.index("    px_url() {"):src.index("    # HAProxy: the servers of its backends")]
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "apache2")
+            loc = os.path.join(d, "aa-backup", "app.old", "program", "localization")
+            os.makedirs(loc)
+            for i in range(10):
+                open(os.path.join(loc, f"l{i}.inc"), "w").write("x\n")
+            # the copy's own configuration is not Apache's: it is not read
+            open(os.path.join(d, "aa-backup", "app.old", "old.conf"), "w").write(
+                'SetHandler "proxy:unix:/run/php/old-fpm.sock|fcgi://localhost"\n')
+            os.makedirs(os.path.join(d, "conf-available"))
+            os.makedirs(os.path.join(d, "conf-enabled"))
+            open(os.path.join(d, "conf-available", "zz-app.conf"), "w").write(
+                '<FilesMatch \\.php$>\n  SetHandler "proxy:unix:/run/php/php8.3.9-fpm.sock|fcgi://localhost"\n'
+                "</FilesMatch>\nLoadModule php7_module /usr/lib/apache2/modules/libphp7.4.so\n")
+            os.symlink("../conf-available/zz-app.conf", os.path.join(d, "conf-enabled", "zz-app.conf"))
+            body = part.replace("for d in /etc/apache2 /etc/httpd /usr/local/apache2/conf /usr/local/etc/apache24; do",
+                                f"for d in {d}; do")
+            script = "meta() { printf 'M\\t%s\\t%s\\n' \"$1\" \"$2\"; }\n" + body
+            for sh in [s for s in ("dash", "bash", "busybox") if shutil.which(s)] or ["sh"]:
+                cmd = [sh, "sh", "-c", script] if sh == "busybox" else [sh, "-c", script]
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.stderr, "", sh)
+                self.assertIn("M\tfact.apache.fastcgi\tunix:/run/php/php8.3.9-fpm.sock\n", r.stdout, sh)
+                self.assertIn("M\tfact.apache.php_modules\t7.4\n", r.stdout, sh)
+                self.assertNotIn("old-fpm.sock", r.stdout, sh)
+
+
 if __name__ == "__main__":
     unittest.main()
