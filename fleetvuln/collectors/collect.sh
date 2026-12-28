@@ -617,7 +617,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     # Directives outside every block come from a snippet for 'include': where it is included is not known, so they
     # are not counted (a realip trust is: it can only remove an allow list).
     ng_served() {
-        printf '%s\n' "$1" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk -v pre="$2" '
+        printf '%s\n' "$1" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk -v pre="$2" -v route="${3:-}" '
             BEGIN { cur = 0 }
             function path(v) { gsub(/["\047]/, "", v)
                 if (v ~ /[$]/) return "variable"
@@ -642,7 +642,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
             function srv(x,   j) { for (j = x; j; j = par[j]) if (ty[j] == "server") return j; return 0 }
             { t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t) }
             t == "" { next }
-            t == "{" { n++; par[n] = cur; ty[n] = pend; ur[n] = puri; lk[n] = pkind
+            t == "{" { n++; par[n] = cur; ty[n] = pend; ur[n] = puri; lk[n] = pkind; if (pend == "location" && pstop) sp[n] = 1
                        if (pend == "location" && pkind == "prefix" && puri == "/" && ty[cur] == "server") all[cur] = 1
                        cur = n; st = ""; pend = ""; next }
             t == "}" { cur = par[cur]; st = ""; pend = ""; next }
@@ -658,17 +658,28 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                            if (k == "allow") { al_[x] = 1; if (v == "all") aa[x] = 1 } }
                        if (k == "set_real_ip_from" && v ~ /\/[0-9]+$/) { pl = v; sub(/.*\//, "", pl)
                            if ((v ~ /:/) ? (pl + 0 < 16) : (pl + 0 < 8)) rb[x] = 1 }
-                       if (k == "return" || k ~ /^(proxy|uwsgi|scgi|grpc|memcached)_pass$/) gone[x] = 1
+                       if (k == "return" || k == "internal" || k ~ /^(proxy|uwsgi|scgi|grpc|memcached)_pass$/) gone[x] = 1
                        st = ""; pend = ""; next }
             { st = (st == "" ? t : st " " t)
               if (st == "server" || st == "http") pend = st
               else if (st ~ /^location[[:space:]]/) { c = split(st, q, /[[:space:]]+/); pend = "location"
                   if (c == 2) { pkind = "prefix"; puri = q[2] } else { pkind = q[2]; puri = q[c] }
                   gsub(/["\047]/, "", puri)
-                  if (pkind == "^~") pkind = "prefix"
+                  pstop = (pkind == "^~"); if (pstop) pkind = "prefix"
                   if (puri ~ /^@/) pkind = "named" }
               else pend = "other" }
-            END { for (i = 1; i <= n; i++) {
+            END { if (route != "") {
+                      # the routing table for ng_route: D SERVER OUTCOME ROOT for the server block itself, then
+                      # L SERVER KIND OUTCOME root|alias PATH URI for each location in order (named ones left out)
+                      for (i = 1; i <= n; i++) {
+                          if (ty[i] == "server") { r = eroot(i)
+                              print "D", i, ((i in gone) || gate(i) == "-") ? "refuse" : "serve", (r == "" ? "-" : r) }
+                          if (ty[i] != "location" || lk[i] == "named") continue
+                          o = ((i in gone) || (srv(i) in gone) || gate(i) == "-") ? "refuse" : "serve"
+                          if (i in ali) { t = "alias"; r = ali[i] } else { t = "root"; r = eroot(i); if (r == "") r = "-" }
+                          print "L", srv(i), (lk[i] == "prefix" ? ((i in sp) ? "^~" : "p") : lk[i]), o, t, r, ur[i] }
+                      exit }
+                  for (i = 1; i <= n; i++) {
                       if (ty[i] == "server" && !(i in gone) && !(i in all)) { r = eroot(i)
                           if (r != "") { g = gate(i); if (g != "-") print r, g } }
                       if (ty[i] != "location" || lk[i] == "=" || lk[i] == "named" || (i in gone) || (srv(i) in gone)) continue
@@ -677,6 +688,94 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
                              u = pfx(i); sub(/\/+$/, "", u)
                              d = (r == "variable" || u == "") ? r : (r == "/" ? u : r u) }
                       g = gate(i); if (g != "-") print d, g } }' | sort -u
+    }
+
+    # which files nginx hands out as themselves: on stdin the routing table (ng_served ... route, server ids made
+    # unique per configuration) and then 'F KIND PATH DOT' for each file found (DOT: deny, mixed or open, from the
+    # server blocks' dot-file rules); out 'KIND STATE WHY' per file. For every URL a server block maps the file to,
+    # the location is chosen as nginx does: an exact match, else the longest prefix (^~ stops there), else the first
+    # regex that matches, else that prefix, else the server block itself. The file is served when that location
+    # serves files (no return, proxy, internal or deny all) from the root or alias that leads back to the same file.
+    # A regex awk cannot read ((?i), backreferences) makes the answer unknown; a lookaround is dropped, and a match
+    # of what is left makes it unknown. A file no server block maps is judged as served.
+    ng_route() {
+        awk '
+            function sq(p) { while (p ~ /\/\//) gsub(/\/\//, "/", p); return p }
+            function under(f, d) { return d != "-" && d != "variable" && (d == "/" || index(f, d "/") == 1) }
+            function rel(f, d) { return (d == "/") ? f : substr(f, length(d) + 1) }
+            function ere(r,   o, i, c, n, inb, first, nx, dep, sk) {
+                o = ""; inb = 0; n = length(r); dep = 0; loose = 0
+                for (i = 1; i <= n; i++) { c = substr(r, i, 1)
+                    if (c == "\\") { i++; nx = substr(r, i, 1)
+                        if (nx == "d") o = o (inb ? "0-9" : "[0-9]")
+                        else if (nx == "w") o = o (inb ? "A-Za-z0-9_" : "[A-Za-z0-9_]")
+                        else if (nx == "s") o = o (inb ? "[:space:]" : "[[:space:]]")
+                        else if (nx == "" || nx ~ /[A-Za-z0-9\\^-]/ || nx == "]") return ""
+                        else o = o (inb ? nx : "[" nx "]")
+                        first = 0; continue }
+                    if (inb) { if (c == "]" && !first) inb = 0; first = 0; o = o c; continue }
+                    if (c == "[") { inb = 1; first = 1; o = o c; if (substr(r, i + 1, 1) == "^") { o = o "^"; i++ }; continue }
+                    if (c == "(" && substr(r, i + 1, 1) == "?") {
+                        nx = substr(r, i + 2, 1)
+                        if (nx == ":") { i += 2; dep++; o = o c; continue }
+                        if (nx == "!" || nx == "=" || nx == "<") {          # a lookaround: dropped, the rest is wider
+                            sk = 1; i += 2
+                            while (sk && i < n) { i++; c = substr(r, i, 1)
+                                if (c == "\\") i++; else if (c == "(") sk++; else if (c == ")") sk-- }
+                            if (sk) return ""
+                            loose = 1; continue }
+                        return "" }
+                    if (c == "(") dep++
+                    if (c == ")" && --dep < 0) return ""
+                    o = o c }
+                return (inb || dep) ? "" : o }
+            function serves(s, m, url, f,   u) {
+                if (lo[s, m] != "serve" || lp[s, m] == "-") return "on"
+                if (lp[s, m] == "variable") return "unknown"
+                if (lt[s, m] == "alias") { if (lk[s, m] ~ /^~/) return "unknown"
+                    u = lu[s, m]; return (sq(lp[s, m] "/" substr(url, length(u) + 1)) == f) ? "off" : "on" }
+                return (sq(lp[s, m] url) == f) ? "off" : "on" }
+            function route(s, url, f,   m, k, best, bl, unk, r) {
+                best = 0; bl = -1
+                for (m = 1; m <= nl[s]; m++) { k = lk[s, m]
+                    if (k == "=" && lu[s, m] == url) return serves(s, m, url, f)
+                    if ((k == "p" || k == "^~") && index(url, lu[s, m]) == 1 && bl < length(lu[s, m])) { best = m; bl = length(lu[s, m]) } }
+                if (!best || lk[s, best] != "^~") {
+                    unk = 0
+                    for (m = 1; m <= nl[s]; m++) { k = lk[s, m]
+                        if (k != "~" && k != "~*") continue
+                        if (lbad[s, m] == 2) { unk = 1; continue }
+                        if ((k == "~*" ? tolower(url) : url) ~ lre[s, m]) {
+                            if (lbad[s, m]) { unk = 1; continue }
+                            r = serves(s, m, url, f); return unk ? "unknown" : r } }
+                    if (unk) return "unknown" }
+                if (best) return serves(s, best, url, f)
+                return (ds[s] == "serve" && dr[s] != "-" && dr[s] != "variable" && sq(dr[s] url) == f) ? "off" : "on" }
+            function decide(f,   s, m, nu, c, r, res, any, u) {
+                res = ""; any = 0
+                for (s in dr) { nu = 0
+                    if (under(f, dr[s])) cand[++nu] = rel(f, dr[s])
+                    for (m = 1; m <= nl[s]; m++) {
+                        if (lt[s, m] == "root" && under(f, lp[s, m])) cand[++nu] = rel(f, lp[s, m])
+                        if (lt[s, m] == "alias" && lk[s, m] !~ /^~/ && under(f, lp[s, m])) { u = lu[s, m]
+                            cand[++nu] = sq(u "/" rel(f, lp[s, m])) } }
+                    for (c = 1; c <= nu; c++) { any = 1; r = route(s, cand[c], f)
+                        if (r == "off") return "off"
+                        if (r == "unknown") res = "unknown" } }
+                if (!any) return "off"
+                return (res == "" ? "on" : res) }
+            $1 == "D" { ds[$2] = $3; dr[$2] = $4; next }
+            $1 == "L" { m = ++nl[$2]; lk[$2, m] = $3; lo[$2, m] = $4; lt[$2, m] = $5; lp[$2, m] = $6; lu[$2, m] = $7
+                        if ($3 == "~" || $3 == "~*") { e = ere($7); lre[$2, m] = ($3 == "~*") ? tolower(e) : e
+                            lbad[$2, m] = (e == "") ? 2 : loose }
+                        next }
+            $1 == "F" { r = decide($3); k = $2; dot = ($2 ~ /^(git|env|svn|hg|dsstore)$/)
+                        if (dot && $4 == "deny") v = "on dotfiles-denied"
+                        else if (r == "on") v = "on refused-by-location"
+                        else if (r == "unknown") v = "unknown location-unreadable"
+                        else if (dot) v = ($4 == "mixed") ? "unknown dotfiles-denied-in-some" : "off dotfiles-served"
+                        else v = "off served"
+                        print k, v, $3 }'
     }
 
     # what a server block shows anyone: 'ROOT autoindex' when it lists directories (autoindex on in it, any of its
@@ -748,6 +847,8 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGROOTS=""
     NGSERVED=""
     NGSTATIC=""
+    NGROUTE=""
+    NGCI=0
     NGDOT=""
     NGGATE=""
     NGLEAK=""
@@ -793,6 +894,9 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
         # fastcgi_param SCRIPT_FILENAME; 'variable' when one is set at run time (then no site can be ruled out)
         pre=$(printf '%s\n' $NGPRE | awk -v c="$c" 'index($0, c "=") == 1 { print substr($0, length(c) + 2); exit }')
         served=$(ng_served "$body" "$pre")
+        NGCI=$((NGCI + 1))
+        NGROUTE="$NGROUTE
+$(ng_served "$body" "$pre" route | awk -v ci="$NGCI" '{ $2 = ci "." $2; print }')"
         NGSTATIC="$NGSTATIC $(printf '%s\n' "$served" | awk 'NF { print $1 }' | tr '\n' ' ')"
         NGGATE="$NGGATE $(printf '%s\n' "$served" | awk '$1 != "variable" && NF' | tr ' ' '=' | tr '\n' ' ')"
         NGSERVED="$NGSERVED $(printf '%s\n' "$served" | awk 'NF { print $1 }' | tr '\n' ' ') $(printf '%s\n' "$body" | tr ';{}' '\n\n\n' | awk '
@@ -874,7 +978,8 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
     # files nobody meant to publish, in what nginx serves: a repository, an environment file, a database dump, a
     # backup or editor copy, a site archive, a phpinfo page, Adminer. Names only: no file is read except a phpinfo
     # candidate, for the call. Two levels deep, at most 50 a root.
-    #   A webroot-<kind> <off|unknown|on> <path> <why>   (dot files: on when every server block refuses them)
+    #   A webroot-<kind> <off|unknown|on> <path> <why>   (on: nginx answers its URL without it, ng_route; dot files:
+    #   on also when every server block refuses names starting with a dot)
     if [ "${FV_WEBROOT:-1}" = 1 ]; then
         # what nginx itself shows: directory listings and its status page
         for l in $(printf '%s\n' $NGLEAK | awk 'NF && !s[$0]++' | head -n 100); do
@@ -887,10 +992,8 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
             case "$r" in variable|/|/usr|/usr/*|/etc|/etc/*|/bin|/sbin|/lib*|/proc*|/sys*|/dev*|/var|/var/lib*|/home|/root|/opt|/srv|/tmp|/run*) continue ;; esac
             [ -d "$r" ] && ! [ -L "$r" ] || continue
             # the server blocks that declare this root: do they all refuse dot files?
-            case "$(printf '%s\n' "$NGDOT" | awk -v r="$r" '$1 == r || index(r, $1 "/") == 1 { s[$2] = 1 }
-                    END { if (("deny" in s) && ("open" in s)) print "mixed"; else if ("deny" in s) print "deny"; else print "open" }')" in
-                deny) dot="on dotfiles-denied" ;; mixed) dot="unknown dotfiles-denied-in-some" ;; *) dot="off dotfiles-served" ;;
-            esac
+            dot=$(printf '%s\n' "$NGDOT" | awk -v r="$r" '$1 == r || index(r, $1 "/") == 1 { s[$2] = 1 }
+                    END { if (("deny" in s) && ("open" in s)) print "mixed"; else if ("deny" in s) print "deny"; else print "open" }')
             for dir in "$r" "$r"/*/; do
                 dir=${dir%/}
                 [ -d "$dir" ] && ! [ -L "$dir" ] || continue
@@ -912,10 +1015,11 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
                         adminer*.php) [ -f "$f" ] && k=adminer ;;
                     esac
                     [ -n "$k" ] || continue
-                    case "$k" in git|env|svn|hg|dsstore) v=$dot ;; *) v="off served" ;; esac
-                    printf 'A\twebroot-%s\t%s\t%s\t%s\n' "$k" "${v%% *}" "$f" "${v#* }"
+                    printf 'F %s %s %s\n' "$k" "$f" "$dot"
                 done
             done | head -n 50
+        done | { printf '%s\n' "$NGROUTE"; cat; } | ng_route | while read -r k v w f; do
+            printf 'A\twebroot-%s\t%s\t%s\t%s\n' "$k" "$v" "$f" "$w"
         done
     fi
 

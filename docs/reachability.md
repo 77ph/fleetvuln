@@ -229,6 +229,18 @@ call:
 
 `node_modules/` and `vendor/` are skipped, and at most 50 files a root are reported.
 
+A file in a served directory is not always handed out as itself: a location may answer its URL with a `return`, a
+`deny all`, a proxy, or a different root. For each file the collector works out the URLs a server block maps it to
+(from its roots and aliases) and picks the location as nginx does: an exact `=` match, else the longest prefix (`^~`
+stops there), else the first regex that matches, else that prefix, else the server block itself. The file is
+reported `off` only if that location serves files from the root or alias that leads back to the same file:
+- a location that returns, denies all, proxies, is `internal`, or serves another directory makes it `on`
+  (`refused-by-location`): the record is kept and says why, and there is no finding;
+- a regex awk cannot read (`(?i)`, backreferences) makes it `unknown` (`location-unreadable`): possibly affected, low
+  confidence. A lookahead (`(?!...)`) is dropped and the rest is matched: a match makes it `unknown`, no match lets
+  the next location decide;
+- a `try_files ... /index.html` fallback does not change it: nginx tries the file itself first.
+
 For `.git`, `.env`, `.svn`, `.hg` and `.DS_Store` the collector also reads whether the server blocks that declare the root refuse names starting
 with a dot:
 - the rule counts when a location for `/.` or `/\.` alone, or followed by `(?!...)`, `*` or `.*`, denies all or
