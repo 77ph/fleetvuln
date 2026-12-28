@@ -16,9 +16,9 @@ Attack-graph work (MulVAL and its successors) puts this as monotonic rules over 
 collector reads:
 1. **Entry.** The host faces the internet (an `exposure` label, or a listener on a public address), the flaw is
    network-exploitable, and the component either listens publicly or is reached through a public listener.
-2. **Hand-off.** A web server hands requests on to an application server: nginx `fastcgi_pass` to a php-fpm
-   pool, `proxy_pass` to a backend. Only what a hand-off reaches is exposed: a PHP branch nginx never passes a
-   request to is installed, not exposed.
+2. **Hand-off.** A web server hands requests on to an application server: nginx `fastcgi_pass` or an Apache
+   `proxy:` handler to a php-fpm pool, mod_php inside Apache, `proxy_pass` to a backend. Only what a hand-off
+   reaches is exposed: a PHP branch the web server never passes a request to is installed, not exposed.
 3. **Input parsers.** Libraries that parse what the application gives them (images, XML, archives, fetched
    URLs) are reached only if the application routes attacker input to them.
 4. **Foothold.** Once the attacker runs code on the host, every local flaw (`AV:L`) and every loopback service is
@@ -86,6 +86,27 @@ in attack paths, because after a foothold it is exactly what an attacker uses.
   without root). A source build is `unreachable` behind nginx when masters are known and none is from its prefix
   (`/opt/php-a` for `/opt/php-a/bin/php`, `/opt/php-b/sbin/php-fpm` or `/opt/php-b/etc/php-fpm.conf`). A master
   whose prefix is not visible (`/etc/php-fpm.conf` without root) changes nothing.
+- **Installed is not running: PHP is judged by the pool the web server hands requests to.** A host often has a PHP
+  package left behind next to a php-fpm built from source that does the work. The collector reads the pools of each
+  running master whose configuration is outside `/etc`: the pools in that file and in the files its `include=`
+  names (a relative path is taken from the build's prefix). It reports them in `php.fpm_pools` as
+  `@PREFIX|listen|state|user`. A FastCGI target that is such a pool's socket reaches that build, not a branch: a
+  packaged PHP is then `unreachable` ("passes PHP requests only to the php-fpm built in /opt/php-b; this is PHP
+  7.0"), and a source build is matched by its own prefix. Debian's `php5` packages are PHP branch `5`, and their
+  pools in `/etc/php5/fpm/pool.d` are read.
+- **Apache is traced like nginx.** The collector reports where Apache hands PHP requests (`apache.fastcgi`: a
+  `proxy:unix:...|fcgi://` or `proxy:fcgi://` handler, `ProxyPassMatch` to `fcgi://`, mod_fastcgi's
+  `FastCgiExternalServer`) and PHP loaded into Apache itself (`apache.php_modules`: the branch from `libphpX.Y.so`,
+  the major version from `libphpX.so`, else `default`). It counts when Apache listens publicly, or runs on the
+  host behind nginx. mod_php reaches its branch; a module that does not name it (`libphp.so`) leaves a specific
+  branch unjudged. Apache handing no request to PHP makes every PHP branch `unreachable`. An older collector, or
+  Apache's configuration not found, leaves PHP behind Apache unjudged, as before. Apache's configuration is read at
+  most two levels down (`conf-enabled/x.conf`, `conf.d/x.conf`, `conf/extra/x.conf`): a tree copied or linked in
+  deeper (a site backup) is not Apache's.
+- **A list cut at a limit is said so.** When the collector finds more configuration files than it reads (nginx and
+  Apache 500, HAProxy 100), it warns, records `collector.truncated`, and marks the facts drawn from them as not
+  known: `unresolved` among the proxy and FastCGI targets, `variable` among nginx's roots, `incomplete` in
+  `nginx.upstreams`. Nothing is then judged `unreachable` for lack of a route that may sit in the files not read.
 - **A client's flaw is not the server's.** A version range matches every binary package of a source, so a flaw in
   the OpenSSH client also lands on `openssh-server`. When the description names only the client (`ssh(1)`, `scp`,
   `sftp`, `ssh-agent`, "OpenSSH client") and nothing on the server side (`sshd`, "server", pre-authentication), the
@@ -484,7 +505,9 @@ A loopback listener is never judged.
 | `nginx.gates` | does nginx ask for a login or an allowed address before it serves a directory, per location |
 | `exposure.listeners[].firewall`, `firewall.v4`, `firewall.v6` | the host firewall: is a listening port dropped |
 | `exposure.users` (`U` records), `cloud` | after the entry: what a foothold as that user gets |
-| `nginx.upstreams`, `nginx.fastcgi`, `php.fpm_pools` | hand-off: which PHP branch nginx reaches |
+| `nginx.upstreams`, `nginx.fastcgi`, `php.fpm_pools` | hand-off: which PHP branch or source build nginx reaches |
+| `apache.fastcgi`, `apache.php_modules` | the same for Apache: its FastCGI targets for PHP, and mod_php |
+| `collector.truncated` | lists the collector cut at a limit, as `SCOPE:LIMIT/FOUND` (`apache.conf:500/2510`), each with a warning |
 | `nginx.proxy` | hand-off: the addresses nginx forwards to (upstream names resolved; `variable` when set at run time) |
 | `apache.proxy`, `haproxy.proxy` | the same for Apache (mod_proxy) and HAProxy (`server` lines); `unresolved` for a `server-template`, a server without a port, or an Apache `Include` from outside the directory read |
 | `nginx.features`, `nginx.conf_files` | optional nginx modules switched on |

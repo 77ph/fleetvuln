@@ -791,13 +791,17 @@ def version_shown(host, comp) -> Optional[str]:
 
 
 def php_branch(comp) -> Optional[str]:
-    """'8.3' for php8.3-fpm / php83-php-fpm / source php8.3; 'default' for an unversioned php package; None if not
-    PHP."""
+    """'8.3' for php8.3-fpm / php83-php-fpm / source php8.3; '5' for Debian's php5 packages; 'default' for an
+    unversioned php package; None if not PHP."""
     for n in (comp["source_name"], comp["name"]):
         n = (n or "").lower()
         m = _PHP_BRANCH.match(n) or re.match(r"^php(\d)(\d)-php", n)
         if m:
             return f"{m.group(1)}.{m.group(2)}"
+    for n in (comp["source_name"], comp["name"]):
+        m = re.match(r"^php(\d)(?:-|$)", (n or "").lower())   # Debian's php5, php5-fpm: the major version only
+        if m:
+            return m.group(1)
     for n in (comp["source_name"], comp["name"]):
         if (n or "").lower() == "php" or (n or "").lower().startswith("php-"):
             return "default"
@@ -1024,38 +1028,92 @@ def _fpm_build(host, comp) -> Optional[tuple]:
                    f"{', '.join(sorted(set(seen)))}, and FastCGI requests reach that one")
 
 
+_APACHE = {"apache2", "httpd", "apache"}
+
+
+def _branch_name(v: str) -> str:
+    """'8.3' -> 'PHP 8.3'; '@/opt/php-b' -> 'the php-fpm built in /opt/php-b'."""
+    return f"the php-fpm built in {v[1:]}" if v.startswith("@") else f"PHP {v}"
+
+
 def _php_wiring(host, comp, names: set, web: list, branch: Optional[str] = None) -> Optional[tuple]:
-    """For a PHP component behind nginx: is its branch the one nginx hands requests to (fastcgi_pass -> php-fpm
-    pool)? None when the facts cannot say (older collector, another web server in front, an unresolved target).
-    branch 'default' asks whether any branch is handed requests (a PHP application)."""
+    """For a PHP component behind nginx or Apache: is its branch the one the web server hands requests to
+    (fastcgi_pass, an Apache proxy: handler or ProxyPassMatch to fcgi:// -> php-fpm pool; mod_php in Apache)?
+    A pool of a php-fpm built from source is named by its build ('@/opt/php-b'), and a source build of PHP is
+    matched by its own prefix. None when the facts cannot say (older collector, another web server in front, an
+    unresolved target). branch 'default' asks whether any branch is handed requests (a PHP application)."""
     branch = branch or php_branch(comp)
     if branch is None:
         return None
     f = loads(host["facts"], {}) or {}
-    if "nginx.upstreams" not in f or not int(str(f.get("nginx.conf_files") or 0) or 0):
+    servers = set()
+    for x in web:
+        n = _listener_names(x)
+        if "nginx" in n:
+            servers.add("nginx")
+        elif n & _APACHE:
+            servers.add("apache")
+        elif n:
+            return None  # another web server (lighttpd, ...) listens too: its wiring is not read
+    if "nginx" in servers and ("nginx.upstreams" not in f or not int(str(f.get("nginx.conf_files") or 0) or 0)):
         return None  # collected before nginx wiring was reported
-    if any("nginx" not in _listener_names(x) and _listener_names(x) for x in web):
-        return None  # another web server (Apache with mod_php, ...) listens too: its wiring is not read
-    kinds = set(str(f.get("nginx.upstreams") or "").split())
-    if "fastcgi" not in kinds:
-        how = ", ".join(sorted(kinds)) or "static files only"
-        return False, f"nginx passes no request to FastCGI ({how}): no PHP runs behind it"
+    # Apache's wiring counts when it is public, or runs behind nginx (a proxy to it on loopback)
+    apache_runs = "apache" in servers or any(_listener_names(x) & _APACHE
+                                             for x in host_exposure(host["facts"])["listeners"])
+    apache_read = "apache.fastcgi" in f and bool(str(f.get("apache.conf_dirs") or "").strip())
+    if "apache" in servers and not apache_read:
+        return None  # an older collector, or Apache's configuration not found: its wiring is not known
+    if not servers:
+        return None
+    targets: list = []
+    who = []
+    if "nginx" in servers:
+        kinds = set(str(f.get("nginx.upstreams") or "").split())
+        if "incomplete" in kinds and "fastcgi" not in kinds:
+            return None   # the collector read only part of nginx's configuration (collector.truncated)
+        kinds.discard("incomplete")
+        if "fastcgi" in kinds:
+            targets += str(f.get("nginx.fastcgi") or "").split()
+        who.append("nginx")
+        if not apache_runs and "fastcgi" not in kinds:
+            how = ", ".join(sorted(kinds)) or "static files only"
+            return False, f"nginx passes no request to FastCGI ({how}): no PHP runs behind it"
+    modules = []
+    if apache_runs and apache_read:
+        targets += [t for t in str(f.get("apache.fastcgi") or "").split() if t not in targets]
+        modules = str(f.get("apache.php_modules") or "").split()
+        who.append("Apache")
+    server = " and ".join(who)
+    if not targets and not modules:
+        return False, f"{server} hands no request to PHP (no FastCGI target, no mod_php): no PHP runs behind it"
     stale = _fpm_build(host, comp)
     if stale is not None:
         return stale
-    targets = str(f.get("nginx.fastcgi") or "").split()
     pools: dict = {}
     for p in str(f.get("php.fpm_pools") or "").split():
         parts = p.split("|")
         if len(parts) >= 2:
             pools.setdefault(_fcgi_key(parts[1]), []).append((parts[0], parts[2] if len(parts) > 2 else ""))
     reach = {t: _target_branches(t, pools) for t in targets}
+    for m in modules:
+        if "." in m:
+            reach[f"mod_php {m}"] = [(m, "up")]
+        elif branch == "default" or (m.isdigit() and branch.startswith(m + ".")):
+            reach[f"mod_php {m}"] = [(branch, "up")]
+        else:
+            reach[f"mod_php {m}"] = []   # libphp7.so, libphp.so: which branch is not named
     fronted = {v for lst in reach.values() for v, _ in lst}
-    unresolved = [t for t in targets if not reach[t]]
-    shown = " ".join(targets[:3])
+    unresolved = [t for t, lst in reach.items() if not lst]
+    shown = " ".join(list(reach)[:3])
+    # a PHP built from source answers through the pools its own php-fpm declares ('@PREFIX'), when those are known
+    if comp["class"] == "source-build" and any(v.startswith("@") for v in fronted):
+        pre = _build_prefix((comp["path"] or "") if "path" in comp.keys() else "")
+        if pre:
+            branch = "@" + pre
     if branch in fronted or (branch == "default" and fronted):
-        mine = [(t, st) for t in targets for v, st in reach[t] if branch in (v, "default")]
-        why = f"nginx passes PHP requests to this branch's php-fpm ({' '.join(t for t, _ in mine[:3]) or shown})"
+        mine = [(t, st) for t, lst in reach.items() for v, st in lst if branch in (v, "default")]
+        why = (f"{server} passes PHP requests to this branch's php-fpm ({' '.join(t for t, _ in mine[:3]) or shown})"
+               if not all(t.startswith("mod_php") for t, _ in mine) else f"Apache runs this branch itself (mod_php)")
         if mine and all(st == "down" for _, st in mine):
             # wired in the configuration, but nothing listens there: no request reaches PHP (owner, 2026-12-06).
             # Starting the pool makes it reachable on the next collection
@@ -1064,5 +1122,5 @@ def _php_wiring(host, comp, names: set, web: list, branch: Optional[str] = None)
         return True, why
     if unresolved:
         return None  # a target we cannot map to a pool may be this branch
-    return False, (f"nginx passes FastCGI requests only to PHP {', '.join(sorted(fronted)) or '?'} ({shown}); "
-                   f"this is PHP {branch}")
+    return False, (f"{server} passes PHP requests only to {', '.join(_branch_name(v) for v in sorted(fronted)) or '?'} "
+                   f"({shown}); this is {_branch_name(branch)}")
