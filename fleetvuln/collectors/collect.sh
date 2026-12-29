@@ -891,6 +891,44 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
               else pend = "" }'
     }
 
+    # locations that hand requests to PHP (fastcgi_pass in them, or in an if inside them): 'ROOT<TAB>PATTERN', the
+    # directory that location serves and the paths it takes, as an extended regular expression ('.' when it cannot
+    # be read: a (?...) group, or an alias). A webroot whose server block has none never runs a .php file put there.
+    ng_phpexec() {
+        printf '%s\n' "$1" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk -v pre="$2" '
+            function path(v) { gsub(/["\047]/, "", v)
+                if (v ~ /[$]/) return "variable"
+                if (v !~ /^\//) { if (pre == "") return "variable"; v = pre "/" v }
+                sub(/\/+$/, "", v); return (v == "" ? "/" : v) }
+            function eroot(x,   j) { for (j = x + 0; ; j = par[j] + 0) { if (j in rt) return rt[j]; if (j == 0) break }
+                return (pre == "") ? "variable" : path(pre "/html") }
+            BEGIN { cur = 0 }
+            { t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t) }
+            t == "" { next }
+            t == "{" { n++; par[n] = cur; ty[n] = pend
+                       if (pend == "location") { lp[n] = ppat; lx[n] = prx
+                           for (j = cur; j; j = par[j]) if (ty[j] == "location") { if (!lx[j] && prx && lp[n] != ".") lp[n] = lp[j] ".*" lp[n]; break } }
+                       cur = n; st = ""; pend = ""; next }
+            t == "}" { cur = par[cur]; st = ""; pend = ""; next }
+            t == ";" { c = split(st, w, /[[:space:]]+/); k = w[1]
+                       x = (ty[cur] == "http" || ty[cur] == "") ? 0 : cur
+                       if (k == "root" && c == 2) rt[x] = path(w[2])
+                       if (k == "alias" && c == 2) { rt[x] = path(w[2]); al[x] = 1 }
+                       if (k == "fastcgi_pass")
+                           for (j = cur; j; j = par[j]) if (ty[j] == "location") {
+                               p = lp[j]; sv = 0; for (i = cur; i; i = par[i]) { if (i in al) p = "."; if (ty[i] == "server") sv = 1 }
+                               print (sv ? eroot(cur) : "variable") "\t" p; break }   # a snippet included elsewhere: root unknown
+                       st = ""; pend = ""; next }
+            { st = (st == "" ? t : st " " t)
+              if (st == "server" || st == "http" || st == "if" || st ~ /^if[[:space:]]*\(/) pend = (st == "server" || st == "http") ? st : "if"
+              else if (st ~ /^location[[:space:]]/) {
+                  c = split(st, q, /[[:space:]]+/); v = q[c]; gsub(/["\047]/, "", v)
+                  prx = (q[2] == "~" || q[2] == "~*")
+                  if (!prx) { gsub(/[.]/, "\\.", v); v = "^" v; if (q[2] == "=") v = v "$" }
+                  ppat = (v ~ /\(\?/) ? "." : v; pend = "location" }
+              else pend = "other" }' | awk '!s[$0]++'
+    }
+
     # nginx: features enabled anywhere in its configuration (sites-available and backups excluded: not loaded)
     NGCONF=""
     NGPRE=""
@@ -917,6 +955,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
     NGGATE=""
     NGLEAK=""
     NGPHPDENY=""
+    NGPHPEXEC=""
     NGTOK=""
     for c in $NGCONF /etc/nginx/nginx.conf /usr/local/nginx/conf/nginx.conf; do
         [ -r "$c" ] || continue
@@ -1007,6 +1046,8 @@ $(ng_served "$body" "$pre" route | awk -v ci="$NGCI" '{ $2 = ci "." $2; print }'
         NGLEAK="$NGLEAK $(ng_leaks "$body" | tr ' ' '=' | tr '\n' ' ')"
         NGPHPDENY="$NGPHPDENY
 $(ng_phpdeny "$body")"
+        NGPHPEXEC="$NGPHPEXEC
+$(ng_phpexec "$body" "$pre")"
         # files whose name starts with a dot (.git, .env): does a server block refuse them all (a location for /. or
         # /\. alone, or followed by (?!...), * or .*, that denies all or returns 403/404; /\.ht refuses only .ht*)?
         # 'ROOT deny|open' for each root a server block declares
@@ -1299,8 +1340,10 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
         done
         meta fact.php.expose_php "${XP# }"
     fi
-    # directories nginx serves that a PHP pool's user can write and where nginx hands .php files to PHP: a file put
-    # there (an upload, a plugin flaw that writes) runs as code. The highest such directories, at most 5 a root.
+    # directories that a PHP pool's user can write under the root of a location handing requests to PHP (ng_phpexec),
+    # where that location takes a .php file there and no location refuses it: a file put there (an upload, a plugin
+    # flaw that writes) runs as code. A root no PHP location serves is static, whatever its permissions. The highest
+    # such directories, at most 5 a root.
     #   A webroot-writable-php off <dir> php-user-writable php-executed
     case " ${NGUP:-} " in *" fastcgi "*) wp=1 ;; *) wp=0 ;; esac
     if [ "${FV_WEBROOT:-1}" = 1 ] && [ "$wp" = 1 ] && [ -n "$FPM" ]; then
@@ -1309,16 +1352,17 @@ $(printf '%s\n' "$body" | awk '{ gsub(/[{};]/, "\n&\n"); print }' | awk '
             [ -n "$pid" ] || continue
             gx=""
             for g in $(id -G "$pu" 2>/dev/null); do gx="$gx -o ( -group $g -perm -0020 )"; done
-            for r in $(printf '%s\n' ${NGSERVED:-} | awk 'NF && !s[$0]++' | cap 100 webroot.writable_roots); do
+            for r in $(printf '%s\n' "${NGPHPEXEC:-}" | awk -F '\t' 'NF == 2 && !s[$1]++ { print $1 }' | cap 100 webroot.writable_roots); do
                 case "$r" in variable|/|/usr|/usr/*|/etc|/etc/*|/bin|/sbin|/lib*|/proc*|/sys*|/dev*|/var|/var/lib*|/home|/root|/opt|/srv|/tmp|/run*) continue ;; esac
                 [ -d "$r" ] && ! [ -L "$r" ] || continue
                 # shellcheck disable=SC2086
                 find "$r" -maxdepth 4 -type d \( -name .git -o -name node_modules \) -prune -o -type d \
                      \( -perm -0002 -o \( -user "$pid" -perm -0200 \) $gx \) -print 2>/dev/null | cap 2000 webroot.writable_scan |
-                    PATS=$NGPHPDENY awk -v r="$r" '
-                        BEGIN { n = split(ENVIRON["PATS"], p, "\n") }   # (from the environment: -v would eat backslashes)
+                    PATS=$NGPHPDENY EXEC=$(printf '%s\n' "$NGPHPEXEC" | awk -F '\t' -v r="$r" '$1 == r { print $2 }') awk -v r="$r" '
+                        BEGIN { n = split(ENVIRON["PATS"], p, "\n"); m = split(ENVIRON["EXEC"], e, "\n") }   # (-v would eat backslashes)
                         { u = substr($0, length(r) + 1) "/x.php"; for (i = 1; i <= n; i++) if (p[i] != "" && tolower(u) ~ tolower(p[i])) next
-                          print gsub(/\//, "/", u) "\t" $0 }' | sort -n | cut -f2 |
+                          for (i = 1; i <= m; i++) if (e[i] != "" && tolower(u) ~ tolower(e[i])) { print gsub(/\//, "/", u) "\t" $0; next } }' |
+                    sort -n | cut -f2 |
                     awk '{ for (i in top) if (index($0 "/", top[i] "/") == 1) next; top[++k] = $0; print }' | cap 5 webroot.writable_top |
                     while read -r dir; do
                         printf 'A\twebroot-writable-php\toff\t%s\tphp-user-writable php-executed\n' "$dir"
