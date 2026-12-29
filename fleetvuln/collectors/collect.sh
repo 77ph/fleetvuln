@@ -885,7 +885,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
               if (st ~ /^location[[:space:]]/) {
                   c = split(st, q, /[[:space:]]+/); v = q[c]; gsub(/["\047]/, "", v)
                   rx = (q[2] == "~" || q[2] == "~*")
-                  if (!rx) { gsub(/[.]/, "\\.", v); v = "^" v }
+                  if (!rx) { gsub(/[.]/, "[.]", v); v = "^" v }
                   if ((d in lp) && !lr[d] && rx) v = lp[d] ".*" v
                   pend = (v ~ /\(\?/) ? "" : v; prx = rx }
               else pend = "" }'
@@ -924,7 +924,7 @@ if [ "${FV_EXPOSURE:-1}" != 0 ]; then
               else if (st ~ /^location[[:space:]]/) {
                   c = split(st, q, /[[:space:]]+/); v = q[c]; gsub(/["\047]/, "", v)
                   prx = (q[2] == "~" || q[2] == "~*")
-                  if (!prx) { gsub(/[.]/, "\\.", v); v = "^" v; if (q[2] == "=") v = v "$" }
+                  if (!prx) { gsub(/[.]/, "[.]", v); v = "^" v; if (q[2] == "=") v = v "$" }
                   ppat = (v ~ /\(\?/) ? "." : v; pend = "location" }
               else pend = "other" }' | awk '!s[$0]++'
     }
