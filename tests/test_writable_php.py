@@ -36,14 +36,53 @@ class CollectorTest(unittest.TestCase):
                 os.chmod(os.path.join(r, d), mode)
             os.chmod(tmp, 0o755)
             env = dict(os.environ, R=r)
-            script = ('FPM="8.2|/run/php/syn.sock|up|nobody"; NGUP=" fastcgi"; NGSERVED="$R"\n'
+            # a second root with the same writable layout is served only as static files: no location hands it to PHP
+            s = os.path.join(tmp, "static-site")
+            os.makedirs(os.path.join(s, "cache"))
+            os.chmod(s, 0o755)
+            os.chmod(os.path.join(s, "cache"), 0o777)
+            script = ('FPM="8.2|/run/php/syn.sock|up|nobody"; NGUP=" fastcgi"; NGSERVED="$R $S"\n'
+                      'NGPHPEXEC="\n$R\t\\.php$"\n'
                       'NGPHPDENY="\n/wp-content/uploads/.*\\.php$\n^/static/"\n' + block())
+            env["S"] = s
             for sh in shells:
                 p = subprocess.run(sh + ["-c", script], capture_output=True, text=True, timeout=60, env=env)
                 with self.subTest(sh=sh[0]):
                     self.assertEqual(p.stderr, "")
                     # uploads: refused by a location; cache/sub: under cache; a/b/c/d/e: deeper than four levels
                     self.assertEqual(p.stdout, f"A\twebroot-writable-php\toff\t{r}/cache\tphp-user-writable php-executed\n")
+
+
+class PhpLocationTest(unittest.TestCase):
+    """ng_phpexec: the roots of the locations that hand requests to PHP, per server block."""
+    CONF = """http {
+  server { listen 443; server_name static.example.internal; root /srv/static; index index.html;
+    location / { try_files $uri $uri/ =404; } }
+  server { listen 443; server_name wp.example.internal; root /srv/wp;
+    location / { try_files $uri $uri/ /index.php?$args; }
+    location ~ \\.php$ { include fastcgi_params; fastcgi_pass unix:/run/php/php8.2-fpm.sock; }
+    location /app/ { root /srv/app; location ~ \\.php$ { if ($x) { fastcgi_pass 127.0.0.1:9000; } } }
+    location = /status.php { fastcgi_pass 127.0.0.1:9000; }
+    location /legacy/ { alias /srv/legacy/; fastcgi_pass 127.0.0.1:9000; }
+  }
+}
+location ~ \\.php$ { fastcgi_pass 127.0.0.1:9001; }
+"""
+
+    def test_only_php_locations_count(self):
+        with open(COL) as f:
+            src = f.read()
+        fn = src[src.index("    ng_phpexec() {"):src.index("    # nginx: features enabled")]
+        shells = [s.split() for s in ("dash", "bash", "busybox sh") if shutil.which(s.split()[0])] or [["sh"]]
+        for sh in shells:
+            p = subprocess.run(sh + ["-c", fn + 'ng_phpexec "$CONF" /etc/nginx'], capture_output=True, text=True,
+                               timeout=60, env=dict(os.environ, CONF=self.CONF))
+            with self.subTest(sh=sh[0]):
+                self.assertEqual(p.stderr, "")
+                # the static server block hands nothing to PHP; a location in a snippet has no known root
+                self.assertEqual(p.stdout.splitlines(), ["/srv/wp\t\\.php$", "/srv/app\t^/app/.*\\.php$",
+                                                         "/srv/wp\t^/status\\.php$", "/srv/legacy\t.",
+                                                         "variable\t\\.php$"])
 
 
 class ReachTest(unittest.TestCase):

@@ -305,6 +305,6 @@
     "autoindex-on": "autoindex is on",
     "stub-status-open": "the stub_status location has no allow/deny and no authentication",
     "php-user-writable": "the PHP pool's user can write it",
-    "php-executed": "nginx hands .php files there to PHP (no location refuses them)"
+    "php-executed": "a location of the server block serving it hands .php files there to PHP, and no location refuses them"
   }
 }
