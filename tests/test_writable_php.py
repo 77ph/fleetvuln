@@ -81,7 +81,7 @@ location ~ \\.php$ { fastcgi_pass 127.0.0.1:9001; }
                 self.assertEqual(p.stderr, "")
                 # the static server block hands nothing to PHP; a location in a snippet has no known root
                 self.assertEqual(p.stdout.splitlines(), ["/srv/wp\t\\.php$", "/srv/app\t^/app/.*\\.php$",
-                                                         "/srv/wp\t^/status\\.php$", "/srv/legacy\t.",
+                                                         "/srv/wp\t^/status[.]php$", "/srv/legacy\t.",
                                                          "variable\t\\.php$"])
 
 
